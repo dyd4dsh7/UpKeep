@@ -747,14 +747,20 @@ func scanUVTools(_ path: String) async -> ManagerScanResult {
     )
 }
 
-private func scanUVManagedPythons(_ path: String) async -> ManagerScanResult {
-    let root = ProcessInfo.processInfo.environment["UV_PYTHON_INSTALL_DIR"]
-        .map(URL.init(fileURLWithPath:))
+func scanUVManagedPythons(
+    _ path: String,
+    root: URL = ProcessInfo.processInfo.environment["UV_PYTHON_INSTALL_DIR"].map(URL.init(fileURLWithPath:))
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/uv/python")
+) async -> ManagerScanResult {
     let directories = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
     let installed = directories.compactMap { DeveloperInventoryParsers.parseUVPythonDirectoryName($0.lastPathComponent) }
+    // uv keeps older patches for projects pinned to them. Each minor has one update row.
+    let installedByRuntime = Dictionary(grouping: installed) { "\($0.implementation)-\($0.minor)" }
+    let newestPatches = installedByRuntime.values.compactMap { patches in
+        patches.max { VersionComparator.isNewer($1.version, than: $0.version) }
+    }
     let values = await withTaskGroup(of: DeveloperPackage.self) { group in
-        for runtime in installed {
+        for runtime in newestPatches {
             group.addTask {
                 let result = await captureDeveloperCommandAsync(
                     URL(fileURLWithPath: path), ["python", "list", runtime.minor, "--managed-python"]

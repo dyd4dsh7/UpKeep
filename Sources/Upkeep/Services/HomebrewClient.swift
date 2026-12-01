@@ -33,15 +33,13 @@ struct HomebrewClient: Sendable {
         includePrereleases: Bool = false
     ) async throws -> HomebrewPackage? {
         guard let brew = Self.brewURL else { return nil }
-        var arguments = ["info", "--json=v2"]
-        if kind == .cask { arguments.append("--cask") }
-        arguments.append(token)
+        let arguments = ["info", "--json=v2", kind.commandFlag, token]
         let data = try await runWithRetry(brew, arguments)
         let response: InfoResponse
         do { response = try JSONDecoder().decode(InfoResponse.self, from: data) }
         catch { throw BrewError.failed("Homebrew package data could not be read: \(error.localizedDescription)") }
         return packages(from: response, includePrereleases: includePrereleases)
-            .first { $0.kind == kind && $0.token == token }
+            .first { $0.kind == kind && ($0.token == token || $0.brewName == token) }
     }
 
     func caskCatalog() async throws -> [CatalogCask] {
@@ -105,10 +103,12 @@ struct HomebrewClient: Sendable {
     }
 
     func upgrade(_ package: HomebrewPackage) async throws {
-        var arguments = ["upgrade"]
-        if package.kind == .cask { arguments.append("--cask") }
-        arguments.append(package.token)
-        try await execute(arguments)
+        switch package.kind {
+        case .formula:
+            try await execute(["upgrade", package.kind.commandFlag, package.brewName])
+        case .cask:
+            try await upgradeCask(token: package.token)
+        }
     }
 
     func adopt(_ item: AdoptableApp) async throws {
@@ -130,7 +130,28 @@ struct HomebrewClient: Sendable {
     }
 
     func upgradeCask(token: String) async throws {
-        try await execute(["upgrade", "--cask", token])
+        do {
+            try await execute(["upgrade", "--cask", token])
+        } catch let error as BrewError {
+            guard case let .failed(output) = error,
+                  let repair = Self.missingCaskAppRepair(token: token, output: output) else { throw error }
+            throw BrewError.failed(repair)
+        }
+    }
+
+    static func missingCaskAppRepair(token: String, output: String) -> String? {
+        let prefix = "Error: \(token): It seems the App source '"
+        let suffix = "' is not there."
+        guard let line = output.split(whereSeparator: \.isNewline).first(where: {
+            $0.hasPrefix(prefix) && $0.hasSuffix(suffix)
+        }) else { return nil }
+        let path = String(line.dropFirst(prefix.count).dropLast(suffix.count))
+        let app = URL(fileURLWithPath: path)
+        let appDirectory = app.deletingLastPathComponent().standardizedFileURL.path
+        guard path.hasPrefix("/"), app.pathExtension == "app",
+              appDirectory == "/Applications" || appDirectory == NSHomeDirectory() + "/Applications"
+        else { return nil }
+        return "Homebrew has a receipt for \(token), but \(path) is missing. To restore it, run brew reinstall --cask \(token) in Terminal."
     }
 
     func formulaExists(_ name: String) async -> Bool {
@@ -155,14 +176,11 @@ struct HomebrewClient: Sendable {
 
     func setPinned(_ package: HomebrewPackage, _ pinned: Bool) async throws {
         guard package.kind == .formula else { throw BrewError.failed("Homebrew can only pin formulae, not casks.") }
-        try await execute([pinned ? "pin" : "unpin", package.token])
+        try await execute([pinned ? "pin" : "unpin", package.brewName])
     }
 
     func uninstall(_ package: HomebrewPackage) async throws {
-        var arguments = ["uninstall"]
-        if package.kind == .cask { arguments.append("--cask") }
-        arguments.append(package.token)
-        try await execute(arguments)
+        try await execute(["uninstall", package.kind.commandFlag, package.brewName])
     }
 
     private func execute(_ arguments: [String]) async throws {

@@ -643,7 +643,7 @@ private struct LocalModelUpdateCard: View {
             Button { Task { await store.updateLocalModel(model) } } label: {
                 WorkingActionLabel(
                     isWorking: store.isWorking(.localModel(model.id)),
-                    idleTitle: "Update",
+                    idleTitle: model.updateActionTitle,
                     phase: store.updatePhase(for: .localModel(model.id))
                 )
             }
@@ -653,7 +653,7 @@ private struct LocalModelUpdateCard: View {
         .tag(UpdateInspectorSelection.model(model.id).listID)
         .contentShape(Rectangle())
         .contextMenu {
-            Button("Update") { Task { await store.updateLocalModel(model) } }
+            Button(model.updateActionTitle) { Task { await store.updateLocalModel(model) } }
                 .disabled(store.isWorking(.localModel(model.id)))
             Divider()
             exclusionOptions(

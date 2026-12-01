@@ -2,6 +2,22 @@ import Foundation
 import Testing
 @testable import Upkeep
 
+@Test func tappedFormulaRetainsItsQualifiedHomebrewName() throws {
+    let data = Data(#"{"formulae":[{"name":"maestro","tap":"mobile-dev-inc/tap","versions":{"stable":"2.13.0"},"dependencies":[],"installed":[{"version":"2.12.1","installed_on_request":true}],"outdated":true}],"casks":[]}"#.utf8)
+    let package = try #require(decodeHomebrewInventory(data).first)
+    #expect(package.id == "Formula:maestro")
+    #expect([package.kind.commandFlag, package.brewName] == ["--formula", "mobile-dev-inc/tap/maestro"])
+}
+
+@Test func missingInstalledCaskAppErrorExplainsHowToRepair() throws {
+    let message = "Error: updatest: It seems the App source '/Applications/Updatest.app' is not there."
+    let detail = try #require(HomebrewClient.missingCaskAppRepair(token: "updatest", output: message))
+    #expect(detail.contains("brew reinstall --cask updatest"))
+    #expect(HomebrewClient.missingCaskAppRepair(token: "another-cask", output: message) == nil)
+    let missingDownload = message.replacingOccurrences(of: "/Applications/", with: "/opt/homebrew/Caskroom/updatest/")
+    #expect(HomebrewClient.missingCaskAppRepair(token: "updatest", output: missingDownload) == nil)
+}
+
 @Test func formulaInventoryRetainsRevisionAndVersionScheme() throws {
     let data = Data(#"{"formulae":[{"name":"example","versions":{"stable":"1.2"},"revision":4,"version_scheme":2,"dependencies":[],"installed":[{"version":"1.2_3","installed_on_request":true}],"outdated":true}],"casks":[]}"#.utf8)
     let package = try #require(decodeHomebrewInventory(data).first)

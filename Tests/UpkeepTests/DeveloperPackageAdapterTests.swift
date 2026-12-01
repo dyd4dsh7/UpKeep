@@ -35,6 +35,26 @@ import Testing
     #expect(plan.arguments == ["uninstall", "-g", "typescript"])
 }
 
+@Test func pnpmAdapterUpdatesItsOwnPackageWithSelfUpdate() throws {
+    let package = adapterPackage(manager: .pnpm, name: "pnpm")
+    guard case let .command(_, arguments, _) = try DeveloperPackageInstallAdapters.plan(
+        for: package, version: "12.25.1"
+    ) else {
+        Issue.record("Expected an executable command plan")
+        return
+    }
+    #expect(arguments == ["self-update", "12.25.1", "--dir", FileManager.default.temporaryDirectory.path])
+
+    let tool = adapterPackage(manager: .pnpm, name: "typescript")
+    guard case let .command(_, toolArguments, _) = try DeveloperPackageInstallAdapters.plan(
+        for: tool, version: "6.0.0"
+    ) else {
+        Issue.record("Expected an executable command plan")
+        return
+    }
+    #expect(toolArguments == ["add", "-g", "typescript@6.0.0"])
+}
+
 @Test func nvmNodeUninstallAdapterUsesTheSelectedRuntimeVersion() throws {
     let package = DeveloperPackage(
         name: "Node.js",

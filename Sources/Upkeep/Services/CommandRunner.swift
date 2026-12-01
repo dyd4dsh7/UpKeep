@@ -124,9 +124,18 @@ enum CommandRunner {
     ) throws -> Result {
         log?.append("Command: " + executable.lastPathComponent + " " + arguments.joined(separator: " "))
         do {
-            let result = try captureProcess(executable, arguments, environment: environment, directory: directory,
-                timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control, log: log)
-            return result
+            do {
+                return try captureProcess(executable, arguments, environment: environment, directory: directory,
+                    timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control, log: log)
+            } catch let error as NSError where executable.lastPathComponent == "pnpm"
+                && error.domain == NSPOSIXErrorDomain && error.code == Int(ENOEXEC) {
+                // pnpm's npm-installed fallback is intentionally shebangless.
+                // The kernel rejected the launch, so no command has executed yet.
+                log?.append("Retrying the pnpm launcher with /bin/sh.")
+                return try captureProcess(URL(fileURLWithPath: "/bin/sh"), [executable.path] + arguments,
+                    environment: environment, directory: directory, timeout: timeout,
+                    maximumOutputBytes: maximumOutputBytes, control: control, log: log)
+            }
         } catch {
             log?.append("Command failed: \(error.localizedDescription)")
             throw error

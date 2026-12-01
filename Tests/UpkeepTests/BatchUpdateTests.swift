@@ -2,6 +2,20 @@ import Foundation
 import Testing
 @testable import Upkeep
 
+@Test func huggingFaceUpdateStaysVisibleButLeavesBatchWhenCLIIsMissing() {
+    let models = [nil, "/fixture/hf"].enumerated().map { index, executable in
+        LocalLLMModel(id: "model-\(index)", name: "Model \(index)", variant: nil,
+            runtime: .huggingFace, installedRevision: "old", latestRevision: "new",
+            sizeBytes: nil, modifiedAt: nil, homepage: nil, executablePath: executable,
+            updateReference: "fixture/model-\(index)", isOutdated: true)
+    }
+    let plan = UpdatePlan(applicationUpdates: [], homebrewUpdates: [], macOSUpdates: [],
+        developerUpdates: [], modelUpdates: models)
+    #expect(plan.primaryUpdateCount == 2)
+    #expect(plan.batchItems == [.model(models[1])])
+    #expect(models[0].updateActionTitle == "Install hf…")
+}
+
 @MainActor
 @Test func focusedCountMatchesPlanAcrossExclusionsAndCollectionChanges() throws {
     let suite = "UpkeepTests.FocusedCount.\(UUID().uuidString)"

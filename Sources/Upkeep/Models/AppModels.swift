@@ -841,6 +841,8 @@ struct LocalLLMModel: Identifiable, Hashable, Sendable {
     let executablePath: String?
     let updateReference: String
     let isOutdated: Bool
+    var requiresHuggingFaceCLI: Bool { runtime == .huggingFace && executablePath == nil }
+    var updateActionTitle: String { requiresHuggingFaceCLI ? "Install hf…" : "Update" }
     var prereleaseChannel: PrereleaseChannel? {
         ModelReleaseChannel.detect(in: variant)
     }
@@ -849,6 +851,8 @@ struct LocalLLMModel: Identifiable, Hashable, Sendable {
 enum HomebrewPackageKind: String, Codable, Sendable {
     case formula = "Formula"
     case cask = "Cask"
+
+    var commandFlag: String { self == .formula ? "--formula" : "--cask" }
 }
 
 /// "Docker Desktop", "docker-desktop" and "Docker" all name the same product.
@@ -874,6 +878,10 @@ extension HomebrewPackage {
 
 struct HomebrewPackage: Identifiable, Hashable, Sendable {
     var id: String { "\(kind.rawValue):\(token)" }
+    var brewName: String {
+        guard kind == .formula, let tap, !tap.isEmpty, tap != "homebrew/core" else { return token }
+        return "\(tap)/\(token)"
+    }
     let token: String
     let displayName: String
     let description: String?

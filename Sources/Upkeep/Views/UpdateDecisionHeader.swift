@@ -113,6 +113,8 @@ struct UpdateDecisionHeader: View {
             if recommendedCount > 0 { parts.append("\(recommendedCount.formatted()) recommended") }
             if attention > 0 { parts.append("\(attention.formatted()) to review") }
             if systemCount > 0 { parts.append("\(systemCount.formatted()) via Software Update") }
+            let manual = store.totalUpdateCount - batchCount - systemCount
+            if manual > 0 { parts.append("\(manual.formatted()) manual") }
             return parts.joined(separator: " · ")
         }
         if systemCount > 0 {

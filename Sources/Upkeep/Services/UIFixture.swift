@@ -130,6 +130,10 @@ enum UIFixture {
         runtime: .ollama, installedRevision: "7ddbc4a1", latestRevision: "ff71828d",
         sizeBytes: 4_900_000_000, modifiedAt: nil, homepage: nil, executablePath: "/fixture/ollama",
         updateReference: "fixture-model:8b", isOutdated: true)
+    static let modelMissingCLI = LocalLLMModel(id: "huggingface:fixture/model", name: "fixture/model", variant: nil,
+        runtime: .huggingFace, installedRevision: "9ce89f2", latestRevision: "3b1584b",
+        sizeBytes: nil, modifiedAt: nil, homepage: nil, executablePath: nil,
+        updateReference: "fixture/model", isOutdated: true)
     @MainActor static func makeStore(settings: AppSettings, operationState: OperationState = .completed,
                                     makeCVEClient: (@MainActor @Sendable () -> CVEInventoryClient)? = nil) -> UpkeepStore {
         let services = UIFixtureServices(operationState: operationState)
@@ -250,7 +254,7 @@ private struct UIFixtureServices: UpdateScanning, ApplicationDiscovering, Homebr
             macOSUpdates: isWorkspace ? [UIFixture.macOSUpdate] : [],
             developerPackages: hasCVEInventory ? UIFixture.cvePackages : (operationState == .cleanupUnavailable ? [UIFixture.developerPackage] : []),
             installedDeveloperManagers: hasCVEInventory ? [.npm, .node] : (operationState == .cleanupUnavailable ? [.npm] : []),
-            localModels: isWorkspace ? [UIFixture.localModel] : []
+            localModels: isWorkspace ? [UIFixture.localModel, UIFixture.modelMissingCLI] : []
         )
     }
     func scan(app: InstalledApp, settings: ScanSettings) async -> UpdateScanner.TargetedAppReport {

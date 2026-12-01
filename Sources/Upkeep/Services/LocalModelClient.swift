@@ -2,6 +2,8 @@ import CryptoKit
 import Foundation
 
 struct LocalModelClient: Sendable {
+    static let huggingFaceCLIInstallURL = URL(string: "https://huggingface.co/docs/huggingface_hub/en/guides/cli#getting-started")!
+
     struct Report: Sendable {
         let models: [LocalLLMModel]
         let warnings: [String]

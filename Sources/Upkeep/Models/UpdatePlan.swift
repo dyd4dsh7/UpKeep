@@ -84,7 +84,7 @@ struct UpdatePlan: Sendable {
         return applicationUpdates.map(BatchUpdateItem.application)
             + unrepresentedHomebrewUpdates.map(BatchUpdateItem.homebrew)
             + developerUpdates.map(BatchUpdateItem.developer)
-            + modelUpdates.map(BatchUpdateItem.model)
+            + modelUpdates.filter { !$0.requiresHuggingFaceCLI }.map(BatchUpdateItem.model)
     }
 
     var unrepresentedHomebrewUpdates: [HomebrewPackage] {

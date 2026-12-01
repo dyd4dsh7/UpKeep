@@ -1184,7 +1184,7 @@ final class UpkeepStore: ObservableObject {
         let attemptedAt = Date()
         do {
             guard let refreshed = try await dependencies.homebrew.package(
-                token: package.token,
+                token: package.brewName,
                 kind: package.kind,
                 includePrereleases: settings.includePrereleaseUpdates
             ) else {
@@ -1665,7 +1665,7 @@ final class UpkeepStore: ObservableObject {
         let attempt = Date()
         let sourceKey = "homebrew|\(package.kind.rawValue)|\(package.token)"
         do {
-            guard let observed = try await dependencies.homebrew.package(token: package.token,
+            guard let observed = try await dependencies.homebrew.package(token: package.brewName,
                 kind: package.kind, includePrereleases: settings.includePrereleaseUpdates) else {
                 settings.recordSourceAttempt(sourceKey, at: attempt, failure: "Package is no longer reported as installed.")
                 errorMessage = "Homebrew finished, but \(package.displayName) is no longer reported as installed. Check Homebrew before retrying."
@@ -2208,7 +2208,7 @@ final class UpkeepStore: ObservableObject {
             if pinned {
                 homebrewPackages[index] = HomebrewPackage(pinning: homebrewPackages[index])
             } else if let refreshed = try? await dependencies.homebrew.package(
-                token: package.token, kind: .formula, includePrereleases: settings.scanSettings.includePrereleaseUpdates
+                token: package.brewName, kind: .formula, includePrereleases: settings.scanSettings.includePrereleaseUpdates
             ), let current = homebrewPackages.firstIndex(where: { $0.id == package.id }) {
                 homebrewPackages[current] = refreshed
             } else if let current = homebrewPackages.firstIndex(where: { $0.id == package.id }) {
@@ -2468,6 +2468,12 @@ final class UpkeepStore: ObservableObject {
     }
 
     func updateLocalModel(_ model: LocalLLMModel) async {
+        if model.requiresHuggingFaceCLI {
+            if !dependencies.externalOpener.open(LocalModelClient.huggingFaceCLIInstallURL) {
+                errorMessage = "Could not open the Hugging Face CLI installation guide."
+            }
+            return
+        }
         _ = await mutationCoordinator.withAccess(to: mutationTargets(for: .model(model)), otherwise: false) {
             await updateLocalModelUnlocked(model)
         }
@@ -2736,6 +2742,10 @@ final class UpkeepStore: ObservableObject {
                 }
 
             case let .model(model):
+                if model.requiresHuggingFaceCLI {
+                    return BatchUpdateResult(item: item, outcome: .notStarted,
+                        detail: "Install the Hugging Face CLI (hf) from the model’s update row, then refresh.")
+                }
                 guard await updateLocalModelUnlocked(model) else {
                     throw BatchUpdateError.verification(errorMessage ?? "Could not verify \(model.name).")
                 }

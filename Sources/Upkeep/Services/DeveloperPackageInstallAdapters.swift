@@ -33,7 +33,13 @@ enum DeveloperPackageInstallAdapters {
         },
         .deno: adapter { command($0, ["upgrade", "--version", $1]) },
         .npm: adapter { command($0, ["install", "-g", "\($0.name)@\($1)"]) },
-        .pnpm: adapter { command($0, ["add", "-g", "\($0.name)@\($1)"]) },
+        .pnpm: adapter { package, version in
+            if package.name == "pnpm" {
+                // Run outside the user's projects so self-update only changes the global installation.
+                return command(package, ["self-update", version, "--dir", FileManager.default.temporaryDirectory.path])
+            }
+            return command(package, ["add", "-g", "\(package.name)@\(version)"])
+        },
         .yarn: adapter { package, version in
             if package.name == "Yarn" {
                 let executable = URL(fileURLWithPath: package.executablePath)

@@ -98,6 +98,46 @@ import Testing
     #expect(environment["PNPM_HOME"] == "/Users/tester/Library/pnpm")
 }
 
+@Test func developerCommandsRunPNPMsShebanglessLauncher() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("UpkeepPNPM-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let pnpm = directory.appendingPathComponent("pnpm")
+    try Data("# pnpm fallback launcher\nprintf '%s' \"$1\"\n".utf8).write(to: pnpm)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pnpm.path)
+    let base = ["HOME": directory.path, "PATH": "/usr/bin:/bin"]
+    let argument = "a version with spaces; stays one argument"
+
+    let syncResult = captureDeveloperCommand(pnpm, [argument], baseEnvironment: base)
+    let asyncResult = await captureDeveloperCommandAsync(pnpm, [argument], baseEnvironment: base)
+    for result in [syncResult, asyncResult] {
+        #expect(result.status == 0)
+        #expect(String(decoding: result.data, as: UTF8.self) == argument)
+    }
+}
+
+@Test func uvInventoryReportsNewestInstalledPatchWhenOlderPatchesRemain() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("UpkeepUV-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    for version in ["3.10.9", "3.10.22", "3.10.20", "3.11.10"] {
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent("cpython-\(version)-macos-aarch64-none"),
+            withIntermediateDirectories: true
+        )
+    }
+    let uv = directory.appendingPathComponent("uv")
+    try Data("#!/bin/sh\nprintf '%s\\n' cpython-3.10.22-macos-aarch64-none cpython-3.11.11-macos-aarch64-none\n".utf8).write(to: uv)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: uv.path)
+
+    let report = await scanUVManagedPythons(uv.path, root: directory)
+    let python310 = try #require(report.packages.first { $0.registryIdentifier == "python:3.10" })
+    #expect(report.packages.count == 2)
+    #expect(python310.currentVersion == "3.10.22")
+    #expect(!python310.isOutdated)
+    #expect(report.packages.first { $0.registryIdentifier == "python:3.11" }?.isOutdated == true)
+}
+
 @Test func developerCommandReplacesReadOnlyRootTemporaryDirectory() {
     let executable = URL(fileURLWithPath: "/example/.bun/bin/bun")
     let environment = developerCommandEnvironment(

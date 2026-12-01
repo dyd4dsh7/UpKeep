@@ -107,7 +107,7 @@ private struct LocalModelRow: View, Equatable {
                 Button { Task { await store.updateLocalModel(model) } } label: {
                     WorkingActionLabel(
                         isWorking: isWorking,
-                        idleTitle: "Update",
+                        idleTitle: model.updateActionTitle,
                         phase: store.updatePhase(for: .localModel(model.id))
                     )
                 }
@@ -123,7 +123,7 @@ private struct LocalModelRow: View, Equatable {
                     Button("Restore Updates") { store.restore(exclusion) }
                 } else {
                     if model.isOutdated {
-                        Button("Update") { Task { await store.updateLocalModel(model) } }
+                        Button(model.updateActionTitle) { Task { await store.updateLocalModel(model) } }
                             .disabled(isWorking)
                         Divider()
                     }
@@ -208,7 +208,8 @@ struct LocalModelDetail: View {
         let isUpdating = store.isWorking(.localModel(model.id))
         return InspectorUpdateStatusCard(
             title: isUpdating ? "Updating…" : "Update available",
-            subtitle: isUpdating ? "Running \(model.runtime.rawValue)" : "Available through \(model.runtime.rawValue)",
+            subtitle: isUpdating ? "Running \(model.runtime.rawValue)"
+                : model.requiresHuggingFaceCLI ? "Hugging Face CLI required" : "Available through \(model.runtime.rawValue)",
             systemImage: isUpdating ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.down.circle.fill"
         ) {
             if let exclusion = store.exclusion(for: model) {
@@ -219,7 +220,7 @@ struct LocalModelDetail: View {
                 Button { Task { await store.updateLocalModel(model) } } label: {
                     WorkingActionLabel(
                         isWorking: isUpdating,
-                        idleTitle: "Update with \(model.runtime.rawValue)",
+                        idleTitle: model.requiresHuggingFaceCLI ? model.updateActionTitle : "Update with \(model.runtime.rawValue)",
                         phase: store.updatePhase(for: .localModel(model.id))
                     )
                 }
