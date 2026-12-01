@@ -20,5 +20,6 @@ print(match[1].strip())
 print("\nRequires macOS 14 or newer. This archive contains an Apple Silicon build.")
 print("\nDownload Upkeep.zip and verify it using Upkeep.zip.sha256 before installation.")
 if not_notarized:
-    print("\nThis build is signed locally and not notarized by Apple, so macOS blocks the")
-    print("first launch. After the checksum passes, Control-click Upkeep.app and choose Open.")
+    print("\nThis build is signed locally and has no Apple notarization ticket.")
+    print("For a manual install, verify the checksum before opening Upkeep.app.")
+    print("If macOS blocks the app, see [Apple’s instructions for opening an app](https://support.apple.com/en-us/102445).")

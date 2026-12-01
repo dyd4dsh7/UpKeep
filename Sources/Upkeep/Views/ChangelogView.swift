@@ -118,6 +118,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.25.32", date: "2 December 2026", changes: [
+            "Fixes Homebrew formula updates when a cask shares the same name and shows how to reinstall a missing cask app.",
+            "Fixes pnpm self-updates and shows the newest installed uv-managed Python patch.",
+            "Shows Hugging Face CLI setup when hf is missing and waits for it before batching model updates.",
+            "Keeps GitHub and Sparkle prereleases on their channel and shows full version numbers on hover."
+        ]),
         UpkeepRelease(version: "0.25.31", date: "24 November 2026", changes: [
             "Fixes Homebrew Adoption offering casks that conflict with an installed one, or apps outside /Applications."
         ]),

@@ -4,6 +4,14 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.25.32 — 2026-12-02
+
+- Homebrew updates target the installed formula even when a cask shares its name. If Homebrew has a receipt for a missing app, Upkeep shows the reinstall command.
+- pnpm can launch through its npm-installed shell script and updates its own global package with `pnpm self-update`.
+- uv-managed Python shows the newest installed patch for each release line, even when uv keeps older patches for pinned projects.
+- Hugging Face updates show a CLI setup link when `hf` is missing and wait for it before joining a batch.
+- GitHub and Sparkle prereleases stay on their installed channel. Version transitions show full versions on hover, and Homebrew formula rollbacks are labelled “Older version.”
+
 ## 0.25.31 — 2026-11-24
 
 - Homebrew Adoption no longer offers a cask that conflicts with one already installed. For example, UTM was offered as utm@beta while the utm cask was installed, and adopting it failed because both casks install UTM.app.
