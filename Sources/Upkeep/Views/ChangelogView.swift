@@ -118,6 +118,11 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.26.1", date: "3 December 2026", changes: [
+            "Fixes Homebrew updates that failed every time for apps such as Discord that replace Homebrew's build with their own.",
+            "Keeps checking for up to 30 minutes after opening an app's own updater, so restart-to-update apps no longer show false warnings.",
+            "Says where Upkeep sent you to finish an update, such as the developer's download page."
+        ]),
         UpkeepRelease(version: "0.26.0", date: "3 December 2026", changes: [
             "Adds Post-Quantum, which checks whether macOS, browsers, Electron apps, SSH, developer tools and web servers use NIST post-quantum key exchange (ML-KEM).",
             "Fixes macOS's SSH policy that offers classical key exchange first, with a backup and Undo, and offers the updates that help.",

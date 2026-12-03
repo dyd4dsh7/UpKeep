@@ -4,6 +4,8 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.26.1 — 2026-12-03
+
 - Upkeep no longer offers a Homebrew update for an app that updates itself when Homebrew already installed the newest version. Discord, for example, can replace Homebrew's newer build with its own, so `brew upgrade` had nothing to do and the update failed every time.
 - After opening an app's own updater, Upkeep keeps checking for up to 30 minutes, because apps such as GitHub Desktop and VS Code install the update when they restart. It warns only if the update never arrives.
 - Batch results say where Upkeep sent you, such as "Opened the developer’s download page", instead of "Opened Developer".
