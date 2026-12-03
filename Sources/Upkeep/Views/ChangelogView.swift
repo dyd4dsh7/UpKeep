@@ -118,6 +118,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.0", date: "4 December 2026", changes: [
+            "Test Server checks HTTPS servers like Cloudflare Radar's post-quantum checker, finding split ClientHello, HelloRetryRequest and unknown key share bugs, with no OpenSSL needed.",
+            "SSH tests recognise sntrup761 on Ubuntu and Debian servers and ignore RemoteCommand, and Host blocks in included files are checked.",
+            "Apply Fix for SSH is only offered when it would work and can't stop another ssh on this Mac from running.",
+            "Undo keeps settings added below Upkeep's block, and web-app shims are no longer listed as browsers."
+        ]),
         UpkeepRelease(version: "0.26.3", date: "4 December 2026", changes: [
             "Test Server reports SSH servers behind a jump host correctly, and says when this Mac's ssh can't test for ML-KEM.",
             "Says when an earlier KexAlgorithms line in ~/.ssh/config overrides Upkeep's fix, and Undo puts back an earlier fix it moved.",

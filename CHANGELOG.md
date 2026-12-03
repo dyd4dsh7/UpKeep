@@ -4,6 +4,19 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.0 — 2026-12-04
+
+- **Test Server** checks HTTPS servers the way Cloudflare Radar's post-quantum checker does, from your Mac. It looks for three bugs that break post-quantum clients: a ClientHello split across packets that the server drops, a HelloRetryRequest it can't complete, and a key share it doesn't know. Each one found comes with what to fix.
+- HTTPS tests no longer need Homebrew OpenSSL. Upkeep builds the ClientHellos itself and reads only the server's first reply, never sending a request. They also report TLS 1.2 servers, give up on an unreachable server after 8 seconds instead of 25, and test SMTP on port 465 and IMAP on 993 directly instead of with STARTTLS.
+- Coverage & Privacy says Electron 34 apps are ready, matching the check, and links to Cloudflare Radar's post-quantum page.
+- **Test Server** for SSH also offers sntrup761 by the name OpenSSH 8.5 to 9.8 use, so Ubuntu 22.04 and 24.04 and Debian 12 servers are no longer reported as classical. A `RemoteCommand` in `~/.ssh/config` no longer makes every test fail, and an older ssh earlier on the list no longer stops the test when a newer one is installed.
+- **Apply Fix…** for SSH is no longer offered when another ssh on this Mac doesn't know ML-KEM, because that ssh would refuse to run with the setting, or when an earlier `KexAlgorithms` line in your own config would override it. Upkeep tries the fix on a temporary copy of the file first. When `~/.ssh/config` is a link, as into a dotfiles repository, the confirmation warns that every computer sharing the file gets the setting, and the backup stays in `~/.ssh`.
+- **Undo** keeps the `Host *` line when settings were added below Upkeep's block, so they don't end up under the Host block above it.
+- Host blocks in files that `~/.ssh/config` includes, such as OrbStack's or Colima's, are listed and checked.
+- Chrome, Edge and Brave web-app shims are no longer listed as browsers.
+- Go advice says to set `go 1.24` or later in each program's `go.mod`, since Go keeps classical key exchange for modules with an older `go` line.
+- The **Copy** button says Copied only for the command just copied, and changes back after two seconds.
+
 ## 0.26.3 — 2026-12-04
 
 - **Test Server** for SSH reports the server itself, not the jump host, for hosts that use `ProxyJump`. Before, the jump host's key exchange could make a classical server look post-quantum.
