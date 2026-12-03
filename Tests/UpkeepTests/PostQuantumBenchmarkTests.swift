@@ -78,7 +78,7 @@ import Testing
     for result in state.serverResults {
         print("  \(result.target.display): \(result.negotiated ?? "-") \(result.isPostQuantum == true ? "post-quantum" : "")"
               + " · ML-KEM \(result.supportsMLKEM.map(String.init) ?? "-") · \(result.tlsVersion ?? "-") \(result.cipher ?? "-")"
-              + " · \(result.signature ?? "-") · bugs \(result.tlsBugs.map(\.rawValue)) of \(result.checkedTLSBugs.count) · \(result.message)")
+              + " · \(result.signature ?? "-") · expires \(result.certificateExpires.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? "-") · issuer \(result.certificateIssuer ?? "-") · problem \(result.certificateProblem.map(\.title) ?? "none") · bugs \(result.tlsBugs.map(\.rawValue)) of \(result.checkedTLSBugs.count) · \(result.message)")
     }
 }
 

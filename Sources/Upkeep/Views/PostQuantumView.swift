@@ -725,10 +725,18 @@ struct PostQuantumServerTestSheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if state.serverResults.isEmpty && !state.testingServer {
-                    Spacer(minLength: 0)
+                    if state.savedServers.isEmpty { Spacer(minLength: 0) } else { savedServerList }
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
-                        WorkspaceSectionLabel(title: "Results", count: state.serverResults.count)
+                        HStack(alignment: .firstTextBaseline) {
+                            WorkspaceSectionLabel(title: "Results", count: state.serverResults.count)
+                            Spacer()
+                            // Back to the saved servers and their last results.
+                            Button("Clear") { state.clearServerResults() }
+                                .buttonStyle(.link)
+                                .font(.callout)
+                                .disabled(state.testingServer)
+                        }
                         ScrollView {
                             VStack(spacing: 8) {
                                 if state.testingServer {
@@ -758,7 +766,12 @@ struct PostQuantumServerTestSheet: View {
                 Toggle("Check daily", isOn: $state.checksSavedServersDaily)
                     .toggleStyle(.checkbox)
                     .disabled(state.savedServers.isEmpty && !state.checksSavedServersDaily)
-                    .help("Test saved servers once a day and notify you when one changes, finds a bug or has a certificate about to expire. Notifications must be on in Settings.")
+                    .help("Test saved servers once a day and notify you when one changes, finds a bug, or has a certificate that's about to expire or no longer trusted. Notifications must be on in Settings.")
+                if state.checksSavedServersDaily, let checked = state.savedServersCheckedAt {
+                    Text("Last checked \(checked.formatted(.relative(presentation: .named)))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Done", action: done)
                     .keyboardShortcut(.cancelAction)
@@ -804,20 +817,37 @@ struct PostQuantumServerTestSheet: View {
             }
             Text(result.message).font(.callout).fixedSize(horizontal: false, vertical: true)
             if result.isPostQuantum != nil {
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                factGroup("Key Exchange") {
                     row("Chosen", result.negotiated ?? "No key exchange", monospaced: true)
                     row("ML-KEM", result.supportsMLKEM == true ? "Supported" : "Not supported")
                     if let version = result.tlsVersion { row("Protocol", version, monospaced: true) }
                     if let cipher = result.cipher { row("Cipher", cipher, monospaced: true) }
-                    if let signature = result.signature { row("Signature", signature + " · classical, not yet urgent", monospaced: false) }
-                    if let expires = result.certificateExpires {
-                        row(expires <= result.testedAt ? "Expired" : "Expires", expires.formatted(date: .abbreviated, time: .omitted))
+                    if target.protocolName == .ssh, let key = result.signature {
+                        row("Host key", key + " · classical, not yet urgent", monospaced: false)
                     }
                     if !result.checkedTLSBugs.isEmpty && result.tlsBugs.isEmpty {
                         row("TLS bugs", result.checkedTLSBugs.count == 1 ? "None found (split ClientHello)" : "None found")
                             .help(result.checkedTLSBugs.map(\.title).formatted())
                     }
                 }
+                if target.protocolName != .ssh, result.signature != nil || result.certificateExpires != nil {
+                    factGroup("Certificate") {
+                        if let key = result.signature { row("Key", key + " · classical, not yet urgent") }
+                        if let issuer = result.certificateIssuer { row("Issuer", issuer) }
+                        if let expires = result.certificateExpires {
+                            row(expires <= result.testedAt ? "Expired" : "Expires", Self.expiryText(expires, from: result.testedAt),
+                                warns: result.certificateWarning(now: result.testedAt) != nil)
+                        }
+                        if let problem = result.certificateProblem {
+                            row("Trust", problem.title, warns: true)
+                        } else if result.certificateTrusted == true {
+                            row("Trust", "Trusted for this host name")
+                        }
+                    }
+                }
+            }
+            if let problem = result.certificateProblem, problem != .expired {
+                self.warning("Certificate: \(problem.title)", problem.explanation)
             }
             if let warning = result.certificateWarning(now: result.testedAt) {
                 self.warning("Certificate", warning + " Renew it, or check that automatic renewal is working.")
@@ -829,6 +859,93 @@ struct PostQuantumServerTestSheet: View {
                 .font(.caption).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// "26 Jan 2027 · in 53 days", or the date alone once it has passed.
+    static func expiryText(_ expires: Date, from now: Date) -> String {
+        let date = expires.formatted(date: .abbreviated, time: .omitted)
+        guard expires > now else { return date }
+        let days = Calendar.current.dateComponents([.day], from: now, to: expires).day ?? 0
+        switch days {
+        case 0: return "\(date) · today"
+        case 1: return "\(date) · tomorrow"
+        default: return "\(date) · in \(days.formatted()) days"
+        }
+    }
+
+    private func factGroup<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) { rows() }
+        }
+        .padding(.top, 2)
+    }
+
+    private var savedServerList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            WorkspaceSectionLabel(title: "Saved Servers", count: state.savedServers.count)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(state.savedServers.enumerated()), id: \.element) { index, key in
+                        if index > 0 { Divider() }
+                        savedServerRow(key)
+                    }
+                }
+                .upkeepOutlinedInspectorCard()
+            }
+        }
+    }
+
+    private func savedServerRow(_ key: String) -> some View {
+        let target = PostQuantumServerTester.parseTarget(key, protocolName: .https)
+        let snapshot = state.serverSnapshots[key]
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(target?.display ?? key)
+                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(target?.protocolName.rawValue ?? "").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(Self.savedServerDetail(snapshot, now: Date()))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if let snapshot {
+                PostQuantumStatusLabel(status: snapshot.postQuantumStatus, title: snapshot.status)
+            }
+            Button("Test") { Task { await state.testServers(key, protocolName: .https) } }
+                .buttonStyle(.link)
+                .disabled(state.testingServer)
+            if let target {
+                Button("Remove", systemImage: "bookmark.slash") { state.toggleSaved(target) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Remove from saved servers")
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    /// When a saved server was last tested, and anything about its
+    /// certificate worth knowing before testing again.
+    static func savedServerDetail(_ snapshot: PostQuantumState.ServerSnapshot?, now: Date) -> String {
+        guard let snapshot else { return "Not tested since it was saved" }
+        var parts: [String] = []
+        if let checked = snapshot.checkedAt { parts.append("Tested \(checked.formatted(.relative(presentation: .named, unitsStyle: .wide)))") }
+        if let problem = snapshot.certificateProblem, !problem.hasPrefix("Expired") {
+            parts.append("certificate not trusted")
+        } else if let expires = snapshot.certificateExpires {
+            parts.append(expires <= now ? "certificate expired" : "certificate expires \(expires.formatted(date: .abbreviated, time: .omitted))")
+        }
+        return parts.isEmpty ? "Tested before" : parts.joined(separator: " · ")
     }
 
     private func warning(_ title: String, _ explanation: String) -> some View {
@@ -844,11 +961,13 @@ struct PostQuantumServerTestSheet: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func row(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+    private func row(_ label: String, _ value: String, monospaced: Bool = false, warns: Bool = false) -> some View {
         GridRow {
-            Text(label).foregroundStyle(.secondary)
+            // One width for every group, so their values line up.
+            Text(label).foregroundStyle(.secondary).frame(minWidth: 70, alignment: .leading)
             Text(value)
                 .font(monospaced ? .callout.monospaced() : .callout)
+                .foregroundStyle(warns ? AnyShapeStyle(UpkeepColors.warning(in: colorScheme)) : AnyShapeStyle(.primary))
                 .textSelection(.enabled)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -874,7 +993,7 @@ struct PostQuantumCoverageSheet: View {
                     section("What Upkeep checks",
                         "macOS networking and Safari (macOS 26 or later, without the classical fallback setting), Chrome, Edge, Brave and Chromium (131 or later), Firefox (132 or later), browser policies that turn it off, and Electron apps (Electron 34 or later). Also the SSH client, the key exchange order your SSH config and each Host block offer, OpenSSL and curl (OpenSSL 3.5 or later), Node.js, Python, Ruby and Go (1.24 or later) from Homebrew and version managers, GnuPG (2.5 or later), Caddy (2.10 or later) and nginx (OpenSSL 3.5 or later, and its ssl_ecdh_curve lines). FileVault, and large unencrypted database dumps in your home folder.")
                     section("Test Server",
-                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol, cipher and signature. HTTPS servers are also checked for the three bugs Cloudflare Radar reports: a split ClientHello, a failed HelloRetryRequest and an unknown key share. Save servers to test them again later, or have Upkeep test them daily and notify you when one changes or its certificate is about to expire.")
+                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol and cipher, and the certificate's key, issuer, expiry and whether clients trust it for that host name. HTTPS servers are also checked for the three bugs Cloudflare Radar reports: a split ClientHello, a failed HelloRetryRequest and an unknown key share. Save servers to test them again later, or have Upkeep test them daily and notify you when one changes or its certificate is about to expire.")
                     section("Already quantum-safe",
                         "Symmetric encryption and hashes such as AES-256-GCM, ChaCha20-Poly1305, SHA-256 and SHA-512, HMAC, HKDF and Argon2 hold up against quantum computers. FileVault uses AES-256. The risk is key exchange, which is what Upkeep checks.")
                     section("Signatures",

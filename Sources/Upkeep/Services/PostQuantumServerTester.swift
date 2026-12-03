@@ -112,6 +112,10 @@ struct PostQuantumServerTester: Sendable {
         /// When the server's certificate expires. Read for HTTPS and other
         /// direct TLS servers.
         var certificateExpires: Date?
+        var certificateIssuer: String?
+        /// Why clients won't trust the certificate, if they won't.
+        var certificateProblem: TLSCertificateProblem?
+        var certificateTrusted: Bool?
         let message: String
         let testedAt: Date
         /// false when the input wasn't a host name, so there is nothing to save.
@@ -309,21 +313,29 @@ struct PostQuantumServerTester: Sendable {
             return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
                           message: "Testing STARTTLS needs OpenSSL 3.5 or later. Install it with: brew install openssl@3", testedAt: now)
         }
-        func probe(_ groups: String) async -> String {
+        // The first probe prints everything, including the server's
+        // certificate, for its key and expiry; the second needs only the group.
+        func probe(_ groups: String, brief: Bool) async -> String {
             let connectHost = serverName.contains(":") ? "[\(serverName)]" : serverName
             var arguments = ["s_client", "-connect", "\(connectHost):\(target.port)"]
             // Server names are for DNS names; IP addresses are sent without one.
             if !Self.isIPAddress(serverName) { arguments += ["-servername", serverName] }
-            arguments += ["-groups", groups, "-brief"]
+            arguments += ["-groups", groups]
+            if brief {
+                arguments.append("-brief")
+            } else {
+                // Checks the name too, as a mail or database client would.
+                arguments += Self.isIPAddress(serverName) ? ["-verify_ip", serverName] : ["-verify_hostname", serverName]
+            }
             if let startTLS = target.protocolName.startTLS { arguments += ["-starttls", startTLS] }
             return await run(openSSL, arguments) ?? ""
         }
-        let preferred = await probe(Self.tlsGroups)
+        let preferred = await probe(Self.tlsGroups, brief: false)
         let preferredGroup = Self.tlsGroup(in: preferred)
         // A server that picks ML-KEM supports it; otherwise ask for it alone.
         // A server that never finished a handshake isn't asked twice.
-        let handshake = preferredGroup != nil || preferred.contains("Protocol version:")
-        let forced = !handshake || preferredGroup.map(Self.isMLKEM) == true ? preferred : await probe("X25519MLKEM768")
+        let handshake = preferredGroup != nil || Self.tlsVersion(in: preferred) != nil
+        let forced = !handshake || preferredGroup.map(Self.isMLKEM) == true ? preferred : await probe("X25519MLKEM768", brief: true)
         return Self.tlsResult(target: target, preferred: preferred, forced: forced, now: now)
     }
 
@@ -350,6 +362,9 @@ struct PostQuantumServerTester: Sendable {
                             signature: report.certificateKey, message: message, testedAt: now)
         result.tlsBugs = report.bugs
         result.certificateExpires = report.certificateExpires
+        result.certificateIssuer = report.certificateIssuer
+        result.certificateProblem = report.certificateProblem
+        result.certificateTrusted = report.certificateTrusted
         result.checkedTLSBugs = report.checked
         return result
     }
@@ -359,16 +374,25 @@ struct PostQuantumServerTester: Sendable {
     }
 
     static func tlsGroup(in output: String) -> String? {
-        (firstMatch(#"Negotiated TLS1\.3 group:\s*(\S+)"#, in: output)?.first
-            ?? firstMatch(#"(?:Server|Peer) Temp Key:\s*([^,\n]+)"#, in: output)?.first)?
-            .trimmingCharacters(in: .whitespaces)
+        if let group = firstMatch(#"Negotiated TLS1\.3 group:\s*(\S+)"#, in: output)?.first { return group }
+        // "Peer Temp Key: X25519, 253 bits", or "ECDH, secp384r1, 384 bits"
+        // for a NIST curve, where the curve is the group.
+        guard let fields = firstMatch(#"(?:Server|Peer) Temp Key:\s*([^\n]+)"#, in: output)?.first?
+            .split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }), let first = fields.first else { return nil }
+        guard first == "ECDH", fields.count > 1 else { return first }
+        switch fields[1] {
+        case "prime256v1", "secp256r1": return "P-256"
+        case "secp384r1": return "P-384"
+        case "secp521r1": return "P-521"
+        default: return fields[1]
+        }
     }
 
     static func isMLKEM(_ group: String) -> Bool { group.uppercased().contains("MLKEM") }
 
     static func tlsResult(target: Target, preferred: String, forced: String, now: Date) -> Result {
         let group = tlsGroup(in: preferred)
-        let handshake = preferred.contains("Protocol version:") || group != nil
+        let handshake = tlsVersion(in: preferred) != nil || group != nil
         guard handshake else {
             return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
                           message: connectionFailure(preferred, fallback: "The TLS handshake did not finish."), testedAt: now)
@@ -379,11 +403,25 @@ struct PostQuantumServerTester: Sendable {
         let message = pq ? "The server chose post-quantum key exchange."
             : supports ? "The server supports ML-KEM but picks classical key exchange when a client also offers it. Its operator can change that preference."
             : "The server doesn't support ML-KEM, so every connection uses classical key exchange."
+        let certificate = TLSCertificateKey.read(pem: preferred)
         return Result(target: target, negotiated: group, isPostQuantum: pq, supportsMLKEM: supports,
-                      tlsVersion: firstMatch(#"Protocol version:\s*(\S+)"#, in: preferred)?.first,
-                      cipher: firstMatch(#"Ciphersuite:\s*(\S+)"#, in: preferred)?.first,
-                      signature: firstMatch(#"Signature type:\s*(\S+)"#, in: preferred)?.first,
+                      tlsVersion: tlsVersion(in: preferred),
+                      cipher: (firstMatch(#"Ciphersuite:\s*(\S+)"#, in: preferred)
+                               ?? firstMatch(#"New, TLSv[\d.]+, Cipher is (\S+)"#, in: preferred))?.first,
+                      signature: certificate?.key
+                        ?? firstMatch(#"(?m)^(?:Peer )?[Ss]ignature type:\s*(\S+)"#, in: preferred)?.first,
+                      certificateExpires: certificate?.expires,
+                      certificateIssuer: certificate?.issuer,
+                      certificateProblem: certificate?.problem,
+                      certificateTrusted: certificate?.trusted,
                       message: message, testedAt: now)
+    }
+
+    /// The protocol, from `-brief` output ("Protocol version: TLSv1.3") or
+    /// full output ("New, TLSv1.3, Cipher is …"). A failed handshake prints
+    /// "New, (NONE)", which isn't a version.
+    static func tlsVersion(in output: String) -> String? {
+        (firstMatch(#"Protocol version:\s*(\S+)"#, in: output) ?? firstMatch(#"New, (TLSv[\d.]+), Cipher is"#, in: output))?.first
     }
 
     // MARK: SSH
@@ -465,7 +503,12 @@ struct PostQuantumServerTester: Sendable {
     }
 
     private static func connectionFailure(_ output: String, fallback: String) -> String {
-        let lowered = output.lowercased()
+        // OpenSSL printed nothing before Upkeep gave up on it.
+        if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "The server didn't answer. Check the host and port, and that the server accepts connections from this network."
+        }
+        // Full s_client output lists the session's "Timeout   : 7200 (sec)".
+        let lowered = output.lowercased().replacingOccurrences(of: "timeout   :", with: "")
         if lowered.contains("connection refused") { return "The server refused the connection." }
         if lowered.contains("timed out") || lowered.contains("timeout") { return "The connection timed out." }
         if lowered.contains("nodename nor servname") || lowered.contains("could not resolve") || lowered.contains("getaddrinfo") {

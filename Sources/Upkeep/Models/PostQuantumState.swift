@@ -72,6 +72,13 @@ final class PostQuantumState {
         var certificateExpires: Date?
         /// The certificate warning already sent, so each is sent once.
         var certificateNotice: String?
+        /// Why clients don't trust the certificate, as TLSCertificateProblem.key.
+        var certificateProblem: String?
+        var checkedAt: Date?
+        /// PostQuantumStatus, for showing saved servers before a test.
+        var statusLevel: Int?
+
+        var postQuantumStatus: PostQuantumStatus { statusLevel.flatMap(PostQuantumStatus.init(rawValue:)) ?? .unknown }
     }
 
     private(set) var serverSnapshots: [String: ServerSnapshot]
@@ -209,13 +216,19 @@ final class PostQuantumState {
         guard result.isPostQuantum != nil else { return (nil, []) }
         let name = result.target.display
         var new = ServerSnapshot(status: result.statusTitle, bugs: result.tlsBugs.map(\.rawValue),
-                                 certificateExpires: result.certificateExpires, certificateNotice: old?.certificateNotice)
+                                 certificateExpires: result.certificateExpires, certificateNotice: old?.certificateNotice,
+                                 certificateProblem: result.certificateProblem?.key, checkedAt: now,
+                                 statusLevel: result.status.rawValue)
         var changes: [String] = []
         if let old {
             if old.status != new.status { changes.append("\(name) changed from \(old.status) to \(new.status).") }
             for bug in result.tlsBugs where !old.bugs.contains(bug.rawValue) {
                 changes.append("\(name) now has the \(bug.title) bug.")
             }
+        }
+        // Expiry has its own warning below, with the date.
+        if let problem = result.certificateProblem, problem != .expired, problem.key != old?.certificateProblem {
+            changes.append("Clients don't trust the certificate for \(name): \(problem.title.lowercased()).")
         }
         if let warning = result.certificateWarning(now: now, subject: "The certificate for \(name)"),
            let expires = result.certificateExpires {
@@ -224,6 +237,11 @@ final class PostQuantumState {
             new.certificateNotice = notice
         }
         return (new, changes)
+    }
+
+    func clearServerResults() {
+        guard !testingServer else { return }
+        serverResults = []
     }
 
     func isSaved(_ target: PostQuantumServerTester.Target) -> Bool { savedServers.contains(target.key) }

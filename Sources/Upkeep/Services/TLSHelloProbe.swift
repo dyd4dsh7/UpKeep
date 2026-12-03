@@ -410,6 +410,9 @@ struct TLSHelloProbe: Sendable {
         var checked: [Bug] = []
         var certificateKey: String?
         var certificateExpires: Date?
+        var certificateIssuer: String?
+        var certificateProblem: TLSCertificateProblem?
+        var certificateTrusted: Bool?
     }
 
     /// What one connection saw: the reply to the first ClientHello, and,
@@ -512,6 +515,9 @@ struct TLSHelloProbe: Sendable {
         }
         report.certificateKey = info?.key
         report.certificateExpires = info?.expires
+        report.certificateIssuer = info?.issuer
+        report.certificateProblem = info?.problem
+        report.certificateTrusted = info?.trusted
         return report
     }
 
@@ -614,6 +620,73 @@ struct TLSHelloProbe: Sendable {
 struct TLSCertificateInfo: Equatable, Sendable {
     var key: String?
     var expires: Date?
+    /// The issuing organisation, such as "Let's Encrypt".
+    var issuer: String?
+    /// Whether clients trust the certificate for this host name; nil when
+    /// that couldn't be checked.
+    var trusted: Bool?
+    var problem: TLSCertificateProblem?
+}
+
+/// Why a client refuses a server's certificate.
+enum TLSCertificateProblem: Equatable, Hashable, Sendable {
+    case expired, notYetValid, wrongHost, untrusted, revoked
+    case other(String)
+
+    var title: String {
+        switch self {
+        case .expired: "Expired"
+        case .notYetValid: "Not valid yet"
+        case .wrongHost: "Wrong host name"
+        case .untrusted: "Not trusted"
+        case .revoked: "Revoked"
+        case .other: "Not trusted"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .expired: "The certificate has expired, so clients refuse to connect."
+        case .notYetValid: "The certificate isn't valid yet. Check the server's clock and the certificate's start date."
+        case .wrongHost: "The certificate is for a different host name, so clients refuse to connect. Add this name to the certificate, or connect with a name it covers."
+        case .untrusted: "The certificate isn't from an authority clients trust, such as a self-signed certificate or one missing its intermediate certificate."
+        case .revoked: "The certificate's authority has revoked it. Replace it."
+        case let .other(reason): "Clients won't trust the certificate: \(reason)."
+        }
+    }
+
+    /// A key that survives a relaunch, for noticing a new problem.
+    var key: String {
+        if case let .other(reason) = self { return "other:\(reason)" }
+        return title
+    }
+
+    /// From macOS's trust evaluation.
+    init(trustError error: Error) {
+        switch OSStatus((error as NSError).code) {
+        case errSecCertificateExpired: self = .expired
+        case errSecCertificateNotValidYet: self = .notYetValid
+        case errSecHostNameMismatch: self = .wrongHost
+        case errSecCertificateRevoked: self = .revoked
+        case errSecNotTrusted, errSecCreateChainFailed, errSecInvalidCertAuthority: self = .untrusted
+        default: self = .other(error.localizedDescription)
+        }
+    }
+
+    /// From OpenSSL's "Verification error: …" line.
+    init?(openSSL output: String) {
+        guard let range = output.range(of: #"Verification error:\s*([^\n]+)"#, options: .regularExpression) else { return nil }
+        let reason = output[range].replacingOccurrences(of: #"Verification error:\s*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        let lowered = reason.lowercased()
+        if lowered.contains("expired") { self = .expired }
+        else if lowered.contains("not yet valid") { self = .notYetValid }
+        else if lowered.contains("hostname mismatch") || lowered.contains("ip address mismatch") { self = .wrongHost }
+        else if lowered.contains("revoked") { self = .revoked }
+        else if lowered.contains("self-signed") || lowered.contains("self signed") || lowered.contains("issuer certificate")
+                    || lowered.contains("unable to verify") { self = .untrusted }
+        else { self = .other(reason) }
+    }
 }
 
 enum TLSCertificateKey {
@@ -625,10 +698,20 @@ enum TLSCertificateKey {
         if let serverName { sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName) }
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
-            let leaf = (SecTrustCopyCertificateChain(secTrust) as? [SecCertificate])?.first
-            // Read even when the certificate has expired, so the test can say so.
-            found.fire(leaf.map { TLSCertificateInfo(key: describe($0), expires: notValidAfter($0)) })
-            complete(false)
+            guard let leaf = (SecTrustCopyCertificateChain(secTrust) as? [SecCertificate])?.first else {
+                found.fire(nil)
+                complete(false)
+                return
+            }
+            // The trust already checks the server name. The certificate is
+            // read whether or not it's trusted, so the test can say why not.
+            SecTrustEvaluateAsyncWithError(secTrust, queue) { _, trusted, error in
+                var certificate = info(for: leaf)
+                certificate.trusted = trusted
+                if !trusted { certificate.problem = error.map(TLSCertificateProblem.init(trustError:)) ?? .untrusted }
+                found.fire(certificate)
+                complete(false)
+            }
         }, queue)
         let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort,
                                       using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
@@ -645,6 +728,35 @@ enum TLSCertificateKey {
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) { found.fire(nil) }
         }
+    }
+
+    /// The first certificate in OpenSSL output, which `s_client` prints as
+    /// the server's own.
+    static func read(pem output: String) -> TLSCertificateInfo? {
+        guard let start = output.range(of: "-----BEGIN CERTIFICATE-----"),
+              let end = output.range(of: "-----END CERTIFICATE-----", range: start.upperBound..<output.endIndex),
+              let der = Data(base64Encoded: String(output[start.upperBound..<end.lowerBound]), options: .ignoreUnknownCharacters),
+              let certificate = SecCertificateCreateWithData(nil, der as CFData) else { return nil }
+        var found = info(for: certificate)
+        found.problem = TLSCertificateProblem(openSSL: output)
+        found.trusted = found.problem != nil ? false : output.contains("Verification: OK") ? true : nil
+        return found
+    }
+
+    static func info(for certificate: SecCertificate) -> TLSCertificateInfo {
+        TLSCertificateInfo(key: describe(certificate), expires: notValidAfter(certificate), issuer: issuer(of: certificate))
+    }
+
+    /// The issuer's organisation, or its common name when it has none.
+    static func issuer(of certificate: SecCertificate) -> String? {
+        let oid = kSecOIDX509V1IssuerName
+        guard let values = SecCertificateCopyValues(certificate, [oid] as CFArray, nil) as? [CFString: Any],
+              let entry = values[oid] as? [CFString: Any],
+              let fields = entry[kSecPropertyKeyValue] as? [[CFString: Any]] else { return nil }
+        func field(_ id: String) -> String? {
+            fields.first { ($0[kSecPropertyKeyLabel] as? String) == id }?[kSecPropertyKeyValue] as? String
+        }
+        return field("2.5.4.10") ?? field("2.5.4.3")
     }
 
     static func notValidAfter(_ certificate: SecCertificate) -> Date? {

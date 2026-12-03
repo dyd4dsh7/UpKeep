@@ -128,6 +128,32 @@ private func makeState(_ suite: String) throws -> (PostQuantumState, UserDefault
     #expect(state.serverSnapshots[target.key] == nil)
 }
 
+@MainActor @Test func dailyCheckReportsAnUntrustedCertificateOnce() async throws {
+    let suite = "PostQuantumSaved.\(UUID())"
+    let (state, defaults) = try makeState(suite)
+    defer { defaults.removeTestDomain(forName: suite) }
+    let box = ReportBox()
+    state.automaticTester = tester(box)
+    var notified: [[String]] = []
+    state.notifyServerChanges = { notified.append($0) }
+    state.checksSavedServersDaily = true
+
+    box.set { $0 = report(mlkem: true, expires: now + 90 * day) }
+    await state.testServers("example.com", protocolName: .https, tester: tester(box))
+    state.toggleSaved(try #require(state.serverResults.first?.target), now: now)
+
+    box.set {
+        $0 = report(mlkem: true, expires: now + 90 * day)
+        $0.certificateProblem = .wrongHost
+        $0.certificateTrusted = false
+    }
+    await state.checkSavedServersAutomatically(now: now + day)
+    #expect(notified == [["Clients don't trust the certificate for example.com:443: wrong host name."]])
+    await state.checkSavedServersAutomatically(now: now + 2 * day)
+    #expect(notified.count == 1)
+    #expect(state.serverSnapshots.values.first?.checkedAt == now + 2 * day)
+}
+
 @MainActor @Test func manualTestsUpdateTheRecordSoTheDailyCheckDoesNotRepeatThem() async throws {
     let suite = "PostQuantumSaved.\(UUID())"
     let (state, defaults) = try makeState(suite)

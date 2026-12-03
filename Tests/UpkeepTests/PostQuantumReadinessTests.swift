@@ -410,6 +410,91 @@ private final class CommandLog: @unchecked Sendable {
     #expect(Tester.splitTargets("a.com, b.com\nc.com;d.com  e.com") == ["a.com", "b.com", "c.com", "d.com", "e.com"])
 }
 
+@Test func starttlsResultsReadTheCertificateFromFullOpenSSLOutput() {
+    // What `openssl s_client -starttls smtp` prints without -brief, trimmed.
+    let output = """
+    CONNECTED(00000005)
+    ---
+    Server certificate
+    -----BEGIN CERTIFICATE-----
+    MIIBajCCARCgAwIBAgIUdwGq74Lo/FFcJAybNTF3ouLsFp8wCgYIKoZIzj0EAwIw
+    GzEZMBcGA1UEAwwQbWFpbC5leGFtcGxlLmNvbTAeFw0yNjAxMDEwMDAwMDBaFw0y
+    NzAzMDExMjAwMDBaMBsxGTAXBgNVBAMMEG1haWwuZXhhbXBsZS5jb20wWTATBgcq
+    hkjOPQIBBggqhkjOPQMBBwNCAATcF+yHd/TwP5EaZeICWLdUifq/vsO+QaORwPVJ
+    4yL4u2LH61NH+T7nTCUvRPYIHZN5+XYUz5brkxod22WL7JJjozIwMDAdBgNVHQ4E
+    FgQUy4CKcD6SEewgBL+JSb1UaWqD3CMwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO
+    PQQDAgNIADBFAiBo8lVCanUP9y+XIOh3MrPt8Xoi2EB+ML1YtROHBdwwQAIhAPmj
+    ibRRE9X8+N8GVdQsoQJPnF86cbmX6i4Gpj4fQ9uZ
+    -----END CERTIFICATE-----
+    subject=CN=mail.example.com
+    ---
+    Peer signature type: ecdsa_secp256r1_sha256
+    Peer Temp Key: X25519, 253 bits
+    ---
+    New, TLSv1.2, Cipher is ECDHE-ECDSA-AES128-GCM-SHA256
+    SSL-Session:
+        Protocol  : TLSv1.2
+        Timeout   : 7200 (sec)
+    """
+    let target = PostQuantumServerTester.Target(host: "mail.example.com", port: 587, protocolName: .smtp)
+    let result = PostQuantumServerTester.tlsResult(target: target, preferred: output, forced: output, now: Date())
+    #expect(result.tlsVersion == "TLSv1.2")
+    #expect(result.cipher == "ECDHE-ECDSA-AES128-GCM-SHA256")
+    #expect(result.negotiated == "X25519")
+    #expect(result.signature == "ECDSA P-256")
+    #expect(PostQuantumServerTester.tlsResult(target: target, preferred: "", forced: "", now: Date()).message
+        .hasPrefix("The server didn't answer."))
+    #expect(PostQuantumServerTester.tlsGroup(in: "Peer Temp Key: ECDH, secp384r1, 384 bits") == "P-384")
+    #expect(PostQuantumServerTester.tlsGroup(in: "Server Temp Key: ECDH, prime256v1, 256 bits") == "P-256")
+    #expect(PostQuantumServerTester.tlsGroup(in: "Negotiated TLS1.3 group: X25519MLKEM768\nPeer Temp Key: X25519, 253 bits") == "X25519MLKEM768")
+    // notAfter=Mar  1 12:00:00 2027 GMT
+    #expect(result.certificateExpires == Date(timeIntervalSince1970: 1_803_902_400))
+    // Self-signed, so it names itself as the issuer.
+    #expect(result.certificateIssuer == "mail.example.com")
+    // No verification line: trust is unknown, not assumed.
+    #expect(result.certificateTrusted == nil && result.certificateProblem == nil)
+
+    let verified = PostQuantumServerTester.tlsResult(target: target, preferred: output + "\nVerification: OK\n", forced: output, now: Date())
+    #expect(verified.certificateTrusted == true)
+    let mismatch = PostQuantumServerTester.tlsResult(target: target, preferred: output + "\nVerification error: hostname mismatch\n",
+                                                     forced: output, now: Date())
+    #expect(mismatch.certificateTrusted == false)
+    #expect(mismatch.certificateProblem == .wrongHost)
+}
+
+@Test func openSSLVerificationErrorsBecomePlainReasons() {
+    func problem(_ line: String) -> TLSCertificateProblem? { TLSCertificateProblem(openSSL: "Verification error: \(line)\n") }
+    #expect(problem("certificate has expired") == .expired)
+    #expect(problem("certificate is not yet valid") == .notYetValid)
+    #expect(problem("hostname mismatch") == .wrongHost)
+    #expect(problem("self-signed certificate") == .untrusted)
+    #expect(problem("unable to get local issuer certificate") == .untrusted)
+    #expect(problem("certificate revoked") == .revoked)
+    #expect(problem("something new") == .other("something new"))
+    #expect(TLSCertificateProblem(openSSL: "Verification: OK") == nil)
+    #expect(TLSCertificateProblem(trustError: NSError(domain: NSOSStatusErrorDomain, code: Int(errSecHostNameMismatch))) == .wrongHost)
+    #expect(TLSCertificateProblem(trustError: NSError(domain: NSOSStatusErrorDomain, code: Int(errSecCertificateRevoked))) == .revoked)
+}
+
+@MainActor @Test func savedServerRowsAndExpiryReadPlainly() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day: TimeInterval = 24 * 60 * 60
+    #expect(PostQuantumServerTestSheet.expiryText(now + 53 * day, from: now).hasSuffix(" · in 53 days"))
+    #expect(PostQuantumServerTestSheet.expiryText(now + day, from: now).hasSuffix(" · tomorrow"))
+    #expect(!PostQuantumServerTestSheet.expiryText(now - day, from: now).contains("·"))
+
+    #expect(PostQuantumServerTestSheet.savedServerDetail(nil, now: now) == "Not tested since it was saved")
+    var snapshot = PostQuantumState.ServerSnapshot(status: "Post-quantum", certificateExpires: now + 30 * day, checkedAt: now - 3_600,
+                                                   statusLevel: PostQuantumStatus.ready.rawValue)
+    #expect(snapshot.postQuantumStatus == .ready)
+    let detail = PostQuantumServerTestSheet.savedServerDetail(snapshot, now: now)
+    #expect(detail.hasPrefix("Tested ") && detail.contains("certificate expires"))
+    snapshot.certificateProblem = TLSCertificateProblem.wrongHost.key
+    #expect(PostQuantumServerTestSheet.savedServerDetail(snapshot, now: now).hasSuffix("certificate not trusted"))
+    // Records from 0.27.2 have no level yet.
+    #expect(PostQuantumState.ServerSnapshot(status: "Classical only").postQuantumStatus == .unknown)
+}
+
 @Test func serverResultsReportTheDefaultAndForcedKeyExchange() {
     let now = Date()
     let target = PostQuantumServerTester.Target(host: "cloudflare.com", port: 443, protocolName: .https)
@@ -436,6 +521,8 @@ private final class CommandLog: @unchecked Sendable {
     #expect(unsupported.supportsMLKEM == false)
     #expect(PostQuantumServerTester.tlsResult(target: target, preferred: "connect:errno=61\nConnection refused",
                                               forced: "", now: now).isPostQuantum == nil)
+    #expect(PostQuantumServerTester.tlsResult(target: target, preferred: "Didn't find STARTTLS in server response\nNew, (NONE), Cipher is (NONE)\n    Timeout   : 7200 (sec)",
+                                              forced: "", now: now).message == "The server didn't offer STARTTLS.")
 
     let host = PostQuantumServerTester.Target(host: "github.com", port: 22, protocolName: .ssh)
     let sshOutput = """
@@ -515,7 +602,7 @@ private final class CommandLog: @unchecked Sendable {
     #expect(result.target.protocolName == .postgres)
     // ML-KEM chosen by default, so no second probe.
     #expect(recorded.all == ["/opt/homebrew/bin/openssl s_client -connect db.example.com:5432 -servername db.example.com -groups "
-        + PostQuantumServerTester.tlsGroups + " -brief -starttls postgres"])
+        + PostQuantumServerTester.tlsGroups + " -verify_hostname db.example.com -starttls postgres"])
 }
 
 @MainActor @Test func savedServersPersistAndRetest() async throws {
