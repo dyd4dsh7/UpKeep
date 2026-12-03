@@ -303,7 +303,6 @@ private struct UIFixtureServices: UpdateScanning, ApplicationDiscovering, Homebr
     }
     @MainActor func quit(_ apps: [InstalledApp]) async throws { throw UIFixtureError.mutationBlocked }
 }
-#endif
 
 // MARK: - Post-Quantum
 
@@ -362,3 +361,4 @@ extension UIFixture {
         )
     }
 }
+#endif
