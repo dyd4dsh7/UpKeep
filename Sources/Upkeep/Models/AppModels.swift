@@ -914,6 +914,9 @@ struct HomebrewPackage: Identifiable, Hashable, Sendable {
     var autoUpdates = false
     /// App bundles the cask installs, such as `Docker.app` for docker-desktop.
     var appArtifactNames: [String] = []
+    /// The version in Homebrew's receipt, kept when `installedVersion` is
+    /// replaced with the app's own version, so reconciling twice agrees.
+    var homebrewRecordedVersion: String? = nil
     /// `brew pin` holds a formula at its installed version; `brew upgrade`
     /// skips it, so Upkeep shows it as current.
     var isPinned = false

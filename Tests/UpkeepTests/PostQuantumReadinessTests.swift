@@ -18,7 +18,7 @@ private let modernKex = "curve25519-sha256\nsntrup761x25519-sha512\nmlkem768x255
     #expect(finding.version == "10.6")
     #expect(finding.summary.contains("ecdh-sha2-nistp256"))
     #expect(finding.summary.contains("/etc/ssh/crypto.conf"))
-    #expect(finding.copyableFix == "KexAlgorithms ^mlkem768x25519-sha256")
+    #expect(finding.copyableFix == "Host *\n    KexAlgorithms ^mlkem768x25519-sha256")
 }
 
 @Test func sshIsReadyWhenMLKEMIsOfferedFirst() {
@@ -92,9 +92,15 @@ private let modernKex = "curve25519-sha256\nsntrup761x25519-sha512\nmlkem768x255
     #expect(status("com.microsoft.edgemac", "143.0.3650.66") == .ready)
     #expect(status("org.mozilla.firefox", "131.0.3") == .actionNeeded)
     #expect(status("org.mozilla.firefox", "132.0") == .ready)
-    #expect(status("com.apple.Safari", "26.2") == .ready)
-    #expect(status("com.apple.Safari", "18.6") == .actionNeeded)
-    #expect(status("com.apple.Safari", "") == .unknown)
+    // Safari follows macOS networking: Apple ships Safari 26 to macOS 15 too.
+    func safari(_ version: String, macOS: Int?) -> PostQuantumStatus? {
+        PostQuantumRules.browser(bundleIdentifier: "com.apple.Safari", name: "Safari", version: version,
+                                 path: "/Applications/Safari.app", macOSMajor: macOS)?.status
+    }
+    #expect(safari("26.2", macOS: 26) == .ready)
+    #expect(safari("26.1", macOS: 15) == .actionNeeded)
+    #expect(safari("18.6", macOS: 27) == .ready)
+    #expect(safari("26.2", macOS: nil) == .unknown)
     #expect(status("com.example.Other", "1.0") == nil)
 }
 
@@ -371,13 +377,24 @@ private final class CommandLog: @unchecked Sendable {
     func target(_ input: String, _ protocolName: Tester.ServerProtocol = .https) -> Tester.Target? {
         Tester.parseTarget(input, protocolName: protocolName)
     }
-    #expect(target("https://example.com/path") == .init(host: "example.com", port: 443, protocolName: .https))
+    #expect(target("https://example.com/path") == .init(host: "example.com", port: nil, protocolName: .https))
     #expect(target("example.com:8443") == .init(host: "example.com", port: 8443, protocolName: .https))
-    #expect(target("git@github.com", .ssh) == .init(host: "git@github.com", port: 22, protocolName: .ssh))
+    // Without a typed port, SSH uses the Port in ~/.ssh/config.
+    #expect(target("git@github.com", .ssh) == .init(host: "git@github.com", port: nil, protocolName: .ssh))
+    #expect(target("box", .ssh)?.display == "box")
+    #expect(target("git.example.com:22") == .init(host: "git.example.com", port: 22, protocolName: .ssh))
+    #expect(target("[::1]:8443") == .init(host: "::1", port: 8443, protocolName: .https))
+    #expect(target("fe80::1") == .init(host: "fe80::1", port: nil, protocolName: .https))
+    let ipv6 = PostQuantumServerTester.Target(host: "::1", port: 443, protocolName: .https)
+    #expect(ipv6.key == "[::1]:443:https")
+    #expect(target(ipv6.key) == ipv6)
+    let alias = PostQuantumServerTester.Target(host: "box", port: nil, protocolName: .ssh)
+    #expect(alias.key == "box:ssh")
+    #expect(target(alias.key) == alias)
     // A database port implies STARTTLS for that database.
     #expect(target("db.example.com:5432") == .init(host: "db.example.com", port: 5432, protocolName: .postgres))
-    #expect(target("postgresql://db.example.com") == .init(host: "db.example.com", port: 5432, protocolName: .postgres))
-    #expect(target("mail.example.com", .smtp) == .init(host: "mail.example.com", port: 587, protocolName: .smtp))
+    #expect(target("postgresql://db.example.com") == .init(host: "db.example.com", port: nil, protocolName: .postgres))
+    #expect(target("mail.example.com", .smtp)?.port == 587)
     // Saved servers round-trip through their key.
     let saved = Tester.Target(host: "db.example.com", port: 6543, protocolName: .mysql)
     #expect(target(saved.key) == saved)
@@ -458,6 +475,15 @@ private final class CommandLog: @unchecked Sendable {
     let https = await tester.test("example.com", protocolName: .https)
     #expect(https.isPostQuantum == nil)
     #expect(https.message.contains("brew install openssl@3"))
+
+    // No typed port: ssh uses the Port in ~/.ssh/config. A typed one is passed.
+    #expect(recorded.all.allSatisfy { !$0.contains(" -p ") })
+    _ = await tester.test("box:2222", protocolName: .ssh)
+    #expect(recorded.all.last?.contains(" -p 2222 ") == true)
+
+    // Input that isn't a host gives a result that can't be saved.
+    #expect(await tester.test("bad host!", protocolName: .https).isValidTarget == false)
+    #expect(https.isValidTarget)
 }
 
 @Test func startTLSProbesUseTheDatabaseProtocol() async {
@@ -489,14 +515,14 @@ private final class CommandLog: @unchecked Sendable {
     )
     let state = PostQuantumState(defaults: defaults)
     await state.testServers("github.com, gitlab.com github.com", protocolName: .ssh, tester: tester)
-    // Repeats replace the earlier result.
-    #expect(state.serverResults.map(\.target.host) == ["gitlab.com", "github.com"])
-    let github = try #require(state.serverResults.last?.target)
+    // Repeats are tested once; results keep the order they were entered.
+    #expect(state.serverResults.map(\.target.host) == ["github.com", "gitlab.com"])
+    let github = try #require(state.serverResults.first?.target)
     state.toggleSaved(github)
     #expect(state.isSaved(github))
 
     let reopened = PostQuantumState(defaults: defaults)
-    #expect(reopened.savedServers == ["github.com:22:ssh"])
+    #expect(reopened.savedServers == ["github.com:ssh"])
     await reopened.testSavedServers(tester: tester)
     #expect(reopened.serverResults.map(\.target) == [github])
     reopened.toggleSaved(github)
@@ -505,29 +531,35 @@ private final class CommandLog: @unchecked Sendable {
 
 // MARK: - SSH config fix
 
-@Test func sshConfigFixBacksUpPrependsAndUndoes() throws {
+@Test func sshConfigFixAppendsAHostBlockAndUndoKeepsLaterEdits() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("upkeep-ssh-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
     let config = directory.appendingPathComponent(".ssh/config")
     try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let original = "Host roofcloud\n  HostName 10.0.0.2\n"
+    // An old server that needs its own key exchange must keep it: ssh uses
+    // the first value it reads, so Upkeep's block goes after every Host block.
+    let original = "Host oldnas\n  KexAlgorithms +diffie-hellman-group14-sha1\n"
     try original.write(to: config, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
 
     let editor = SSHConfigEditor(configURL: config)
     let change = try editor.apply(now: Date(timeIntervalSince1970: 0))
     let updated = try String(contentsOf: config, encoding: .utf8)
-    #expect(updated.hasPrefix(SSHConfigEditor.marker + "\n" + PostQuantumRules.sshConfigFix + "\n\n"))
-    #expect(updated.hasSuffix(original))
+    #expect(updated == original + "\n" + SSHConfigEditor.block + "\n")
+    #expect(SSHConfigEditor.block.hasSuffix("Host *\n    " + PostQuantumRules.sshConfigFix))
     #expect(SSHConfigEditor.isApplied(updated))
     #expect(try String(contentsOf: #require(change.backup), encoding: .utf8) == original)
     let mode = try FileManager.default.attributesOfItem(atPath: config.path)[.posixPermissions] as? NSNumber
     #expect(mode?.intValue == 0o600)
     #expect(throws: SSHConfigEditor.Failure.self) { try editor.apply() }
 
-    try editor.undo(change)
-    #expect(try String(contentsOf: config, encoding: .utf8) == original)
+    // Undo removes only Upkeep's lines, so a Host added since Apply stays.
+    try (updated + "Host work\n  HostName 10.0.0.9\n").write(to: config, atomically: true, encoding: .utf8)
+    #expect(try editor.undo(change) == .removed)
+    #expect(try String(contentsOf: config, encoding: .utf8) == original + "Host work\n  HostName 10.0.0.9\n")
     #expect(!FileManager.default.fileExists(atPath: change.backup!.path))
+    // Nothing left to remove: say so rather than claim a restore.
+    #expect(try editor.undo(change) == .notFound)
 }
 
 @Test func sshConfigFixCreatesAMissingConfigAndRemovesItOnUndo() throws {
@@ -539,13 +571,32 @@ private final class CommandLog: @unchecked Sendable {
     #expect(change.backup == nil)
     let folderMode = try FileManager.default.attributesOfItem(atPath: config.deletingLastPathComponent().path)[.posixPermissions] as? NSNumber
     #expect(folderMode?.intValue == 0o700)
-    try editor.undo(change)
+    #expect(try editor.undo(change) == .deletedFile)
     #expect(!FileManager.default.fileExists(atPath: config.path))
+
+    // A file Upkeep created but you've added to since is kept, minus Upkeep's lines.
+    let again = try editor.apply()
+    try (SSHConfigEditor.block + "\nHost work\n").write(to: config, atomically: true, encoding: .utf8)
+    #expect(try editor.undo(again) == .removed)
+    #expect(try String(contentsOf: config, encoding: .utf8) == "Host work\n")
 }
 
-@Test func sshFixIsOnlyAppliedWhenTheLineComesFirst() {
-    #expect(!SSHConfigEditor.isApplied("Host a\n  \(PostQuantumRules.sshConfigFix)\n"))
-    #expect(SSHConfigEditor.isApplied("# comment\n\n\(PostQuantumRules.sshConfigFix)\nHost a\n"))
+@Test func sshFixFromEarlierVersionsMovesToTheEnd() throws {
+    // 0.26.0 and 0.26.1 put the bare line at the top, overriding Host blocks.
+    let legacy = SSHConfigEditor.legacyBlock + "\nHost oldnas\n  KexAlgorithms +diffie-hellman-group14-sha1\n"
+    #expect(SSHConfigEditor.hasLegacyFix(legacy))
+    #expect(!SSHConfigEditor.isApplied(legacy))
+    #expect(SSHConfigEditor.updatedContents(legacy)
+        == "Host oldnas\n  KexAlgorithms +diffie-hellman-group14-sha1\n\n" + SSHConfigEditor.block + "\n")
+    #expect(PostQuantumRules.hasOtherKexAlgorithms(inConfig: legacy))
+    #expect(!PostQuantumRules.hasOtherKexAlgorithms(inConfig: SSHConfigEditor.legacyBlock + "Host a\n  User me\n"))
+
+    let flagged = PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.2p1", supportedKex: modernKex,
+                                       effectiveConfig: preferredSSHConfig, legacyFixWithHostOverrides: true)
+    #expect(flagged.status == .actionNeeded)
+    #expect(flagged.fix == .sshConfig)
+    #expect(PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.2p1", supportedKex: modernKex,
+                                 effectiveConfig: preferredSSHConfig).status == .ready)
 }
 
 // MARK: - Updates
@@ -602,4 +653,44 @@ private final class CommandLog: @unchecked Sendable {
     let node = PostQuantumRules.node(path: "/Users/me/.nvm/versions/node/v24.1.0/bin/node", output: "v24.1.0 3.5.9")
     #expect(node.subtitle == "nvm · 24.1.0")
     #expect(PostQuantumRules.macOS(version: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)).subtitle == "Part of macOS · 27.3")
+}
+
+@MainActor @Test func serversAreTestedAtOnceAndKeepTheirOrder() async throws {
+    let suite = "upkeep-pq-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let running = ConcurrentProbeCounter()
+    // The first server answers last, so results arrive out of order.
+    let tester = PostQuantumServerTester(
+        run: { _, arguments in
+            await running.enter()
+            if arguments.contains("slow.example") { try? await Task.sleep(for: .milliseconds(150)) }
+            else { try? await Task.sleep(for: .milliseconds(30)) }
+            await running.leave()
+            return "debug1: kex: algorithm: mlkem768x25519-sha256\n"
+        },
+        isExecutable: { $0 == "/usr/bin/ssh" },
+        openSSLVersion: { _ in nil }
+    )
+    let state = PostQuantumState(defaults: defaults)
+    await state.testServers("slow.example, a.example, b.example, SLOW.example", protocolName: .ssh, tester: tester)
+    #expect(state.serverResults.map(\.target.host) == ["slow.example", "a.example", "b.example"])
+    #expect(await running.peak > 1)
+
+    // A later test goes above the earlier results and replaces its own.
+    await state.testServers("b.example", protocolName: .ssh, tester: tester)
+    #expect(state.serverResults.map(\.target.host) == ["b.example", "slow.example", "a.example"])
+}
+
+@Test func serverProbesShareTheNetworkPoolPerServer() {
+    #expect(PostQuantumServerTester.admissionKey(for: ["s_client", "-connect", "Example.com:443", "-brief"]) == "network:example.com:443")
+    #expect(PostQuantumServerTester.admissionKey(for: ["-v", "-o", "BatchMode=yes", "--", "git@github.com", "true"]) == "network:github.com")
+    #expect(PostQuantumServerTester.admissionKey(for: ["version"]) == "network:post-quantum-server-test")
+}
+
+private actor ConcurrentProbeCounter {
+    private var current = 0
+    private(set) var peak = 0
+    func enter() { current += 1; peak = max(peak, current) }
+    func leave() { current -= 1 }
 }

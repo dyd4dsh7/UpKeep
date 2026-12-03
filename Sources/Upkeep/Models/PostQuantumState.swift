@@ -67,7 +67,7 @@ final class PostQuantumState {
         savedServers = defaults.stringArray(forKey: Self.savedServersKey) ?? []
     }
 
-    /// Tests each server in `input`, one after another.
+    /// Tests every server in `input` at once. Each result shows as it arrives.
     func testServers(_ input: String, protocolName: PostQuantumServerTester.ServerProtocol,
                      tester: PostQuantumServerTester = .live) async {
         await test(PostQuantumServerTester.splitTargets(input), protocolName: protocolName, tester: tester)
@@ -79,14 +79,30 @@ final class PostQuantumState {
 
     private func test(_ targets: [String], protocolName: PostQuantumServerTester.ServerProtocol,
                       tester: PostQuantumServerTester) async {
+        // "github.com" and "github.com:443" are the same server, tested once.
         var seen: Set<String> = []
-        let targets = targets.filter { seen.insert($0.lowercased()).inserted }
+        let targets = targets.filter {
+            seen.insert(PostQuantumServerTester.parseTarget($0, protocolName: protocolName)?.key.lowercased() ?? $0.lowercased()).inserted
+        }
         guard !testingServer, !targets.isEmpty else { return }
         testingServer = true
-        for target in targets {
-            let result = await tester.test(target, protocolName: protocolName)
-            serverResults.removeAll { $0.target == result.target }
-            serverResults.insert(result, at: 0)
+        // CommandRunner limits how many probes run at once, so a long list
+        // can't open too many connections, and one slow server no longer
+        // holds up the rest.
+        // Results go to the top in the order they were entered, each placed
+        // as it arrives, so rows already shown never move.
+        await withTaskGroup(of: (Int, PostQuantumServerTester.Result).self) { group in
+            for (index, target) in targets.enumerated() {
+                group.addTask { (index, await tester.test(target, protocolName: protocolName)) }
+            }
+            var shown: [Int] = []
+            for await (index, result) in group {
+                // Earlier results for the same server sit below this batch.
+                serverResults.removeAll { $0.target == result.target }
+                let position = min(shown.filter { $0 < index }.count, serverResults.count)
+                shown.append(index)
+                serverResults.insert(result, at: position)
+            }
         }
         testingServer = false
     }
@@ -102,29 +118,36 @@ final class PostQuantumState {
         defaults.set(savedServers, forKey: Self.savedServersKey)
     }
 
-    func applySSHFix(editor: SSHConfigEditor = .user, apps: [InstalledApp]) {
+    /// Adds the setting. The caller checks again afterwards, so fixture
+    /// builds re-check their sample Mac rather than this one.
+    func applySSHFix(editor: SSHConfigEditor = .user) {
         do {
             let change = try editor.apply()
             sshChange = change
-            sshMessage = change.backup == nil
-                ? "Created ~/.ssh/config with the post-quantum setting."
-                : "Added the post-quantum setting to the top of ~/.ssh/config. The previous file is saved as \(change.backup!.lastPathComponent)."
+            sshMessage = change.backup.map {
+                "Added the post-quantum setting to the end of ~/.ssh/config. The previous file is saved as \($0.lastPathComponent)."
+            } ?? "Created ~/.ssh/config with the post-quantum setting."
         } catch {
             sshMessage = error.localizedDescription
         }
-        start(apps: apps)
     }
 
-    func undoSSHFix(editor: SSHConfigEditor = .user, apps: [InstalledApp]) {
+    /// Removes only Upkeep's lines, and says what actually happened.
+    func undoSSHFix(editor: SSHConfigEditor = .user) {
         guard let change = sshChange else { return }
         do {
-            try editor.undo(change)
+            switch try editor.undo(change) {
+            case .removed:
+                sshMessage = "Removed the post-quantum setting from ~/.ssh/config. Anything else in the file was kept."
+            case .deletedFile:
+                sshMessage = "Removed ~/.ssh/config, which Upkeep had created."
+            case .notFound:
+                sshMessage = "The post-quantum setting is no longer in ~/.ssh/config, so nothing was changed."
+            }
             sshChange = nil
-            sshMessage = "Restored ~/.ssh/config to how it was."
         } catch {
             sshMessage = "Upkeep couldn’t undo the change: \(error.localizedDescription)"
         }
-        start(apps: apps)
     }
 
     /// Things to act on first, then by component kind and name.

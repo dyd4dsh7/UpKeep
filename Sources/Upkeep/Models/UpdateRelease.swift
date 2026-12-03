@@ -24,7 +24,7 @@ extension HomebrewPackage {
             // from the cask's. When Homebrew already installed this version and
             // the app is older, the app's own updater moved it back (Discord
             // replaces itself with its channel's build), so Homebrew can't help.
-            guard installedVersion != currentVersion else {
+            guard (homebrewRecordedVersion ?? installedVersion) != currentVersion else {
                 return replacing(installedVersion: app.installedVersion, isOutdated: false)
             }
             return replacing(installedVersion: app.installedVersion, isOutdated: true)
@@ -33,12 +33,14 @@ extension HomebrewPackage {
     }
 
     private func replacing(installedVersion: String, isOutdated: Bool) -> HomebrewPackage {
-        HomebrewPackage(
+        var package = HomebrewPackage(
             token: token, displayName: displayName, description: description, homepage: homepage,
             license: license, installedVersion: installedVersion, currentVersion: currentVersion,
             kind: kind, isOutdated: isOutdated, isDependency: isDependency, dependencies: dependencies,
             versionScheme: versionScheme, tap: tap, autoUpdates: autoUpdates, appArtifactNames: appArtifactNames
         )
+        package.homebrewRecordedVersion = homebrewRecordedVersion ?? self.installedVersion
+        return package
     }
 }
 

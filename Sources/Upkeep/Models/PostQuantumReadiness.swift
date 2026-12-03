@@ -62,7 +62,7 @@ enum PostQuantumComponentKind: String, Sendable, CaseIterable {
 
 /// A fix Upkeep can carry out or open, beyond updates found in its inventory.
 enum PostQuantumFix: Hashable, Sendable {
-    /// Add `PostQuantumRules.sshConfigFix` to the top of ~/.ssh/config.
+    /// Add `PostQuantumRules.sshConfigBlock` to the end of ~/.ssh/config.
     case sshConfig
     /// Open a System Settings pane, such as FileVault.
     case openSettings(String)
@@ -158,9 +158,12 @@ enum PostQuantumRules {
     static let gnuPGVersion = "2.5"
     /// OpenSSH 9.9 added mlkem768x25519-sha256; 10.0 made it the default.
     static let openSSHVersion = "9.9"
-    /// The line people add to the top of ~/.ssh/config. It must come before
-    /// any Host or Match block so it applies to every host.
+    /// The setting that offers ML-KEM first, kept in the client's other order.
     static let sshConfigFix = "KexAlgorithms ^mlkem768x25519-sha256"
+    /// What goes at the end of ~/.ssh/config. ssh keeps the first value it
+    /// reads, so Host blocks above keep their own settings, and this still
+    /// comes before the system file.
+    static let sshConfigBlock = "Host *\n    \(sshConfigFix)"
 
     static func isSystemPath(_ path: String) -> Bool {
         path.hasPrefix("/usr/bin/") || path.hasPrefix("/bin/") || path.hasPrefix("/System/")
@@ -230,8 +233,10 @@ enum PostQuantumRules {
 
     /// `policyDisabled` is true when a PostQuantumKeyAgreementEnabled policy
     /// or Firefox's security.tls.enable_kyber preference turns it off.
+    /// Safari uses macOS networking, and Apple ships Safari 26 to macOS 14 and
+    /// 15 too, so WebKit browsers are judged by `macOSMajor`, not their own version.
     static func browser(bundleIdentifier: String?, name: String, version: String, path: String,
-                        policyDisabled: Bool = false) -> PostQuantumFinding? {
+                        policyDisabled: Bool = false, macOSMajor operatingSystemMajor: Int? = nil) -> PostQuantumFinding? {
         guard let identifier = bundleIdentifier, let engine = browserEngine(bundleIdentifier: identifier) else { return nil }
         let minimum: Int
         let updateHint: String
@@ -247,13 +252,17 @@ enum PostQuantumRules {
             updateHint = "Safari updates with macOS. Update to macOS 26 or later."
         }
         let id = "app|" + path
-        guard let major = majorVersion(version) else {
+        let judged = engine == .webKit ? operatingSystemMajor : majorVersion(version)
+        guard let major = judged else {
             return PostQuantumFinding(id: id, name: name, kind: .browser, version: version, path: path,
                                       status: .unknown, summary: "Upkeep could not read this browser's version.")
         }
         guard major >= minimum else {
             return PostQuantumFinding(id: id, name: name, kind: .browser, version: version, path: path, status: .actionNeeded,
-                                      summary: "This version uses classical key exchange for HTTPS.", action: updateHint,
+                                      summary: engine == .webKit
+                                        ? "Safari uses macOS networking, which uses classical key exchange before macOS \(macOSMajor)."
+                                        : "This version uses classical key exchange for HTTPS.",
+                                      action: updateHint,
                                       fix: engine == .webKit ? .macOSUpdate : nil)
         }
         if policyDisabled {
@@ -274,8 +283,11 @@ enum PostQuantumRules {
     /// `versionOutput` is `ssh -V`, `supportedKex` is `ssh -Q kex`, and
     /// `effectiveConfig` is `ssh -G <host>`, which shows the order this
     /// client offers key exchange in after every config file is applied.
+    /// `legacyFixWithHostOverrides` is true when Upkeep 0.26.0 or 0.26.1 put
+    /// the setting at the top of ~/.ssh/config and a Host block sets its own
+    /// KexAlgorithms, which that line silently overrides.
     static func ssh(path: String, versionOutput: String, supportedKex: String?, effectiveConfig: String?,
-                    homebrewFormula: String? = nil) -> PostQuantumFinding {
+                    homebrewFormula: String? = nil, legacyFixWithHostOverrides: Bool = false) -> PostQuantumFinding {
         let version = openSSHVersion(in: versionOutput)
         let supported = Set((supportedKex ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
         let supportsMLKEM = supported.isEmpty
@@ -306,6 +318,14 @@ enum PostQuantumRules {
             return PostQuantumFinding(id: id, name: name, kind: .ssh, version: version, path: path, status: .unknown,
                                       summary: "Supports ML-KEM key exchange, but Upkeep could not read the order it is offered in.")
         }
+        if first.hasPrefix("mlkem"), legacyFixWithHostOverrides {
+            return PostQuantumFinding(
+                id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
+                summary: "An earlier Upkeep fix sits at the top of ~/.ssh/config, so your Host blocks' own KexAlgorithms settings are ignored. Older servers that need them may not connect.",
+                action: "Apply Fix moves the setting to the end of ~/.ssh/config, where your Host blocks keep their own settings.",
+                copyableFix: sshConfigBlock, fix: .sshConfig
+            )
+        }
         if first.hasPrefix("mlkem") {
             return PostQuantumFinding(id: id, name: name, kind: .ssh, version: version, path: path, status: .ready,
                                       summary: "Offers \(first) first, so servers that support it use post-quantum key exchange.")
@@ -317,9 +337,18 @@ enum PostQuantumRules {
         return PostQuantumFinding(
             id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
             summary: reason,
-            action: "Add this line to the top of ~/.ssh/config, before any Host or Match block. Your setting takes priority over the system file.",
-            copyableFix: sshConfigFix, fix: .sshConfig
+            action: "Add these lines to the end of ~/.ssh/config. Host blocks above keep their own settings, and this takes priority over the system file.",
+            copyableFix: sshConfigBlock, fix: .sshConfig
         )
+    }
+
+    /// Whether the config sets KexAlgorithms anywhere besides Upkeep's own lines.
+    static func hasOtherKexAlgorithms(inConfig config: String) -> Bool {
+        config.split(whereSeparator: \.isNewline).contains { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return !trimmed.hasPrefix("#") && trimmed.lowercased().hasPrefix("kexalgorithms")
+                && trimmed != sshConfigFix
+        }
     }
 
     /// A Host block in ~/.ssh/config whose key exchange differs from the

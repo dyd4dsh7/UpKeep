@@ -363,9 +363,9 @@ exist.
 - **Updates:** when Upkeep has an update that helps (a browser, or a Homebrew
   formula such as `openssl@3`, which Homebrew's Python, Ruby and curl link to),
   **Review Updates…** opens the usual update review, then checks again.
-- **SSH:** **Apply Fix…** adds the `KexAlgorithms` line to the top of
-  `~/.ssh/config` after you confirm. Upkeep saves a backup first, and **Undo**
-  restores it.
+- **SSH:** **Apply Fix…** adds a `Host *` block with the `KexAlgorithms` line
+  to the end of `~/.ssh/config` after you confirm, so your own `Host` blocks keep
+  their settings. Upkeep saves a backup first, and **Undo** removes only its lines.
 - **macOS:** opens the macOS page or Software Update.
 - **FileVault:** opens Privacy & Security in System Settings.
 - **Database dumps:** lists each file with **Show in Finder**, so you can delete
@@ -386,8 +386,8 @@ log in or send a query. TLS tests need OpenSSL 3.5 or later from Homebrew.
 > [!NOTE]
 > macOS's default SSH policy (`/etc/ssh/crypto.conf`) offers classical
 > `ecdh-sha2-nistp256` before ML-KEM, so most servers never use post-quantum key
-> exchange. Upkeep can add a `KexAlgorithms` line to the top of
-> `~/.ssh/config` once you confirm, with a backup and Undo.
+> exchange. Upkeep can add a `Host *` block with a `KexAlgorithms` line to the
+> end of `~/.ssh/config` once you confirm, with a backup and Undo.
 
 The readiness check is local: Upkeep reads version output, preferences, app
 version files, `ssh -G` and `fdesetup status`, finds dumps with Spotlight (names

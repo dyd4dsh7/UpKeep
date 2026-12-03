@@ -70,7 +70,8 @@ struct PostQuantumInspector: Sendable {
         var findings = [PostQuantumRules.macOS(version: operatingSystemVersion, allowsClassicalFallback: fallback)]
         findings += browsers.compactMap { browser in
             PostQuantumRules.browser(bundleIdentifier: browser.bundleIdentifier, name: browser.name, version: browser.version,
-                                     path: browser.path, policyDisabled: browserPolicyDisabled(browser))
+                                     path: browser.path, policyDisabled: browserPolicyDisabled(browser),
+                                     macOSMajor: operatingSystemVersion.majorVersion)
         }
         findings += browsers.compactMap(electronFinding)
         let probes: [@Sendable () async -> [PostQuantumFinding]] = [
@@ -140,61 +141,60 @@ struct PostQuantumInspector: Sendable {
 
     private func inspectSSH() async -> [PostQuantumFinding] {
         var findings: [PostQuantumFinding] = []
-        var hostsChecked = false
-        for candidate in candidates(["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh"].map { Candidate(path: $0) }) {
-            let path = candidate.path
+        let userConfig = readText(home + "/.ssh/config") ?? ""
+        let legacyFixWithHostOverrides = SSHConfigEditor.hasLegacyFix(userConfig)
+            && PostQuantumRules.hasOtherKexAlgorithms(inConfig: userConfig)
+        let clients = candidates(["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh"].map { Candidate(path: $0) })
+        let probed = await concurrently(clients) { candidate -> SSHProbe? in
             // `ssh -V` prints to stderr; `run` returns both streams.
-            guard let version = await run(path, ["-V"]) else { continue }
-            async let kex = run(path, ["-Q", "kex"])
-            async let config = run(path, ["-G", Self.sshProbeHost])
-            let effective = await config
-            let supported = await kex
-            findings.append(PostQuantumRules.ssh(path: path, versionOutput: version, supportedKex: supported,
-                                                 effectiveConfig: effective, homebrewFormula: formula(for: path)))
-            // Host blocks are read once, with the first client that supports ML-KEM.
-            if !hostsChecked, supported?.contains("mlkem") == true {
-                hostsChecked = true
-                findings += await inspectSSHHosts(ssh: path, globalKex: PostQuantumRules.kexAlgorithms(inEffectiveConfig: effective ?? ""))
-            }
+            async let version = run(candidate.path, ["-V"])
+            async let kex = run(candidate.path, ["-Q", "kex"])
+            async let config = run(candidate.path, ["-G", Self.sshProbeHost])
+            guard let version = await version else { return nil }
+            return SSHProbe(path: candidate.path, version: version, supportedKex: await kex, effectiveConfig: await config)
+        }
+        for probe in probed.compactMap({ $0 }) {
+            findings.append(PostQuantumRules.ssh(path: probe.path, versionOutput: probe.version, supportedKex: probe.supportedKex,
+                                                 effectiveConfig: probe.effectiveConfig, homebrewFormula: formula(for: probe.path),
+                                                 legacyFixWithHostOverrides: legacyFixWithHostOverrides))
+        }
+        // Host blocks are read once, with the first client that supports ML-KEM.
+        if let probe = probed.compactMap({ $0 }).first(where: { $0.supportedKex?.contains("mlkem") == true }) {
+            findings += await inspectSSHHosts(ssh: probe.path, config: userConfig,
+                                              globalKex: PostQuantumRules.kexAlgorithms(inEffectiveConfig: probe.effectiveConfig ?? ""))
         }
         return findings
     }
 
-    private func inspectSSHHosts(ssh: String, globalKex: [String]) async -> [PostQuantumFinding] {
-        guard !globalKex.isEmpty, let config = readText(home + "/.ssh/config") else { return [] }
-        var findings: [PostQuantumFinding] = []
-        for alias in PostQuantumRules.sshHostAliases(inConfig: config) {
-            guard let effective = await run(ssh, ["-G", alias]),
-                  let finding = PostQuantumRules.sshHost(alias: alias, effectiveConfig: effective, globalKex: globalKex) else { continue }
-            findings.append(finding)
-        }
-        return findings
+    private struct SSHProbe: Sendable {
+        let path: String
+        let version: String
+        let supportedKex: String?
+        let effectiveConfig: String?
+    }
+
+    private func inspectSSHHosts(ssh: String, config: String, globalKex: [String]) async -> [PostQuantumFinding] {
+        guard !globalKex.isEmpty, !config.isEmpty else { return [] }
+        return await concurrently(PostQuantumRules.sshHostAliases(inConfig: config)) { alias in
+            guard let effective = await run(ssh, ["-G", alias]) else { return nil }
+            return PostQuantumRules.sshHost(alias: alias, effectiveConfig: effective, globalKex: globalKex)
+        }.compactMap { $0 }
     }
 
     // MARK: TLS tools
 
     private func inspectOpenSSL() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "/usr/bin/openssl"].map { Candidate(path: $0) }) {
-            if let output = await run(candidate.path, ["version"]) {
-                findings.append(PostQuantumRules.tlsTool(name: "OpenSSL", path: candidate.path, output: output,
-                                                         homebrewFormula: formula(for: candidate.path)))
-            }
+        await outputs(of: candidates(["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "/usr/bin/openssl"].map { Candidate(path: $0) }), ["version"]) { candidate, output in
+            PostQuantumRules.tlsTool(name: "OpenSSL", path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectCurl() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
         // Homebrew's curl is keg-only, so it lives under opt rather than bin.
         let paths = ["/opt/homebrew/opt/curl/bin/curl", "/usr/local/opt/curl/bin/curl", "/usr/bin/curl"]
-        for candidate in candidates(paths.map { Candidate(path: $0) }) {
-            if let output = await run(candidate.path, ["-V"]) {
-                findings.append(PostQuantumRules.tlsTool(name: "curl", path: candidate.path, output: output,
-                                                         homebrewFormula: formula(for: candidate.path)))
-            }
+        return await outputs(of: candidates(paths.map { Candidate(path: $0) }), ["-V"]) { candidate, output in
+            PostQuantumRules.tlsTool(name: "curl", path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     // MARK: Runtimes
@@ -204,14 +204,9 @@ struct PostQuantumInspector: Sendable {
             + versions(in: home + "/.volta/tools/image/node", binary: "bin/node")
             + versions(in: home + "/.local/share/fnm/node-versions", binary: "installation/bin/node")
             + versions(in: home + "/Library/Application Support/fnm/node-versions", binary: "installation/bin/node")
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(homebrew("node") + managed) {
-            if let output = await run(candidate.path, ["-p", "process.version + ' ' + process.versions.openssl"]) {
-                findings.append(PostQuantumRules.node(path: candidate.path, output: output,
-                                                      homebrewFormula: formula(for: candidate.path)))
-            }
+        return await outputs(of: candidates(homebrew("node") + managed), ["-p", "process.version + ' ' + process.versions.openssl"]) { candidate, output in
+            PostQuantumRules.node(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectPython() async -> [PostQuantumFinding] {
@@ -221,60 +216,38 @@ struct PostQuantumInspector: Sendable {
             + versions(in: home + "/.pyenv/versions", binary: "bin/python3")
             + versions(in: "/Library/Frameworks/Python.framework/Versions", binary: "bin/python3")
             + ["miniconda3", "miniforge3", "anaconda3"].map { Candidate(path: "\(home)/\($0)/bin/python3") }
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(homebrew("python3") + managed) {
-            if let output = await run(candidate.path, ["-I", "-c", "import ssl, sys; print(sys.version.split()[0]); print(ssl.OPENSSL_VERSION)"]) {
-                findings.append(PostQuantumRules.python(path: candidate.path, output: output,
-                                                        homebrewFormula: formula(for: candidate.path)))
-            }
+        return await outputs(of: candidates(homebrew("python3") + managed), ["-I", "-c", "import ssl, sys; print(sys.version.split()[0]); print(ssl.OPENSSL_VERSION)"]) { candidate, output in
+            PostQuantumRules.python(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectRuby() async -> [PostQuantumFinding] {
         // Homebrew's ruby is keg-only. macOS's own Ruby is left out.
         let paths = ["/opt/homebrew/opt/ruby/bin/ruby", "/usr/local/opt/ruby/bin/ruby"].map { Candidate(path: $0) }
             + versions(in: home + "/.rbenv/versions", binary: "bin/ruby")
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(paths) {
-            if let output = await run(candidate.path, ["-ropenssl", "-e", "puts RUBY_VERSION; puts OpenSSL::OPENSSL_LIBRARY_VERSION"]) {
-                findings.append(PostQuantumRules.ruby(path: candidate.path, output: output,
-                                                      homebrewFormula: formula(for: candidate.path)))
-            }
+        return await outputs(of: candidates(paths), ["-ropenssl", "-e", "puts RUBY_VERSION; puts OpenSSL::OPENSSL_LIBRARY_VERSION"]) { candidate, output in
+            PostQuantumRules.ruby(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectGo() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(homebrew("go") + [Candidate(path: "/usr/local/go/bin/go")]) {
-            if let output = await run(candidate.path, ["version"]) {
-                findings.append(PostQuantumRules.go(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path)))
-            }
+        await outputs(of: candidates(homebrew("go") + [Candidate(path: "/usr/local/go/bin/go")]), ["version"]) { candidate, output in
+            PostQuantumRules.go(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectGnuPG() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(homebrew("gpg") + [Candidate(path: "/usr/local/MacGPG2/bin/gpg")]) {
-            if let output = await run(candidate.path, ["--version"]) {
-                findings.append(PostQuantumRules.gnuPG(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path)))
-            }
+        await outputs(of: candidates(homebrew("gpg") + [Candidate(path: "/usr/local/MacGPG2/bin/gpg")]), ["--version"]) { candidate, output in
+            PostQuantumRules.gnuPG(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     // MARK: Web servers
 
     private func inspectCaddy() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
-        for candidate in candidates(homebrew("caddy")) {
-            if let output = await run(candidate.path, ["version"]) {
-                findings.append(PostQuantumRules.caddy(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path)))
-            }
+        await outputs(of: candidates(homebrew("caddy")), ["version"]) { candidate, output in
+            PostQuantumRules.caddy(path: candidate.path, output: output, homebrewFormula: formula(for: candidate.path))
         }
-        return findings
     }
 
     private func inspectNginx() async -> [PostQuantumFinding] {
@@ -295,14 +268,15 @@ struct PostQuantumInspector: Sendable {
     // MARK: Storage
 
     private func inspectStorage() async -> [PostQuantumFinding] {
-        var findings: [PostQuantumFinding] = []
-        if isExecutable("/usr/bin/fdesetup"), let status = await run("/usr/bin/fdesetup", ["status"]) {
-            findings.append(PostQuantumRules.fileVault(output: status))
-        }
         // Spotlight finds dumps without walking the disk. Only names and
-        // sizes are read; the files are never opened.
+        // sizes are read; the files are never opened. It is the slowest
+        // probe, so FileVault is read while it runs.
         let query = ["sql", "sql.gz", "dump", "pgdump"].map { "kMDItemFSName == '*.\($0)'c" }.joined(separator: " || ")
-        let output = isExecutable("/usr/bin/mdfind") ? await run("/usr/bin/mdfind", ["-onlyin", home, query]) : nil
+        async let spotlight = isExecutable("/usr/bin/mdfind") ? run("/usr/bin/mdfind", ["-onlyin", home, query]) : nil
+        async let fileVault = isExecutable("/usr/bin/fdesetup") ? run("/usr/bin/fdesetup", ["status"]) : nil
+        var findings: [PostQuantumFinding] = []
+        if let status = await fileVault { findings.append(PostQuantumRules.fileVault(output: status)) }
+        let output = await spotlight
         let dumps = output.map { text in
             text.split(whereSeparator: \.isNewline).map(String.init)
                 .filter { !$0.hasPrefix(home + "/Library/") && !$0.contains("/.Trash/") && !$0.contains("/node_modules/") }
@@ -310,6 +284,28 @@ struct PostQuantumInspector: Sendable {
         }
         findings.append(PostQuantumRules.databaseDumps(dumps))
         return findings
+    }
+
+    // MARK: Running
+
+    /// Runs `arguments` with every candidate at once and keeps their order.
+    private func outputs(of candidates: [Candidate], _ arguments: [String],
+                         _ finding: @escaping @Sendable (Candidate, String) -> PostQuantumFinding?) async -> [PostQuantumFinding] {
+        await concurrently(candidates) { candidate in
+            await run(candidate.path, arguments).flatMap { finding(candidate, $0) }
+        }.compactMap { $0 }
+    }
+
+    /// `transform` applied to every item at once, in the items' order.
+    private func concurrently<Item: Sendable, Result: Sendable>(
+        _ items: [Item], _ transform: @escaping @Sendable (Item) async -> Result
+    ) async -> [Result] {
+        await withTaskGroup(of: (Int, Result).self) { group in
+            for (index, item) in items.enumerated() { group.addTask { (index, await transform(item)) } }
+            var results: [(Int, Result)] = []
+            for await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
     }
 
     // MARK: Paths

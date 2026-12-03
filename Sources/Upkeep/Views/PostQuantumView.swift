@@ -76,10 +76,13 @@ struct PostQuantumView: View {
                 .environment(\.upkeepStoreReference, store)
         }
         .alert("Add the post-quantum SSH setting?", isPresented: $confirmingSSHFix) {
-            Button("Add Setting") { state.applySSHFix(apps: apps) }
+            Button("Add Setting") {
+                state.applySSHFix()
+                store.checkPostQuantum()
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Upkeep adds “\(PostQuantumRules.sshConfigFix)” to the top of ~/.ssh/config and saves a backup first. SSH then offers ML-KEM before classical key exchange, and servers without it still connect. You can undo this.")
+            Text("Upkeep adds a Host * block with “\(PostQuantumRules.sshConfigFix)” to the end of ~/.ssh/config and saves a backup first. SSH then offers ML-KEM before classical key exchange, servers without it still connect, and your Host blocks keep their own settings. You can undo this.")
         }
     }
 
@@ -245,7 +248,10 @@ struct PostQuantumView: View {
                               isBatchRunning: store.isWorking(.unifiedBatch),
                               review: { review = Review(items: $0) },
                               applySSHFix: { confirmingSSHFix = true },
-                              undoSSHFix: { state.undoSSHFix(apps: apps) },
+                              undoSSHFix: {
+                                  state.undoSSHFix()
+                                  store.checkPostQuantum()
+                              },
                               showMacOSUpdates: { store.navigation.selection = .macOSUpdates },
                               testServer: { showingServerTest = true })
         } else {
@@ -468,7 +474,8 @@ struct PostQuantumDetail: View {
         if finding.fix == .sshConfig && state.sshChange == nil && finding.status == .actionNeeded {
             Button("Apply Fix…", action: applySSHFix)
                 .buttonStyle(.bordered)
-                .help("Add \(PostQuantumRules.sshConfigFix) to the top of ~/.ssh/config, with a backup")
+                .disabled(state.running)
+                .help("Add a Host * block with \(PostQuantumRules.sshConfigFix) to the end of ~/.ssh/config, with a backup")
         }
         if case let .openSettings(address)? = finding.fix, let url = URL(string: address) {
             Button("Open Settings") { NSWorkspace.shared.open(url) }
@@ -527,6 +534,7 @@ struct PostQuantumDetail: View {
                     Button("Show Backup") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
                 }
                 Button("Undo", action: undoSSHFix)
+                    .disabled(state.running)
             }
         }
         .padding(14)
@@ -748,17 +756,19 @@ struct PostQuantumServerTestSheet: View {
         let saved = state.isSaved(target)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(target.host):\(target.port.formatted(.number.grouping(.never)))")
+                Text(target.display)
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                     .textSelection(.enabled)
                 Text(target.protocolName.rawValue).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                Button(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") {
-                    state.toggleSaved(target)
+                if result.isValidTarget {
+                    Button(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") {
+                        state.toggleSaved(target)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help(saved ? "Remove from saved servers" : "Save to test again later")
                 }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help(saved ? "Remove from saved servers" : "Save to test again later")
                 PostQuantumStatusLabel(status: Self.status(for: result), title: Self.statusTitle(for: result))
             }
             Text(result.message).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -813,7 +823,7 @@ struct PostQuantumCoverageSheet: View {
                     section("Signatures",
                         "Certificates, SSH host keys and code signing still use RSA, ECDSA or Ed25519. A future quantum computer could forge these, but it can't use them to read traffic recorded today, so they're a medium-term change. Watch for ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) support from your certificate authority and tools.")
                     section("Fixes",
-                        "Updates go through Upkeep's usual review. The SSH fix adds one line to the top of ~/.ssh/config after you confirm, saves a backup, and can be undone. Other fixes are commands to copy.")
+                        "Updates go through Upkeep's usual review. The SSH fix adds a Host * block to the end of ~/.ssh/config after you confirm, saves a backup, and can be undone; your own Host blocks keep their settings. Other fixes are commands to copy.")
                     section("What leaves your Mac",
                         "The check reads version output, preferences, app version files, `ssh -G` and `fdesetup status` locally, and connects to nothing. It finds database dumps with Spotlight and reads only their names and sizes, never their contents. Test Server connects only to the servers you name, and saved servers stay in Upkeep's preferences.")
                     section("Limits",

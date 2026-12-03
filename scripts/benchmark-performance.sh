@@ -35,13 +35,18 @@ case "${2:-responsiveness}" in
     BENCHMARK_FILTER=globalProcessAdmissionAcrossDistinctExecutables
     PROCESS_STRESS=1
     ;;
+  post-quantum)
+    # Live and read-only: runs this Mac's tools and connects to nothing.
+    BENCHMARK_VARIABLE=UPKEEP_POST_QUANTUM_BENCHMARK
+    BENCHMARK_FILTER=postQuantumBenchmark
+    ;;
   search|search-paired)
     if [[ "${2}" == search-paired ]]; then PAIRED_SEARCH=1; fi
     BENCHMARK_VARIABLE=UPKEEP_SEARCH_BENCHMARK
     BENCHMARK_FILTER=searchPerformanceBenchmark
     ;;
   *)
-    echo "usage: $0 [output-log] [responsiveness|lists|services|progress|concurrency|concurrency-unbounded|processes|search|search-paired]" >&2
+    echo "usage: $0 [output-log] [responsiveness|lists|services|progress|concurrency|concurrency-unbounded|processes|search|search-paired|post-quantum]" >&2
     exit 2
     ;;
 esac

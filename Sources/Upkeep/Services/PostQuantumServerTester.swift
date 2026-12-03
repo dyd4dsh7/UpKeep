@@ -50,10 +50,32 @@ struct PostQuantumServerTester: Sendable {
 
     struct Target: Hashable, Sendable {
         let host: String
-        let port: Int
+        /// nil when none was typed. SSH then uses the Port in ~/.ssh/config.
+        let explicitPort: Int?
         let protocolName: ServerProtocol
-        /// "host:port:protocol", the form saved servers are stored in.
-        var key: String { "\(host):\(port):\(protocolName.key)" }
+
+        init(host: String, port: Int?, protocolName: ServerProtocol) {
+            self.host = host
+            self.explicitPort = port
+            self.protocolName = protocolName
+        }
+
+        var port: Int { explicitPort ?? protocolName.defaultPort }
+
+        /// IPv6 addresses go in brackets wherever a port follows.
+        var bracketedHost: String { host.contains(":") ? "[\(host)]" : host }
+
+        /// "host:port:protocol", or "host:protocol" without a typed port: the
+        /// form saved servers are stored in.
+        var key: String {
+            explicitPort.map { "\(bracketedHost):\($0):\(protocolName.key)" } ?? "\(bracketedHost):\(protocolName.key)"
+        }
+
+        /// "host:port", or just the host for SSH without a typed port.
+        var display: String {
+            if explicitPort == nil && protocolName == .ssh { return host }
+            return "\(bracketedHost):\(port.formatted(.number.grouping(.never)))"
+        }
     }
 
     struct Result: Identifiable, Hashable, Sendable {
@@ -70,6 +92,8 @@ struct PostQuantumServerTester: Sendable {
         var signature: String?
         let message: String
         let testedAt: Date
+        /// false when the input wasn't a host name, so there is nothing to save.
+        var isValidTarget = true
     }
 
     /// Runs a command and returns its combined output even when it exits
@@ -83,7 +107,8 @@ struct PostQuantumServerTester: Sendable {
             guard let result = try? await CommandRunner.run(
                 URL(fileURLWithPath: executable), arguments,
                 environment: CommandRunner.commandEnvironment(ProcessInfo.processInfo.environment),
-                timeout: 25, maximumOutputBytes: 512 * 1_024
+                timeout: 25, maximumOutputBytes: 512 * 1_024,
+                admissionKey: admissionKey(for: arguments)
             ) else { return nil }
             return String(decoding: result.output, as: UTF8.self)
         },
@@ -95,38 +120,87 @@ struct PostQuantumServerTester: Sendable {
         }
     )
 
+    /// Probes are network connections, so they share the network pool, at
+    /// most two per server, rather than waiting behind a scan's local tools.
+    static func admissionKey(for arguments: [String]) -> String {
+        let server: String?
+        if let index = arguments.firstIndex(of: "-connect"), index + 1 < arguments.count {
+            server = arguments[index + 1]
+        } else if let index = arguments.firstIndex(of: "--"), index + 1 < arguments.count {
+            server = arguments[index + 1].split(separator: "@").last.map(String.init)
+        } else {
+            server = nil
+        }
+        return CommandRunner.networkAdmissionPrefix + (server?.lowercased() ?? "post-quantum-server-test")
+    }
+
     /// Client offers: ML-KEM first, then what browsers and OpenSSH fall back
     /// to, so the first probe matches a normal connection.
     static let tlsGroups = "X25519MLKEM768:X25519:P-256:P-384"
     static let sshKex = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256"
 
-    /// Splits "host", "host:port", "host:port:postgres", "https://host/path"
-    /// or "user@host". A port of 5432 or 3306 implies its database.
+    /// Splits "host", "host:port", "host:port:postgres", "host:ssh",
+    /// "[::1]:443", "https://host/path" or "user@host". A port that belongs to
+    /// another protocol, such as 22 or 5432, implies that protocol.
     static func parseTarget(_ input: String, protocolName: ServerProtocol) -> Target? {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: text), let host = url.host(), let scheme = url.scheme {
             let named = ServerProtocol(key: scheme == "postgresql" ? "postgres" : scheme) ?? protocolName
-            return PostQuantumRules.isSafeHostName(host) ? Target(host: host, port: url.port ?? named.defaultPort, protocolName: named) : nil
+            let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+            return PostQuantumRules.isSafeHostName(bare) ? Target(host: bare, port: url.port, protocolName: named) : nil
         }
         if let slash = text.firstIndex(of: "/") { text = String(text[..<slash]) }
+
+        let host: String
+        var rest: [String] = []
+        if text.hasPrefix("["), let close = text.firstIndex(of: "]") {
+            host = String(text[text.index(after: text.startIndex)..<close])
+            let remainder = text[text.index(after: close)...]
+            if !remainder.isEmpty {
+                guard remainder.hasPrefix(":") else { return nil }
+                rest = remainder.dropFirst().split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            }
+        } else {
+            let parts = text.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            if parts.count > 3 || text.contains("::") {
+                // A bare IPv6 address: no port can follow without brackets.
+                host = text
+            } else {
+                host = parts[0]
+                rest = Array(parts.dropFirst())
+            }
+        }
+
         var protocolName = protocolName
         var port: Int?
-        let parts = text.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        // Bare IPv6 addresses have many colons and keep the default port.
-        if (2...3).contains(parts.count), let value = Int(parts[1]), (1...65_535).contains(value) {
-            port = value
-            if parts.count == 3 {
-                guard let named = ServerProtocol(key: parts[2]) else { return nil }
+        switch rest.count {
+        case 0:
+            break
+        case 1:
+            if let value = Int(rest[0]) {
+                guard (1...65_535).contains(value) else { return nil }
+                port = value
+                if protocolName == .https, let implied = ServerProtocol.allCases.first(where: {
+                    $0 != .https && $0.defaultPort == value
+                }) {
+                    protocolName = implied
+                }
+            } else {
+                guard let named = ServerProtocol(key: rest[0]) else { return nil }
                 protocolName = named
-            } else if protocolName == .https, let implied = ServerProtocol.allCases.first(where: {
-                $0.startTLS != nil && $0.defaultPort == value
-            }) {
-                protocolName = implied
             }
-            text = parts[0]
+        case 2:
+            guard let named = ServerProtocol(key: rest[1]) else { return nil }
+            protocolName = named
+            if !rest[0].isEmpty {
+                guard let value = Int(rest[0]), (1...65_535).contains(value) else { return nil }
+                port = value
+            }
+        default:
+            return nil
         }
-        guard PostQuantumRules.isSafeHostName(text) else { return nil }
-        return Target(host: text, port: port ?? protocolName.defaultPort, protocolName: protocolName)
+        guard PostQuantumRules.isSafeHostName(host) else { return nil }
+        return Target(host: host, port: port, protocolName: protocolName)
     }
 
     /// Several targets separated by spaces, commas or new lines.
@@ -136,9 +210,10 @@ struct PostQuantumServerTester: Sendable {
 
     func test(_ input: String, protocolName: ServerProtocol, now: Date = Date()) async -> Result {
         guard let target = Self.parseTarget(input, protocolName: protocolName) else {
-            return Result(target: Target(host: input, port: protocolName.defaultPort, protocolName: protocolName),
+            return Result(target: Target(host: input, port: nil, protocolName: protocolName),
                           negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
-                          message: "Enter a host name, such as example.com, git@github.com or db.example.com:5432.", testedAt: now)
+                          message: "Enter a host name, such as example.com, git@github.com or db.example.com:5432.", testedAt: now,
+                          isValidTarget: false)
         }
         return target.protocolName == .ssh ? await testSSH(target, now: now) : await testTLS(target, now: now)
     }
@@ -160,8 +235,11 @@ struct PostQuantumServerTester: Sendable {
         }
         let serverName = target.host.split(separator: "@").last.map(String.init) ?? target.host
         func probe(_ groups: String) async -> String {
-            var arguments = ["s_client", "-connect", "\(serverName):\(target.port)", "-servername", serverName,
-                             "-groups", groups, "-brief"]
+            let connectHost = serverName.contains(":") ? "[\(serverName)]" : serverName
+            var arguments = ["s_client", "-connect", "\(connectHost):\(target.port)"]
+            // Server names are for DNS names; IP addresses are sent without one.
+            if !Self.isIPAddress(serverName) { arguments += ["-servername", serverName] }
+            arguments += ["-groups", groups, "-brief"]
             if let startTLS = target.protocolName.startTLS { arguments += ["-starttls", startTLS] }
             return await run(openSSL, arguments) ?? ""
         }
@@ -172,6 +250,10 @@ struct PostQuantumServerTester: Sendable {
         let handshake = preferredGroup != nil || preferred.contains("Protocol version:")
         let forced = !handshake || preferredGroup.map(Self.isMLKEM) == true ? preferred : await probe("X25519MLKEM768")
         return Self.tlsResult(target: target, preferred: preferred, forced: forced, now: now)
+    }
+
+    static func isIPAddress(_ host: String) -> Bool {
+        host.contains(":") || (!host.isEmpty && host.allSatisfy { $0.isNumber || $0 == "." })
     }
 
     static func tlsGroup(in output: String) -> String? {
@@ -210,8 +292,8 @@ struct PostQuantumServerTester: Sendable {
         // the host key is neither checked nor saved. A shared connection
         // would skip key exchange, so multiplexing is off too.
         func probe(_ kex: String) async -> String {
-            await run(ssh, [
-                "-v", "-p", String(target.port),
+            // Without a typed port, ssh uses the Port from ~/.ssh/config.
+            await run(ssh, ["-v"] + (target.explicitPort.map { ["-p", String($0)] } ?? []) + [
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                 "-o", "ControlMaster=no", "-o", "ControlPath=none",
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",

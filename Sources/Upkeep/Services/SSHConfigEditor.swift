@@ -1,15 +1,34 @@
 import Foundation
 
-/// Adds the post-quantum key exchange line to the top of ~/.ssh/config,
-/// after saving a backup. The person confirms first, and can undo it.
+/// Adds a `Host *` block that offers post-quantum key exchange first to the
+/// end of ~/.ssh/config, after saving a backup. The person confirms first,
+/// and can undo it.
+///
+/// ssh keeps the first value it reads for each setting. At the end of the
+/// file, every earlier Host block keeps its own KexAlgorithms, and the block
+/// still comes before the system file (/etc/ssh/crypto.conf on macOS).
 struct SSHConfigEditor: Sendable {
     let configURL: URL
 
-    static let user = SSHConfigEditor(
-        configURL: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
-    )
+    static var user: SSHConfigEditor {
+        #if DEBUG
+        // Fixture builds must never change the real config.
+        if UIFixture.enabled {
+            return SSHConfigEditor(configURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("upkeep-ui-fixture-ssh/config"))
+        }
+        #endif
+        return SSHConfigEditor(configURL: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config"))
+    }
 
     static let marker = "# Added by Upkeep: offer post-quantum key exchange (ML-KEM) first."
+
+    /// The lines Upkeep adds, without a trailing newline.
+    static var block: String { "\(marker)\n\(PostQuantumRules.sshConfigBlock)" }
+
+    /// Upkeep 0.26.0 and 0.26.1 put the bare line at the top of the file, where
+    /// it overrode every Host block's own KexAlgorithms.
+    static var legacyBlock: String { "\(marker)\n\(PostQuantumRules.sshConfigFix)\n" }
 
     struct Change: Equatable, Sendable {
         /// The file that was written. For a symlinked config, its target.
@@ -18,30 +37,49 @@ struct SSHConfigEditor: Sendable {
         let backup: URL?
     }
 
+    enum UndoResult: Equatable, Sendable {
+        /// Upkeep's lines were removed; anything else in the file was kept.
+        case removed
+        /// Upkeep created the file and it held only Upkeep's lines, so it was deleted.
+        case deletedFile
+        /// Upkeep's lines were no longer in the file, so nothing changed.
+        case notFound
+    }
+
     enum Failure: LocalizedError {
         case alreadyApplied, unreadable(String)
         var errorDescription: String? {
             switch self {
-            case .alreadyApplied: "~/.ssh/config already starts with the post-quantum setting."
+            case .alreadyApplied: "~/.ssh/config already has the post-quantum setting."
             case let .unreadable(detail): "Upkeep couldn’t read ~/.ssh/config: \(detail)"
             }
         }
     }
 
+    static func hasLegacyFix(_ contents: String) -> Bool { contents.hasPrefix(legacyBlock) }
+
     static func updatedContents(_ existing: String) -> String {
-        let block = "\(marker)\n\(PostQuantumRules.sshConfigFix)\n"
-        return existing.isEmpty ? block : block + "\n" + existing
+        var rest = existing
+        if hasLegacyFix(rest) {
+            rest.removeFirst(legacyBlock.count)
+            if rest.hasPrefix("\n") { rest.removeFirst() }
+        }
+        guard !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return block + "\n" }
+        if !rest.hasSuffix("\n") { rest += "\n" }
+        return rest + "\n" + block + "\n"
     }
 
-    static func isApplied(_ contents: String) -> Bool {
-        // ssh uses the first KexAlgorithms it reads, so the line only works
-        // above every other setting.
-        for line in contents.split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            return trimmed == PostQuantumRules.sshConfigFix
-        }
-        return false
+    static func isApplied(_ contents: String) -> Bool { contents.contains(block) }
+
+    /// `contents` without Upkeep's block, or nil when the block isn't there.
+    static func removingBlock(from contents: String) -> String? {
+        guard let range = contents.range(of: block) else { return nil }
+        var before = String(contents[..<range.lowerBound])
+        var after = String(contents[range.upperBound...])
+        if after.hasPrefix("\n") { after.removeFirst() }
+        // Drop the blank line Upkeep added before its block.
+        if before.hasSuffix("\n\n") { before.removeLast() }
+        return before + after
     }
 
     func apply(now: Date = Date()) throws -> Change {
@@ -72,19 +110,23 @@ struct SSHConfigEditor: Sendable {
         return Change(file: file, backup: backup)
     }
 
-    /// Restores the backup, or removes a config Upkeep created.
-    func undo(_ change: Change) throws {
+    /// Removes only Upkeep's lines, so edits made since Apply are kept.
+    func undo(_ change: Change) throws -> UndoResult {
         let fileManager = FileManager.default
-        if let backup = change.backup {
-            let contents = try Data(contentsOf: backup)
-            let permissions = (try? fileManager.attributesOfItem(atPath: backup.path))?[.posixPermissions] as? NSNumber
-            try contents.write(to: change.file, options: .atomic)
-            try fileManager.setAttributes([.posixPermissions: permissions?.intValue ?? 0o600], ofItemAtPath: change.file.path)
-            try fileManager.removeItem(at: backup)
-        } else {
-            let contents = try String(contentsOf: change.file, encoding: .utf8)
-            if contents == Self.updatedContents("") { try fileManager.removeItem(at: change.file) }
+        guard fileManager.fileExists(atPath: change.file.path) else { return .notFound }
+        let contents: String
+        do { contents = try String(contentsOf: change.file, encoding: .utf8) }
+        catch { throw Failure.unreadable(error.localizedDescription) }
+        guard let remaining = Self.removingBlock(from: contents) else { return .notFound }
+        if change.backup == nil, remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try fileManager.removeItem(at: change.file)
+            return .deletedFile
         }
+        let permissions = (try? fileManager.attributesOfItem(atPath: change.file.path))?[.posixPermissions] as? NSNumber
+        try remaining.write(to: change.file, atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: permissions?.intValue ?? 0o600], ofItemAtPath: change.file.path)
+        if let backup = change.backup { try? fileManager.removeItem(at: backup) }
+        return .removed
     }
 
     private static func stamp(_ date: Date) -> String {

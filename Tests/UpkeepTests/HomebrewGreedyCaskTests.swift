@@ -68,6 +68,8 @@ private func app(_ name: String, _ version: String, build: String? = nil) -> Ins
     let moved = discord.reconciled(with: app("Discord", "0.0.420"))
     #expect(!moved.isOutdated)
     #expect(moved.installedVersion == "0.0.420")
+    // Checking the stored package again gives the same answer.
+    #expect(!moved.reconciled(with: app("Discord", "0.0.420")).isOutdated)
 }
 
 @Test func casksMatchTheirAppBundleNames() throws {
