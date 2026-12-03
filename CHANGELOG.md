@@ -4,14 +4,12 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
-- Post-Quantum Readiness, in the System sidebar, checks whether this Mac uses NIST post-quantum key exchange (ML-KEM), following the 2 December 2026 CISA, NSA and industry statements. It covers macOS networking and Safari, Chrome, Edge and Firefox, the SSH client, OpenSSL, curl, Node.js, Homebrew Python and Go. All checks are local version and configuration reads.
-- SSH is checked by the order it offers key exchange, not just its version. macOS's default SSH policy offers classical `ecdh-sha2-nistp256` before ML-KEM, so most servers skip post-quantum key exchange. **Apply Fix…** adds the line to the top of `~/.ssh/config` after you confirm, saves a backup first, and can be undone.
-- Post-Quantum Readiness also checks Brave and Chromium, browser policies and Firefox settings that turn post-quantum key exchange off, Apple's `AllowPQTLSFallback` workaround, `Host` blocks in `~/.ssh/config`, Ruby, GnuPG, and Node.js and Python installed by nvm, Volta, fnm, uv, pyenv, python.org and Conda.
-- **Review Updates…** offers the browser and Homebrew updates that help, including `openssl@3` for the Homebrew tools that link to it, through the usual update review, then checks again.
-- **Test Server** shows whether a website or SSH server actually chooses post-quantum key exchange. SSH tests stop after key exchange and never log in.
-- Post-Quantum Readiness also checks Electron apps (Electron 35 or later), Caddy (2.10 or later), nginx (OpenSSL 3.5 or later, and `ssl_ecdh_curve` lines that leave ML-KEM out), FileVault, and large unencrypted database dumps in your home folder, which it lists with **Show in Finder**.
-- **Test Server** now tests PostgreSQL, MySQL, SMTP and IMAP over STARTTLS as well as HTTPS and SSH, reports what each server picks by default and whether it accepts ML-KEM at all, with the TLS version, cipher and signature, and takes several hosts at once. You can test every SSH host in your config together and save servers to test again.
-- The page is laid out like the CVE Checker: filter metrics, a component list showing where each copy came from (macOS, Homebrew, nvm, uv and so on), and a detail pane with the next step and fix. It points macOS's curl and OpenSSL to a ready Homebrew copy when one is installed.
+## 0.26.0 — 2026-12-03
+
+- **Post-Quantum**, in the System sidebar, checks whether this Mac uses NIST post-quantum key exchange (ML-KEM), following the 2 December 2026 CISA, NSA and industry statements. It covers macOS networking and Safari, Chrome, Edge, Brave, Chromium and Firefox (including policies and settings that turn it off), Electron apps, the SSH client and each `Host` in `~/.ssh/config`, OpenSSL, curl, Node.js, Python, Ruby and Go (including copies from nvm, Volta, fnm, uv, pyenv, python.org, Conda and rbenv), GnuPG, Caddy and nginx. It also checks FileVault and lists large unencrypted database dumps in your home folder. All checks are local.
+- macOS's default SSH policy offers classical `ecdh-sha2-nistp256` before ML-KEM, so most servers skip post-quantum key exchange. **Apply Fix…** adds one line to the top of `~/.ssh/config` after you confirm, saves a backup first, and can be undone.
+- **Review Updates…** offers the browser, app and Homebrew updates that help, including `openssl@3` for the Homebrew tools that link to it, then checks again. Other findings come with a setting to open or a line to copy, and macOS's curl and OpenSSL point to a ready Homebrew copy when one is installed.
+- **Test Server** checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. It shows what each server picks by default and whether it accepts ML-KEM at all, with the TLS version, cipher and signature. Test several hosts at once, every SSH host in your config, or servers you saved. SSH tests stop after key exchange and never log in.
 
 ## 0.25.32 — 2026-12-02
 
