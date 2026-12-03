@@ -226,11 +226,7 @@ struct PostQuantumView: View {
         case .actionNeeded:
             if !store.postQuantumUpdates(for: finding).isEmpty { return "Update available" }
             if finding.fix == .sshConfig { return state.sshChange == nil ? "Fix available" : "Fixed, check again" }
-            if case let .openSettings(address)? = finding.fix, let url = URL(string: address) {
-            Button("Open Settings") { NSWorkspace.shared.open(url) }
-                .buttonStyle(.bordered)
-        }
-        if finding.fix == .macOSUpdate { return "Update macOS" }
+            if finding.fix == .macOSUpdate { return "Update macOS" }
             if case .openSettings? = finding.fix { return "Setting to change" }
             if !finding.files.isEmpty { return "Review files" }
             return finding.copyableFix == nil ? nil : "Command to run"
@@ -473,6 +469,10 @@ struct PostQuantumDetail: View {
             Button("Apply Fix…", action: applySSHFix)
                 .buttonStyle(.bordered)
                 .help("Add \(PostQuantumRules.sshConfigFix) to the top of ~/.ssh/config, with a backup")
+        }
+        if case let .openSettings(address)? = finding.fix, let url = URL(string: address) {
+            Button("Open Settings") { NSWorkspace.shared.open(url) }
+                .buttonStyle(.bordered)
         }
         if finding.fix == .macOSUpdate {
             Button(hasMacOSUpdate ? "Review macOS Update" : "Open Software Update") {
