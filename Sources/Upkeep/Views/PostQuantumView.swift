@@ -410,7 +410,9 @@ struct PostQuantumDetail: View {
                 }
                 .controlSize(.regular)
 
-                if finding.fix == .sshConfig, let message = state.sshMessage { sshChangeNotice(message) }
+                // Shown on the SSH client even after a re-check removes the fix,
+                // so Undo stays within reach.
+                if finding.id.hasPrefix("ssh|"), let message = state.sshMessage { sshChangeNotice(message) }
 
                 if let step = nextStep {
                     VStack(alignment: .leading, spacing: 8) {
@@ -672,6 +674,7 @@ struct PostQuantumServerTestSheet: View {
                             Button(alias) { host = alias; test() }
                                 .buttonStyle(.link)
                                 .font(.caption)
+                                .disabled(state.testingServer)
                         }
                         Spacer(minLength: 0)
                         Button("Test All \(sshAliases.count)") {
@@ -731,7 +734,8 @@ struct PostQuantumServerTestSheet: View {
 
     private func test() {
         let input = host
-        guard !input.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        // Return in the field still submits while a test runs; wait for it.
+        guard !input.trimmingCharacters(in: .whitespaces).isEmpty, !state.testingServer else { return }
         Task { await state.testServers(input, protocolName: protocolName) }
     }
 

@@ -64,7 +64,11 @@ final class PostQuantumState {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        savedServers = defaults.stringArray(forKey: Self.savedServersKey) ?? []
+        // Earlier versions saved "github.com:443:https"; it now reads "github.com:https".
+        var seen: Set<String> = []
+        savedServers = (defaults.stringArray(forKey: Self.savedServersKey) ?? []).map { saved in
+            PostQuantumServerTester.parseTarget(saved, protocolName: .https)?.key ?? saved
+        }.filter { seen.insert($0).inserted }
     }
 
     /// Tests every server in `input` at once. Each result shows as it arrives.
@@ -90,7 +94,8 @@ final class PostQuantumState {
         // can't open too many connections, and one slow server no longer
         // holds up the rest.
         // Results go to the top in the order they were entered, each placed
-        // as it arrives, so rows already shown never move.
+        // as it arrives. Rows above a new result stay put; rows below it
+        // move down one.
         await withTaskGroup(of: (Int, PostQuantumServerTester.Result).self) { group in
             for (index, target) in targets.enumerated() {
                 group.addTask { (index, await tester.test(target, protocolName: protocolName)) }

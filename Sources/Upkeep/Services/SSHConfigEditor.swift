@@ -35,6 +35,9 @@ struct SSHConfigEditor: Sendable {
         let file: URL
         /// nil when the file did not exist before.
         let backup: URL?
+        /// Apply moved the line Upkeep 0.26.0 or 0.26.1 put at the top of the
+        /// file; Undo puts it back so the file is as it was.
+        var restoresLegacyFix = false
     }
 
     enum UndoResult: Equatable, Sendable {
@@ -92,11 +95,13 @@ struct SSHConfigEditor: Sendable {
         }
         var existing = ""
         var backup: URL?
+        var movedLegacyFix = false
         var permissions = 0o600
         if fileManager.fileExists(atPath: file.path) {
             do { existing = try String(contentsOf: file, encoding: .utf8) }
             catch { throw Failure.unreadable(error.localizedDescription) }
             if Self.isApplied(existing) { throw Failure.alreadyApplied }
+            movedLegacyFix = Self.hasLegacyFix(existing)
             if let mode = (try? fileManager.attributesOfItem(atPath: file.path))?[.posixPermissions] as? NSNumber {
                 permissions = mode.intValue
             }
@@ -107,7 +112,7 @@ struct SSHConfigEditor: Sendable {
         }
         try Self.updatedContents(existing).write(to: file, atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
-        return Change(file: file, backup: backup)
+        return Change(file: file, backup: backup, restoresLegacyFix: movedLegacyFix)
     }
 
     /// Removes only Upkeep's lines, so edits made since Apply are kept.
@@ -117,7 +122,10 @@ struct SSHConfigEditor: Sendable {
         let contents: String
         do { contents = try String(contentsOf: change.file, encoding: .utf8) }
         catch { throw Failure.unreadable(error.localizedDescription) }
-        guard let remaining = Self.removingBlock(from: contents) else { return .notFound }
+        guard var remaining = Self.removingBlock(from: contents) else { return .notFound }
+        if change.restoresLegacyFix, !Self.hasLegacyFix(remaining) {
+            remaining = Self.legacyBlock + (remaining.isEmpty ? "" : "\n" + remaining)
+        }
         if change.backup == nil, remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try fileManager.removeItem(at: change.file)
             return .deletedFile

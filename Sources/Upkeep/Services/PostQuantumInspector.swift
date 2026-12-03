@@ -14,7 +14,6 @@ struct PostQuantumInspector: Sendable {
     var preference: @Sendable (_ key: String, _ domain: String) -> Bool? = { _, _ in nil }
     var resolvePath: @Sendable (_ path: String) -> String = { $0 }
     var plistValue: @Sendable (_ path: String, _ key: String) -> String? = { _, _ in nil }
-    var fileSize: @Sendable (_ path: String) -> Int64? = { _ in nil }
     var home: String = NSHomeDirectory()
     var operatingSystemVersion: OperatingSystemVersion
 
@@ -46,9 +45,6 @@ struct PostQuantumInspector: Sendable {
         resolvePath: { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path },
         plistValue: { path, key in
             (NSDictionary(contentsOfFile: path)?[key] as? String)
-        },
-        fileSize: { path in
-            ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value
         },
         operatingSystemVersion: ProcessInfo.processInfo.operatingSystemVersion
     )
@@ -144,6 +140,7 @@ struct PostQuantumInspector: Sendable {
         let userConfig = readText(home + "/.ssh/config") ?? ""
         let legacyFixWithHostOverrides = SSHConfigEditor.hasLegacyFix(userConfig)
             && PostQuantumRules.hasOtherKexAlgorithms(inConfig: userConfig)
+        let fixApplied = SSHConfigEditor.isApplied(userConfig)
         let clients = candidates(["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh"].map { Candidate(path: $0) })
         let probed = await concurrently(clients) { candidate -> SSHProbe? in
             // `ssh -V` prints to stderr; `run` returns both streams.
@@ -156,7 +153,7 @@ struct PostQuantumInspector: Sendable {
         for probe in probed.compactMap({ $0 }) {
             findings.append(PostQuantumRules.ssh(path: probe.path, versionOutput: probe.version, supportedKex: probe.supportedKex,
                                                  effectiveConfig: probe.effectiveConfig, homebrewFormula: formula(for: probe.path),
-                                                 legacyFixWithHostOverrides: legacyFixWithHostOverrides))
+                                                 legacyFixWithHostOverrides: legacyFixWithHostOverrides, fixApplied: fixApplied))
         }
         // Host blocks are read once, with the first client that supports ML-KEM.
         if let probe = probed.compactMap({ $0 }).first(where: { $0.supportedKex?.contains("mlkem") == true }) {
@@ -268,19 +265,22 @@ struct PostQuantumInspector: Sendable {
     // MARK: Storage
 
     private func inspectStorage() async -> [PostQuantumFinding] {
-        // Spotlight finds dumps without walking the disk. Only names and
-        // sizes are read; the files are never opened. It is the slowest
-        // probe, so FileVault is read while it runs.
-        let query = ["sql", "sql.gz", "dump", "pgdump"].map { "kMDItemFSName == '*.\($0)'c" }.joined(separator: " || ")
-        async let spotlight = isExecutable("/usr/bin/mdfind") ? run("/usr/bin/mdfind", ["-onlyin", home, query]) : nil
+        // Spotlight finds dumps without walking the disk, and reports their
+        // sizes itself: macOS privacy protection can stop Upkeep reading files
+        // in Documents or Desktop, and the files are never opened. Only large
+        // files are asked for, so thousands of small .sql files can't fill the
+        // output. It is the slowest probe, so FileVault is read while it runs.
+        let names = ["sql", "sql.gz", "dump", "pgdump"].map { "kMDItemFSName == '*.\($0)'c" }.joined(separator: " || ")
+        let query = "(\(names)) && kMDItemFSSize >= \(PostQuantumRules.databaseDumpMinimumBytes)"
+        async let spotlight = isExecutable("/usr/bin/mdfind")
+            ? run("/usr/bin/mdfind", ["-onlyin", home, "-attr", "kMDItemFSSize", query]) : nil
         async let fileVault = isExecutable("/usr/bin/fdesetup") ? run("/usr/bin/fdesetup", ["status"]) : nil
         var findings: [PostQuantumFinding] = []
         if let status = await fileVault { findings.append(PostQuantumRules.fileVault(output: status)) }
         let output = await spotlight
         let dumps = output.map { text in
-            text.split(whereSeparator: \.isNewline).map(String.init)
-                .filter { !$0.hasPrefix(home + "/Library/") && !$0.contains("/.Trash/") && !$0.contains("/node_modules/") }
-                .compactMap { path in fileSize(path).map { (path: path, bytes: $0) } }
+            PostQuantumRules.spotlightSizes(text)
+                .filter { !$0.path.hasPrefix(home + "/Library/") && !$0.path.contains("/.Trash/") && !$0.path.contains("/node_modules/") }
         }
         findings.append(PostQuantumRules.databaseDumps(dumps))
         return findings

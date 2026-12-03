@@ -338,7 +338,8 @@ private final class CommandLog: @unchecked Sendable {
             let key = ([executable] + arguments).joined(separator: " ")
             commands.append(key)
             if executable == "/usr/bin/mdfind" {
-                return "\(home)/Documents/prod.sql\n\(home)/Library/Caches/x.sql\n\(home)/app/node_modules/y.sql\n"
+                let size = "   kMDItemFSSize = \(50 * 1_024 * 1_024)"
+                return "\(home)/Documents/prod.sql\(size)\n\(home)/Library/Caches/x.sql\(size)\n\(home)/app/node_modules/y.sql\(size)\n"
             }
             return outputs[key]
         },
@@ -349,7 +350,6 @@ private final class CommandLog: @unchecked Sendable {
             path == "/Applications/Chat.app/Contents/Frameworks/Electron Framework.framework/Resources/Info.plist"
                 && key == "CFBundleVersion" ? "30.0.1" : nil
         },
-        fileSize: { _ in 50 * 1_024 * 1_024 },
         home: home,
         operatingSystemVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
     )
@@ -385,9 +385,15 @@ private final class CommandLog: @unchecked Sendable {
     #expect(target("git.example.com:22") == .init(host: "git.example.com", port: 22, protocolName: .ssh))
     #expect(target("[::1]:8443") == .init(host: "::1", port: 8443, protocolName: .https))
     #expect(target("fe80::1") == .init(host: "fe80::1", port: nil, protocolName: .https))
-    let ipv6 = PostQuantumServerTester.Target(host: "::1", port: 443, protocolName: .https)
-    #expect(ipv6.key == "[::1]:443:https")
+    let ipv6 = PostQuantumServerTester.Target(host: "::1", port: 8443, protocolName: .https)
+    #expect(ipv6.key == "[::1]:8443:https")
     #expect(target(ipv6.key) == ipv6)
+    // A typed default port is the same server, except for SSH.
+    #expect(target("github.com:443") == target("github.com"))
+    #expect(target("github.com:443")?.key == "github.com:https")
+    #expect(target("[::1]:443")?.key == "[::1]:https")
+    #expect(target("db.example.com:5432", .postgres)?.key == "db.example.com:postgres")
+    #expect(target("git.example.com:22", .ssh)?.key == "git.example.com:22:ssh")
     let alias = PostQuantumServerTester.Target(host: "box", port: nil, protocolName: .ssh)
     #expect(alias.key == "box:ssh")
     #expect(target(alias.key) == alias)
@@ -463,13 +469,18 @@ private final class CommandLog: @unchecked Sendable {
     let result = await tester.test("github.com", protocolName: .ssh)
     #expect(result.isPostQuantum == false)
     #expect(result.supportsMLKEM == true)
-    // One probe offering ML-KEM first, one offering only ML-KEM.
-    #expect(recorded.all.count == 2)
-    for command in recorded.all {
+    // One probe offering ML-KEM first, one offering only ML-KEM, after
+    // asking ssh which algorithms it knows.
+    let probes = recorded.all.filter { $0.contains(" -- ") }
+    #expect(probes.count == 2)
+    #expect(recorded.all.first == "/usr/bin/ssh -Q kex")
+    for command in probes {
         for option in ["BatchMode=yes", "UserKnownHostsFile=/dev/null", "PubkeyAuthentication=no", "PasswordAuthentication=no",
-                       "ControlPath=none", "-- github.com true"] {
+                       "ControlPath=none", "-- github.com true", "LogLevel=DEBUG1"] {
             #expect(command.contains(option))
         }
+        // -v would be passed on to a ProxyJump connection and log its key exchange.
+        #expect(!command.contains(" -v "))
     }
 
     let https = await tester.test("example.com", protocolName: .https)
@@ -693,4 +704,116 @@ private actor ConcurrentProbeCounter {
     private(set) var peak = 0
     func enter() { current += 1; peak = max(peak, current) }
     func leave() { current -= 1 }
+}
+
+// MARK: - Review fixes (0.26.3)
+
+@Test func sshFixThatAnEarlierLineOverridesIsNotOfferedAgain() {
+    let config = "kexalgorithms curve25519-sha256,mlkem768x25519-sha256,ecdh-sha2-nistp256\n"
+    let overridden = PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.2p1",
+                                          supportedKex: "mlkem768x25519-sha256\ncurve25519-sha256",
+                                          effectiveConfig: config, fixApplied: true)
+    #expect(overridden.status == .actionNeeded)
+    #expect(overridden.fix == nil)
+    #expect(overridden.copyableFix == nil)
+    #expect(overridden.summary.contains("no effect"))
+    let notYet = PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.2p1",
+                                      supportedKex: "mlkem768x25519-sha256\ncurve25519-sha256", effectiveConfig: config)
+    #expect(notYet.fix == .sshConfig)
+}
+
+@Test func nginxIsJudgedByTheOpenSSLItRunsWith() {
+    let output = "nginx version: nginx/1.29.1\nbuilt with OpenSSL 3.4.1 11 Feb 2025 (running with OpenSSL 3.5.0 8 Apr 2025)"
+    #expect(PostQuantumRules.nginx(path: "/opt/homebrew/bin/nginx", output: output, configuredCurves: []).status == .ready)
+    let old = "nginx version: nginx/1.29.1\nbuilt with OpenSSL 3.5.0 8 Apr 2025 (running with OpenSSL 3.4.1 11 Feb 2025)"
+    #expect(PostQuantumRules.nginx(path: "/opt/homebrew/bin/nginx", output: old, configuredCurves: []).status == .actionNeeded)
+}
+
+@Test func nginxCurveCommentsAreIgnored() {
+    #expect(PostQuantumRules.nginxCurves(inConfig: "ssl_ecdh_curve X25519:prime256v1; # TODO X25519MLKEM768") == ["X25519:prime256v1"])
+    #expect(PostQuantumRules.nginxCurves(inConfig: "  ssl_ecdh_curve X25519MLKEM768:X25519;") == ["X25519MLKEM768:X25519"])
+    #expect(PostQuantumRules.nginxCurves(inConfig: "# ssl_ecdh_curve X25519MLKEM768;").isEmpty)
+}
+
+@Test func electron34OffersMLKEM() {
+    #expect(PostQuantumRules.electronApp(name: "Chat", path: "/Applications/Chat.app", electronVersion: "34.0.0").status == .ready)
+    #expect(PostQuantumRules.electronApp(name: "Chat", path: "/Applications/Chat.app", electronVersion: "33.4.11").status == .actionNeeded)
+}
+
+@Test func hostLineCommentsAreNotHostNames() {
+    let config = "Host work # my laptop\n  HostName 10.0.0.1\nHost build ci #nightly\n"
+    #expect(PostQuantumRules.sshHostAliases(inConfig: config) == ["work", "build", "ci"])
+}
+
+@Test func spotlightSizesAreReadFromItsOutput() {
+    let output = "/Users/a/Documents/My Backups/prod.sql   kMDItemFSSize = 52428800\n/Users/a/x.dump   kMDItemFSSize = (null)\n\n"
+    let sizes = PostQuantumRules.spotlightSizes(output)
+    #expect(sizes.map(\.path) == ["/Users/a/Documents/My Backups/prod.sql"])
+    #expect(sizes.map(\.bytes) == [52_428_800])
+}
+
+@Test func spotlightIsAskedOnlyForLargeDumps() async {
+    let commands = CommandLog()
+    let inspector = PostQuantumInspector(
+        run: { executable, arguments in
+            commands.append(([executable] + arguments).joined(separator: " "))
+            return executable == "/usr/bin/mdfind" ? "" : nil
+        },
+        isExecutable: { $0 == "/usr/bin/mdfind" },
+        home: "/Users/a",
+        operatingSystemVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+    )
+    _ = await inspector.inspect(browsers: [])
+    let spotlight = commands.all.first { $0.hasPrefix("/usr/bin/mdfind") } ?? ""
+    #expect(spotlight.contains("-attr kMDItemFSSize"))
+    #expect(spotlight.contains("kMDItemFSSize >= \(PostQuantumRules.databaseDumpMinimumBytes)"))
+}
+
+@Test func sshTestNeedsAnSSHThatKnowsMLKEM() async {
+    let recorded = CommandLog()
+    let tester = PostQuantumServerTester(
+        run: { executable, arguments in
+            recorded.append(([executable] + arguments).joined(separator: " "))
+            return arguments == ["-Q", "kex"] ? "curve25519-sha256\necdh-sha2-nistp256\ndiffie-hellman-group14-sha256\n" : nil
+        },
+        isExecutable: { $0 == "/usr/bin/ssh" },
+        openSSLVersion: { _ in nil }
+    )
+    let result = await tester.test("github.com", protocolName: .ssh)
+    #expect(result.isPostQuantum == nil)
+    #expect(result.message.contains("brew install openssh"))
+    // Nothing connects when the test can't tell anything.
+    #expect(recorded.all == ["/usr/bin/ssh -Q kex"])
+
+    let partial = PostQuantumServerTester.supportedOffers("mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256",
+                                                          kexList: "mlkem768x25519-sha256\ncurve25519-sha256")
+    #expect(partial == ["mlkem768x25519-sha256", "curve25519-sha256"])
+    #expect(PostQuantumServerTester.supportedOffers("a,b", kexList: nil) == ["a", "b"])
+}
+
+@MainActor @Test func savedServersFromEarlierVersionsUseTheNewKey() throws {
+    let suite = "upkeep-pq-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(["github.com:443:https", "github.com:https", "box:ssh"], forKey: PostQuantumState.savedServersKey)
+    let state = PostQuantumState(defaults: defaults)
+    #expect(state.savedServers == ["github.com:https", "box:ssh"])
+    let typed = try #require(PostQuantumServerTester.parseTarget("github.com:443", protocolName: .https))
+    #expect(state.isSaved(typed))
+}
+
+@Test func undoAfterMovingAnEarlierFixPutsItBack() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("upkeep-ssh-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let file = directory.appendingPathComponent("config")
+    let original = SSHConfigEditor.legacyBlock + "\nHost old\n    KexAlgorithms diffie-hellman-group14-sha1\n"
+    try original.write(to: file, atomically: true, encoding: .utf8)
+    let editor = SSHConfigEditor(configURL: file)
+
+    let change = try editor.apply()
+    #expect(change.restoresLegacyFix)
+    #expect(!SSHConfigEditor.hasLegacyFix(try String(contentsOf: file, encoding: .utf8)))
+    #expect(try editor.undo(change) == .removed)
+    #expect(try String(contentsOf: file, encoding: .utf8) == original)
 }

@@ -338,7 +338,7 @@ extension UIFixture {
                 "3.13.9\nOpenSSL 3.6.0 1 Oct 2025",
             "/opt/homebrew/bin/go version": "go version go1.25.4 darwin/arm64",
             "/usr/bin/fdesetup status": "FileVault is On.",
-            "/usr/bin/mdfind -onlyin \(home)": "\(home)/Downloads/prod-backup-2026-11.sql.gz\n\(home)/Projects/shop/db/dump.sql\n"
+            "/usr/bin/mdfind -onlyin \(home)": "\(home)/Downloads/prod-backup-2026-11.sql.gz   kMDItemFSSize = 1240000000\n\(home)/Projects/shop/db/dump.sql   kMDItemFSSize = 236000000\n"
         ]
         let executables: Set<String> = ["/usr/bin/ssh", "/usr/bin/curl", "/usr/bin/openssl", "/opt/homebrew/bin/openssl",
                                          "/opt/homebrew/bin/node", "\(nvm)/v20.11.0/bin/node", "/opt/homebrew/bin/python3",
@@ -355,7 +355,6 @@ extension UIFixture {
             plistValue: { path, key in
                 path.hasPrefix("/Applications/Visual Studio Code.app/") && key == "CFBundleVersion" ? "37.7.0" : nil
             },
-            fileSize: { $0.hasSuffix(".gz") ? 1_240_000_000 : 236_000_000 },
             home: home,
             operatingSystemVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
         )

@@ -285,9 +285,11 @@ enum PostQuantumRules {
     /// client offers key exchange in after every config file is applied.
     /// `legacyFixWithHostOverrides` is true when Upkeep 0.26.0 or 0.26.1 put
     /// the setting at the top of ~/.ssh/config and a Host block sets its own
-    /// KexAlgorithms, which that line silently overrides.
+    /// KexAlgorithms, which that line silently overrides. `fixApplied` is
+    /// true when Upkeep's block is already at the end of ~/.ssh/config.
     static func ssh(path: String, versionOutput: String, supportedKex: String?, effectiveConfig: String?,
-                    homebrewFormula: String? = nil, legacyFixWithHostOverrides: Bool = false) -> PostQuantumFinding {
+                    homebrewFormula: String? = nil, legacyFixWithHostOverrides: Bool = false,
+                    fixApplied: Bool = false) -> PostQuantumFinding {
         let version = openSSHVersion(in: versionOutput)
         let supported = Set((supportedKex ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
         let supportsMLKEM = supported.isEmpty
@@ -333,6 +335,16 @@ enum PostQuantumRules {
         var reason = orderProblem(offered, subject: "Your SSH config")
         if system && first == "ecdh-sha2-nistp256" && offered.contains(where: { $0.hasPrefix("mlkem") }) {
             reason += " macOS sets this order in /etc/ssh/crypto.conf."
+        }
+        if fixApplied {
+            // ssh keeps the first KexAlgorithms it reads, so an earlier line
+            // in ~/.ssh/config (or a file it includes) wins over Upkeep's block.
+            return PostQuantumFinding(
+                id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
+                summary: orderProblem(offered, subject: "Your SSH config")
+                    + " Upkeep's block at the end of ~/.ssh/config has no effect, because an earlier KexAlgorithms line comes first.",
+                action: "Remove the earlier KexAlgorithms line from ~/.ssh/config or a file it includes, or add ^mlkem768x25519-sha256 to the start of its list."
+            )
         }
         return PostQuantumFinding(
             id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
@@ -397,9 +409,11 @@ enum PostQuantumRules {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard let keyword = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" }).first,
                   keyword.lowercased() == "host" else { continue }
+            // ssh treats a word starting with # as the start of a comment.
             let values = trimmed.dropFirst(keyword.count)
                 .drop { $0 == " " || $0 == "\t" || $0 == "=" }
                 .split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                .prefix { !$0.hasPrefix("#") }
             for value in values where !value.contains(where: { "*?!\"".contains($0) }) && isSafeHostName(value)
                 && !aliases.contains(value) {
                 aliases.append(value)
@@ -541,9 +555,9 @@ enum PostQuantumRules {
 
     // MARK: Apps and web servers
 
-    /// Electron 35 (Chromium 134) is the oldest supported Electron whose
-    /// Chromium offers X25519MLKEM768 by default.
-    static let electronMajor = 35
+    /// Electron 34 (Chromium 132) is the first Electron whose Chromium
+    /// offers X25519MLKEM768 by default; Chromium 131 switched to it.
+    static let electronMajor = 34
     /// Caddy 2.10 is built with Go 1.24, which offers X25519MLKEM768.
     static let caddyVersion = "2.10"
     static let nginxCurveFix = "ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;"
@@ -590,7 +604,11 @@ enum PostQuantumRules {
     static func nginx(path: String, output: String, configuredCurves: [String], homebrewFormula: String? = nil) -> PostQuantumFinding {
         let id = "nginx|" + path
         let version = firstMatch(#"nginx/(\d+\.\d+(?:\.\d+)?)"#, in: output)?.first
-        guard let library = TLSLibrary.parse(output.components(separatedBy: "built with").dropFirst().first ?? output) else {
+        // After a library update, nginx runs with a newer OpenSSL than it was
+        // built with: "(running with OpenSSL 3.5.0 …)". The running one counts.
+        let running = output.components(separatedBy: "running with").dropFirst().first
+        let built = output.components(separatedBy: "built with").dropFirst().first
+        guard let library = running.flatMap(TLSLibrary.parse) ?? TLSLibrary.parse(built ?? output) else {
             return PostQuantumFinding(id: id, name: "nginx", kind: .server, version: version, path: path, status: .unknown,
                                       summary: "Upkeep could not tell which TLS library this nginx uses.")
         }
@@ -619,8 +637,11 @@ enum PostQuantumRules {
         config.split(whereSeparator: \.isNewline).compactMap { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.hasPrefix("#"), trimmed.hasPrefix("ssl_ecdh_curve") else { return nil }
-            let value = trimmed.dropFirst("ssl_ecdh_curve".count)
-                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ";")))
+            // The value ends at ";"; anything after it, such as a comment, is ignored.
+            let statement = trimmed.dropFirst("ssl_ecdh_curve".count)
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let value = (statement.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+                .trimmingCharacters(in: .whitespaces)
             return value.isEmpty || value == "auto" ? nil : value
         }
     }
@@ -646,8 +667,23 @@ enum PostQuantumRules {
         )
     }
 
+    /// Spotlight hides files from apps that may not read their folder, so
+    /// the search can't promise to have seen everything.
+    static let databaseDumpScopeNote = "Spotlight shows Upkeep only folders it may read, so dumps in Documents, Desktop or Downloads are included only when Upkeep has access to them in System Settings › Privacy & Security › Files & Folders."
+
     /// Smallest dump worth reporting; schema files and fixtures are smaller.
     static let databaseDumpMinimumBytes: Int64 = 10 * 1_024 * 1_024
+
+    /// Paths and sizes from `mdfind -attr kMDItemFSSize`, whose lines read
+    /// "path   kMDItemFSSize = 123". Lines without a size are left out.
+    static func spotlightSizes(_ output: String) -> [(path: String, bytes: Int64)] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            guard let marker = line.range(of: "kMDItemFSSize = ", options: .backwards),
+                  let bytes = Int64(line[marker.upperBound...].trimmingCharacters(in: .whitespaces)) else { return nil }
+            let path = line[..<marker.lowerBound].trimmingCharacters(in: .whitespaces)
+            return path.isEmpty ? nil : (path: path, bytes: bytes)
+        }
+    }
 
     /// Database dumps found by Spotlight in the home folder, with their sizes.
     /// nil when Spotlight could not be searched.
@@ -659,13 +695,13 @@ enum PostQuantumRules {
         let large = dumps.filter { $0.bytes >= databaseDumpMinimumBytes }.sorted { $0.bytes > $1.bytes }
         guard !large.isEmpty else {
             return PostQuantumFinding(id: "dumps", name: "Database dumps", kind: .storage, version: nil, path: nil, status: .ready,
-                                      summary: "Spotlight found no large .sql, .sql.gz or .dump files in your home folder.")
+                                      summary: "Spotlight found no large .sql, .sql.gz or .dump files in your home folder. " + databaseDumpScopeNote)
         }
         let total = ByteCountFormatter.string(fromByteCount: large.reduce(0) { $0 + $1.bytes }, countStyle: .file)
         return PostQuantumFinding(
             id: "dumps", name: "Database dumps", kind: .storage,
             version: "\(large.count) \(large.count == 1 ? "file" : "files") · \(total)", path: nil, status: .actionNeeded,
-            summary: "Unencrypted database dumps sit in your home folder. Backups, sync and anyone with the file can read them, now or later.",
+            summary: "Unencrypted database dumps sit in your home folder. Backups, sync and anyone with the file can read them, now or later. " + databaseDumpScopeNote,
             action: "Delete dumps you no longer need. Encrypt the rest, for example with gpg or age, or keep them on an encrypted volume.",
             files: large.prefix(20).map(\.path)
         )

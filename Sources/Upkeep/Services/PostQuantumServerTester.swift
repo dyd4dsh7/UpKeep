@@ -56,7 +56,9 @@ struct PostQuantumServerTester: Sendable {
 
         init(host: String, port: Int?, protocolName: ServerProtocol) {
             self.host = host
-            self.explicitPort = port
+            // "github.com:443" is the same server as "github.com". SSH keeps a
+            // typed 22, because without one ssh uses the Port in ~/.ssh/config.
+            self.explicitPort = protocolName != .ssh && port == protocolName.defaultPort ? nil : port
             self.protocolName = protocolName
         }
 
@@ -288,12 +290,22 @@ struct PostQuantumServerTester: Sendable {
 
     private func testSSH(_ target: Target, now: Date) async -> Result {
         let ssh = ["/opt/homebrew/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/ssh"].first(where: isExecutable) ?? "/usr/bin/ssh"
+        // ssh refuses to start when asked for an algorithm it doesn't know,
+        // so offer only what this ssh supports.
+        let offers = Self.supportedOffers(Self.sshKex, kexList: await run(ssh, ["-Q", "kex"]))
+        guard offers.contains(where: { $0.hasPrefix("mlkem") }) else {
+            return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
+                          message: "This Mac's ssh can't offer ML-KEM, so it can't test for it. Install a newer OpenSSH with: brew install openssh",
+                          testedAt: now)
+        }
         // Key exchange happens before login, so every login method is off and
         // the host key is neither checked nor saved. A shared connection
         // would skip key exchange, so multiplexing is off too.
         func probe(_ kex: String) async -> String {
             // Without a typed port, ssh uses the Port from ~/.ssh/config.
-            await run(ssh, ["-v"] + (target.explicitPort.map { ["-p", String($0)] } ?? []) + [
+            // LogLevel, unlike -v, isn't passed on to a ProxyJump connection,
+            // so the log shows only the key exchange with this server.
+            await run(ssh, ["-o", "LogLevel=DEBUG1"] + (target.explicitPort.map { ["-p", String($0)] } ?? []) + [
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                 "-o", "ControlMaster=no", "-o", "ControlPath=none",
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
@@ -303,10 +315,19 @@ struct PostQuantumServerTester: Sendable {
                 "--", target.host, "true"
             ]) ?? ""
         }
-        let preferred = await probe(Self.sshKex)
+        let preferred = await probe(offers.joined(separator: ","))
         let chosen = Self.sshKex(in: preferred)
         let forced = chosen == nil || chosen?.hasPrefix("mlkem") == true ? preferred : await probe("mlkem768x25519-sha256")
         return Self.sshResult(target: target, preferred: preferred, forced: forced, now: now)
+    }
+
+    /// `offer` (comma-separated) without the algorithms missing from
+    /// `ssh -Q kex`. An unreadable list leaves the offer as it is.
+    static func supportedOffers(_ offer: String, kexList: String?) -> [String] {
+        let offered = offer.split(separator: ",").map(String.init)
+        let known = Set((kexList ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
+        guard offered.contains(where: known.contains) else { return offered }
+        return offered.filter(known.contains)
     }
 
     static func sshKex(in output: String) -> String? {
