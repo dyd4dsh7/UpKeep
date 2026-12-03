@@ -4,6 +4,15 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.3 — 2026-12-04
+
+- **Test Server** checks whether clients trust each certificate for the host name tested, and says why not: expired, a different host name, self-signed or from an unknown authority, or revoked. It also shows who issued the certificate and how many days are left before it expires.
+- Certificate expiry, trust and issuer are shown for mail and database servers tested with STARTTLS too, not only HTTPS, and their signature names the certificate's key, such as ECDSA P-256, as HTTPS results do.
+- **Check daily** also notifies you when clients stop trusting a saved server's certificate.
+- Test Server results are grouped into Key Exchange and Certificate. Saved servers are listed when the sheet opens, with their last result and certificate expiry, a Test button and a way to remove them. **Clear** returns to that list, and Check daily shows when it last ran.
+- Servers that use a NIST curve, such as Microsoft 365 mail, show P-384 or P-256 instead of "ECDH".
+- A server that doesn't answer on its STARTTLS port says so, instead of "The TLS handshake did not finish."
+
 ## 0.27.2 — 2026-12-04
 
 - **Test Server** shows when an HTTPS server's certificate expires, and warns when it has expired or expires within two weeks.

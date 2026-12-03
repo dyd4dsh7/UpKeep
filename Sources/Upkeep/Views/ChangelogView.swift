@@ -118,6 +118,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.3", date: "4 December 2026", changes: [
+            "Test Server checks whether clients trust each certificate, and shows its issuer and days until it expires.",
+            "Mail and database servers get certificate expiry, issuer and trust too.",
+            "Check daily notifies you when a saved server's certificate stops being trusted.",
+            "Results are grouped into Key Exchange and Certificate, and saved servers are listed when Test Server opens."
+        ]),
         UpkeepRelease(version: "0.27.2", date: "4 December 2026", changes: [
             "Test Server shows when a certificate expires, and warns when it's within two weeks.",
             "Check daily tests saved servers once a day and notifies you when one changes.",
