@@ -2692,7 +2692,7 @@ final class UpkeepStore: ObservableObject {
                     }
                     let target = update.externalActionURL
                     guard let target, dependencies.externalOpener.open(target) else {
-                        throw BatchUpdateError.couldNotOpen(update.source.rawValue)
+                        throw BatchUpdateError.couldNotOpen(update.source.openedPlace)
                     }
                     recordExternalUpdateAction(update, opened: true)
                     return BatchUpdateResult(
@@ -2700,7 +2700,7 @@ final class UpkeepStore: ObservableObject {
                         outcome: .opened,
                         detail: update.requiresInAppInstallation
                             ? "Opened \(update.app.name). Complete the update with its built-in updater."
-                            : "Opened \(update.source.rawValue). Complete the update there."
+                            : "Opened \(update.source.openedPlace). Complete the update there."
                     )
                 }
                 if let package = homebrewPackages.first(where: { $0.kind == .cask && $0.token == token }) {
@@ -3096,8 +3096,21 @@ final class UpkeepStore: ObservableObject {
                     state: .completed,
                     detail: "Verified \(refreshed.installedVersion) from the installed app bundle."
                 )
-            case let .attention(lastObserved):
+                DiagnosticsStore.shared.record(.info, category: .update, "External update verified", metadata: [
+                    "Item": update.app.name, "Installed": refreshed.installedVersion
+                ])
+                self.refreshDiagnostics()
+            case let .attention(lastObserved, stillWatching):
                 let reported = lastObserved?.installedVersion
+                if stillWatching {
+                    // Many apps install an update only when they restart, so this
+                    // is expected and not yet worth a warning.
+                    let detail = reported.map {
+                        "\(update.app.name) still reports \($0). Finish its updater or restart the app. Upkeep keeps checking."
+                    } ?? "Waiting for \(update.app.name) to finish the update…"
+                    self.externalUpdateVerifications[update.id] = ExternalUpdateVerification(state: .waiting, detail: detail)
+                    return
+                }
                 let detail = reported.map {
                     "\(update.app.name) still reports \($0). Finish its updater or restart the app, then refresh."
                 } ?? "Could not read \(update.app.name)'s installed bundle. Finish its updater, then refresh."

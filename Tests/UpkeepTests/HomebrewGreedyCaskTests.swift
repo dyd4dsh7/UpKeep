@@ -58,6 +58,18 @@ private func app(_ name: String, _ version: String, build: String? = nil) -> Ins
     #expect(docker.reconciled(with: app("Docker", "4.99.0", build: "240000")).isOutdated)
 }
 
+@Test func autoUpdatingCasksHomebrewAlreadyInstalledAreNotOffered() throws {
+    // Seen with Discord: Homebrew installed 0.0.425, then Discord's own updater
+    // put its 0.0.424 build back. `brew upgrade --cask discord` refuses because
+    // its recorded version is already 0.0.425, so offering it fails every time.
+    let json = inventory.replacingOccurrences(of: #""installed":"0.0.416""#, with: #""installed":"0.0.423""#)
+    let packages = Dictionary(uniqueKeysWithValues: try decodeHomebrewInventory(Data(json.utf8)).map { ($0.token, $0) })
+    let discord = try #require(packages["discord"])
+    let moved = discord.reconciled(with: app("Discord", "0.0.420"))
+    #expect(!moved.isOutdated)
+    #expect(moved.installedVersion == "0.0.420")
+}
+
 @Test func casksMatchTheirAppBundleNames() throws {
     let packages = Dictionary(uniqueKeysWithValues: try decodeHomebrewInventory(Data(inventory.utf8)).map { ($0.token, $0) })
     let index = UpdateScanner.appsByProductName([app("Docker", "4.100.0"), app("Discord", "0.0.423"), app("Postman", "1")])

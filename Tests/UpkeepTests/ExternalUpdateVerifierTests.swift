@@ -45,7 +45,7 @@ private func waitForVerification(_ condition: @MainActor () async -> Bool) async
 @MainActor
 @Test func supersededExternalDiscoveryCannotPublishOrClearReplacement() async throws {
     let discovery = VerificationDiscovery(verificationApp("3"))
-    let verifier = ExternalUpdateVerifier(discovery: discovery, interval: .zero, attempts: 1)
+    let verifier = ExternalUpdateVerifier(discovery: discovery, interval: .zero, attempts: 1, followUpAttempts: 0)
     var oldResults = 0
     var newResults = 0
     verifier.start(verificationUpdate()) { _ in oldResults += 1 }
@@ -66,14 +66,50 @@ private func waitForVerification(_ condition: @MainActor () async -> Bool) async
 @Test func externalVerificationReportsLastObservedVersionAndUnavailableBundle() async throws {
     for observed in [verificationApp("2"), nil] {
         let verifier = ExternalUpdateVerifier(discovery: FixedVerificationDiscovery(app: observed),
-            interval: .zero, attempts: 2)
+            interval: .zero, attempts: 2, followUpAttempts: 0)
         var finished = false
         verifier.start(verificationUpdate()) { result in
-            if case let .attention(lastObserved) = result {
+            if case let .attention(lastObserved, stillWatching) = result {
+                #expect(!stillWatching)
                 #expect(lastObserved?.installedVersion == observed?.installedVersion)
             } else { Issue.record("Uninstalled target was reported as installed") }
             finished = true
         }
         try await waitForVerification { finished }
     }
+}
+
+/// Reports the version it is given, which a test can change mid-poll.
+private actor ChangingVerificationDiscovery: ApplicationDiscovering {
+    var version = "1"
+    private(set) var calls = 0
+    func set(_ version: String) { self.version = version }
+    func discover() async -> [InstalledApp] { [] }
+    func discover(at url: URL) async -> InstalledApp? { calls += 1; return verificationApp(version) }
+}
+
+@MainActor
+@Test func externalVerificationKeepsWatchingAppsThatUpdateOnRestart() async throws {
+    // GitHub Desktop and VS Code install an update when they restart, which
+    // can be many minutes after Upkeep opens them.
+    let discovery = ChangingVerificationDiscovery()
+    let verifier = ExternalUpdateVerifier(discovery: discovery, interval: .milliseconds(1), attempts: 2, followUpAttempts: 500)
+    var results: [String] = []
+    verifier.start(verificationUpdate()) { result in
+        switch result {
+        case let .installed(app): results.append("installed \(app.installedVersion)")
+        case let .attention(_, stillWatching): results.append(stillWatching ? "waiting" : "gave up")
+        }
+    }
+    try await waitForVerification { results == ["waiting"] }
+    await discovery.set("3")
+    try await waitForVerification { results.count == 2 }
+    #expect(results == ["waiting", "installed 3"])
+}
+
+@Test func openedUpdatePlacesReadAsPlainWords() {
+    // Batch results read "Opened the developer’s download page.", never "Opened Developer."
+    #expect(UpdateSource.developer.openedPlace == "the developer’s download page")
+    #expect(UpdateSource.appStore.openedPlace == "the App Store")
+    #expect(UpdateSource.github.openedPlace == "the GitHub release page")
 }

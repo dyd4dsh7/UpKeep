@@ -4,6 +4,10 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+- Upkeep no longer offers a Homebrew update for an app that updates itself when Homebrew already installed the newest version. Discord, for example, can replace Homebrew's newer build with its own, so `brew upgrade` had nothing to do and the update failed every time.
+- After opening an app's own updater, Upkeep keeps checking for up to 30 minutes, because apps such as GitHub Desktop and VS Code install the update when they restart. It warns only if the update never arrives.
+- Batch results say where Upkeep sent you, such as "Opened the developer’s download page", instead of "Opened Developer".
+
 ## 0.26.0 — 2026-12-03
 
 - **Post-Quantum**, in the System sidebar, checks whether this Mac uses NIST post-quantum key exchange (ML-KEM), following the 2 December 2026 CISA, NSA and industry statements. It covers macOS networking and Safari, Chrome, Edge, Brave, Chromium and Firefox (including policies and settings that turn it off), Electron apps, the SSH client and each `Host` in `~/.ssh/config`, OpenSSL, curl, Node.js, Python, Ruby and Go (including copies from nvm, Volta, fnm, uv, pyenv, python.org, Conda and rbenv), GnuPG, Caddy and nginx. It also checks FileVault and lists large unencrypted database dumps in your home folder. All checks are local.

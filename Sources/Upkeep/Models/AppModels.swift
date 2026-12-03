@@ -293,6 +293,17 @@ enum UpdateSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .github: "Matched GitHub repository"
         }
     }
+
+    /// Where Upkeep sends you to finish an update from this source, for
+    /// sentences such as "Opened the App Store."
+    var openedPlace: String {
+        switch self {
+        case .appStore: "the App Store"
+        case .developer, .sparkle: "the developer’s download page"
+        case .homebrew: "Homebrew"
+        case .github: "the GitHub release page"
+        }
+    }
 }
 
 enum PrereleaseChannel: String, Codable, Hashable, Sendable {

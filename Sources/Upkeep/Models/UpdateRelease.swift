@@ -20,6 +20,13 @@ extension HomebrewPackage {
         // --greedy, and its recorded version is stale once the app updates
         // itself. Compare the catalog with the app actually installed.
         if autoUpdates, !isOutdated, UpdateScanner.caskIsNewer(currentVersion, than: app) {
+            // `brew upgrade --cask` only acts when its recorded version differs
+            // from the cask's. When Homebrew already installed this version and
+            // the app is older, the app's own updater moved it back (Discord
+            // replaces itself with its channel's build), so Homebrew can't help.
+            guard installedVersion != currentVersion else {
+                return replacing(installedVersion: app.installedVersion, isOutdated: false)
+            }
             return replacing(installedVersion: app.installedVersion, isOutdated: true)
         }
         return self
