@@ -118,6 +118,11 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.26.2", date: "3 December 2026", changes: [
+            "Apply Fix for SSH adds a Host * block to the end of ~/.ssh/config, so Host blocks that set their own key exchange keep working, and Undo removes only Upkeep's lines.",
+            "Judges Safari by the macOS version, and Test Server uses the Port from ~/.ssh/config, accepts IPv6 addresses and treats port 22 as SSH.",
+            "The Post-Quantum check is about a third faster, and Test Server tests every server at once."
+        ]),
         UpkeepRelease(version: "0.26.1", date: "3 December 2026", changes: [
             "Fixes Homebrew updates that failed every time for apps such as Discord that replace Homebrew's build with their own.",
             "Keeps checking for up to 30 minutes after opening an app's own updater, so restart-to-update apps no longer show false warnings.",

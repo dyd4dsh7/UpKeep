@@ -4,6 +4,15 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.26.2 — 2026-12-03
+
+- **Apply Fix…** for SSH now adds a `Host *` block to the end of `~/.ssh/config` instead of a line at the top. ssh uses the first value it reads, so the top line overrode `Host` blocks that set their own key exchange, and older servers that needed them could stop connecting. A fix applied by 0.26.0 or 0.26.1 is flagged when it overrides a `Host` block, and applying again moves it.
+- **Undo** removes only Upkeep's lines, so changes made to `~/.ssh/config` since are kept, and it says when there was nothing to remove.
+- Safari is judged by the macOS version, since Apple ships Safari 26 to macOS 14 and 15, which still use classical key exchange.
+- **Test Server** uses the `Port` from `~/.ssh/config` when you don't type one, accepts IPv6 addresses in brackets, treats port 22 as SSH, and only offers to save valid hosts.
+- The Post-Quantum check runs each tool's versions at once and reads FileVault while Spotlight looks for database dumps, so it finishes in about two-thirds of the time (416 ms to 278 ms on a test Mac).
+- **Test Server** tests every server at once and shows each result as it arrives, so one slow or unreachable server no longer holds up the rest. Six servers took 1.8 seconds instead of 3.4. Results stay in the order you entered them.
+
 ## 0.26.1 — 2026-12-03
 
 - Upkeep no longer offers a Homebrew update for an app that updates itself when Homebrew already installed the newest version. Discord, for example, can replace Homebrew's newer build with its own, so `brew upgrade` had nothing to do and the update failed every time.
