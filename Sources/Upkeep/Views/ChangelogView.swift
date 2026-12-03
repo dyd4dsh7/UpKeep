@@ -118,6 +118,10 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.1", date: "4 December 2026", changes: [
+            "Test Server checks HTTPS servers about three times faster.",
+            "The Post-Quantum page redraws with far less work, and buttons stay on one row in a narrow window."
+        ]),
         UpkeepRelease(version: "0.27.0", date: "4 December 2026", changes: [
             "Test Server checks HTTPS servers like Cloudflare Radar's post-quantum checker, finding split ClientHello, HelloRetryRequest and unknown key share bugs, with no OpenSSL needed.",
             "SSH tests recognise sntrup761 on Ubuntu and Debian servers and ignore RemoteCommand, and Host blocks in included files are checked.",

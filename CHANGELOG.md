@@ -4,6 +4,12 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.1 — 2026-12-04
+
+- **Test Server** checks HTTPS servers about three times faster, starting every check at once. Seven servers take about half a second.
+- The Post-Quantum page does far less work each time it redraws, looking up available updates once instead of once per row.
+- In a narrow window, a component's buttons stay on one row, and **Show in Finder** or **Show App** moves into the ⋯ menu.
+
 ## 0.27.0 — 2026-12-04
 
 - **Test Server** checks HTTPS servers the way Cloudflare Radar's post-quantum checker does, from your Mac. It looks for three bugs that break post-quantum clients: a ClientHello split across packets that the server drops, a HelloRetryRequest it can't complete, and a key share it doesn't know. Each one found comes with what to fix.
