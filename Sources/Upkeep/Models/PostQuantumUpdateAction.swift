@@ -39,6 +39,10 @@ import Foundation
     var hasMacOSUpdate: Bool { macOSUpdates.contains { !$0.isFullInstaller } }
 
     func checkPostQuantum() {
-        postQuantumState.start(apps: apps)
+        if UIFixture.enabled {
+            postQuantumState.start(apps: UIFixture.postQuantumApps, inspector: UIFixture.postQuantumInspector)
+        } else {
+            postQuantumState.start(apps: apps)
+        }
     }
 }

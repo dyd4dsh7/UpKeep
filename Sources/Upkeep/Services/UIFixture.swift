@@ -304,3 +304,61 @@ private struct UIFixtureServices: UpdateScanning, ApplicationDiscovering, Homebr
     @MainActor func quit(_ apps: [InstalledApp]) async throws { throw UIFixtureError.mutationBlocked }
 }
 #endif
+
+// MARK: - Post-Quantum
+
+/// A made-up Mac for the Post-Quantum page, so fixture screenshots never
+/// show the real machine's tools, apps or files.
+extension UIFixture {
+    private static func sampleApp(_ name: String, _ identifier: String, _ version: String) -> InstalledApp {
+        InstalledApp(name: name, bundleIdentifier: identifier, installedVersion: version, buildVersion: version,
+                     url: URL(fileURLWithPath: "/Applications/\(name).app"), sparkleFeedURL: nil,
+                     githubRepository: nil, hasAppStoreReceipt: false, architectures: [])
+    }
+
+    static let postQuantumApps = [
+        sampleApp("Google Chrome", "com.google.Chrome", "143.0.7499.41"),
+        sampleApp("Firefox", "org.mozilla.firefox", "128.5.0"),
+        sampleApp("Visual Studio Code", "com.microsoft.VSCode", "1.106.2")
+    ]
+
+    static var postQuantumInspector: PostQuantumInspector {
+        let home = "/Users/alex"
+        let nvm = home + "/.nvm/versions/node"
+        let outputs: [String: String] = [
+            "/usr/bin/ssh -V": "OpenSSH_10.2p1, LibreSSL 3.3.6",
+            "/usr/bin/ssh -Q kex": "curve25519-sha256\nsntrup761x25519-sha512\nmlkem768x25519-sha256\necdh-sha2-nistp256\n",
+            "/usr/bin/ssh -G \(PostQuantumInspector.sshProbeHost)":
+                "kexalgorithms ecdh-sha2-nistp256,mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp384\n",
+            "/usr/bin/curl -V": "curl 8.7.1 (x86_64-apple-darwin25.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12",
+            "/usr/bin/openssl version": "LibreSSL 3.3.6",
+            "/opt/homebrew/bin/openssl version": "OpenSSL 3.6.0 1 Oct 2025 (Library: OpenSSL 3.6.0 1 Oct 2025)",
+            "/opt/homebrew/bin/node -p process.version + ' ' + process.versions.openssl": "v24.11.1 3.5.4",
+            "\(nvm)/v20.11.0/bin/node -p process.version + ' ' + process.versions.openssl": "v20.11.0 3.0.13+quic",
+            "/opt/homebrew/bin/python3 -I -c import ssl, sys; print(sys.version.split()[0]); print(ssl.OPENSSL_VERSION)":
+                "3.13.9\nOpenSSL 3.6.0 1 Oct 2025",
+            "/opt/homebrew/bin/go version": "go version go1.25.4 darwin/arm64",
+            "/usr/bin/fdesetup status": "FileVault is On.",
+            "/usr/bin/mdfind -onlyin \(home)": "\(home)/Downloads/prod-backup-2026-11.sql.gz\n\(home)/Projects/shop/db/dump.sql\n"
+        ]
+        let executables: Set<String> = ["/usr/bin/ssh", "/usr/bin/curl", "/usr/bin/openssl", "/opt/homebrew/bin/openssl",
+                                         "/opt/homebrew/bin/node", "\(nvm)/v20.11.0/bin/node", "/opt/homebrew/bin/python3",
+                                         "/opt/homebrew/bin/go", "/usr/bin/fdesetup", "/usr/bin/mdfind"]
+        return PostQuantumInspector(
+            run: { executable, arguments in
+                // The Spotlight query is long, so match on its folder only.
+                let key = executable == "/usr/bin/mdfind" ? "\(executable) \(arguments.prefix(2).joined(separator: " "))"
+                    : ([executable] + arguments).joined(separator: " ")
+                return outputs[key]
+            },
+            isExecutable: { executables.contains($0) },
+            listDirectory: { $0 == nvm ? ["v20.11.0"] : [] },
+            plistValue: { path, key in
+                path.hasPrefix("/Applications/Visual Studio Code.app/") && key == "CFBundleVersion" ? "37.7.0" : nil
+            },
+            fileSize: { $0.hasSuffix(".gz") ? 1_240_000_000 : 236_000_000 },
+            home: home,
+            operatingSystemVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
+        )
+    }
+}
