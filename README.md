@@ -352,9 +352,9 @@ exist.
 | Node.js, Python and Ruby | Linked to OpenSSL 3.5 or later. Covers Homebrew, nvm, Volta, fnm, uv, pyenv, python.org, Conda and rbenv copies |
 | Go | 1.24 or later |
 | GnuPG | 2.5 or later, which can use Kyber (ML-KEM) encryption keys |
-| Electron apps | Built on Electron 35 or later, read from the app's bundled Electron Framework |
+| Electron apps | Built on Electron 34 or later, read from the app's bundled Electron Framework |
 | Caddy | 2.10 or later |
-| nginx | Built with OpenSSL 3.5 or later, and no `ssl_ecdh_curve` line in its Homebrew config that leaves ML-KEM out |
+| nginx | Runs with OpenSSL 3.5 or later, and no `ssl_ecdh_curve` line in its Homebrew config that leaves ML-KEM out |
 | FileVault | On. AES-256 is already quantum-safe |
 | Database dumps | No `.sql`, `.sql.gz`, `.dump` or `.pgdump` files of 10 MB or more left unencrypted in your home folder |
 
@@ -377,11 +377,18 @@ exist.
 **Test Server** (toolbar) checks whether a server actually uses post-quantum key
 exchange: HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each
 test reports what the server picks when a client offers ML-KEM first, and whether
-it accepts ML-KEM at all, with the TLS version, cipher and signature. Enter
+it accepts ML-KEM at all, with the TLS version, cipher and signature. Like
+[Cloudflare Radar's post-quantum checker](https://radar.cloudflare.com/post-quantum),
+HTTPS tests also look for three server bugs that break post-quantum clients: a
+ClientHello split across packets that the server drops, a HelloRetryRequest the
+server can't complete, and a key share the server doesn't know. Upkeep builds
+these ClientHellos itself and reads only the server's first reply, so HTTPS
+tests need no OpenSSL, and SMTP on port 465 and IMAP on 993 are tested the same
+way. Enter
 several hosts separated by spaces or commas, test every `Host` in
 `~/.ssh/config` at once, and save servers to test again later. SSH tests stop
 after key exchange: they never log in or save the host key. STARTTLS tests never
-log in or send a query. TLS tests need OpenSSL 3.5 or later from Homebrew.
+log in or send a query. STARTTLS tests need OpenSSL 3.5 or later from Homebrew.
 
 > [!NOTE]
 > macOS's default SSH policy (`/etc/ssh/crypto.conf`) offers classical

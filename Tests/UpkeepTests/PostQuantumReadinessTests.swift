@@ -464,7 +464,8 @@ private final class CommandLog: @unchecked Sendable {
                 : "debug1: kex: algorithm: curve25519-sha256\n"
         },
         isExecutable: { $0 == "/usr/bin/ssh" },
-        openSSLVersion: { _ in nil }
+        openSSLVersion: { _ in nil },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
     )
     let result = await tester.test("github.com", protocolName: .ssh)
     #expect(result.isPostQuantum == false)
@@ -485,7 +486,8 @@ private final class CommandLog: @unchecked Sendable {
 
     let https = await tester.test("example.com", protocolName: .https)
     #expect(https.isPostQuantum == nil)
-    #expect(https.message.contains("brew install openssl@3"))
+    // HTTPS uses Upkeep's own ClientHellos, not OpenSSL.
+    #expect(https.message == "offline")
 
     // No typed port: ssh uses the Port in ~/.ssh/config. A typed one is passed.
     #expect(recorded.all.allSatisfy { !$0.contains(" -p ") })
@@ -505,7 +507,8 @@ private final class CommandLog: @unchecked Sendable {
             return "Protocol version: TLSv1.3\nNegotiated TLS1.3 group: X25519MLKEM768\n"
         },
         isExecutable: { $0 == "/opt/homebrew/bin/openssl" },
-        openSSLVersion: { _ in "OpenSSL 3.5.1 1 Jul 2025" }
+        openSSLVersion: { _ in "OpenSSL 3.5.1 1 Jul 2025" },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
     )
     let result = await tester.test("db.example.com:5432", protocolName: .https)
     #expect(result.isPostQuantum == true)
@@ -522,7 +525,8 @@ private final class CommandLog: @unchecked Sendable {
     let tester = PostQuantumServerTester(
         run: { _, _ in "debug1: kex: algorithm: mlkem768x25519-sha256\n" },
         isExecutable: { $0 == "/usr/bin/ssh" },
-        openSSLVersion: { _ in nil }
+        openSSLVersion: { _ in nil },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
     )
     let state = PostQuantumState(defaults: defaults)
     await state.testServers("github.com, gitlab.com github.com", protocolName: .ssh, tester: tester)
@@ -681,7 +685,8 @@ private final class CommandLog: @unchecked Sendable {
             return "debug1: kex: algorithm: mlkem768x25519-sha256\n"
         },
         isExecutable: { $0 == "/usr/bin/ssh" },
-        openSSLVersion: { _ in nil }
+        openSSLVersion: { _ in nil },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
     )
     let state = PostQuantumState(defaults: defaults)
     await state.testServers("slow.example, a.example, b.example, SLOW.example", protocolName: .ssh, tester: tester)
@@ -777,7 +782,8 @@ private actor ConcurrentProbeCounter {
             return arguments == ["-Q", "kex"] ? "curve25519-sha256\necdh-sha2-nistp256\ndiffie-hellman-group14-sha256\n" : nil
         },
         isExecutable: { $0 == "/usr/bin/ssh" },
-        openSSLVersion: { _ in nil }
+        openSSLVersion: { _ in nil },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
     )
     let result = await tester.test("github.com", protocolName: .ssh)
     #expect(result.isPostQuantum == nil)
@@ -816,4 +822,134 @@ private actor ConcurrentProbeCounter {
     #expect(!SSHConfigEditor.hasLegacyFix(try String(contentsOf: file, encoding: .utf8)))
     #expect(try editor.undo(change) == .removed)
     #expect(try String(contentsOf: file, encoding: .utf8) == original)
+}
+
+// MARK: Review round 3
+
+@Test func sshTestOffersSntrupByBothNames() {
+    // OpenSSH 8.5 to 9.8 know only the @openssh.com name.
+    let offers = PostQuantumServerTester.supportedOffers(PostQuantumServerTester.sshKex, kexList: modernKex + "sntrup761x25519-sha512@openssh.com\n")
+    #expect(offers.contains("sntrup761x25519-sha512@openssh.com"))
+    let target = PostQuantumServerTester.Target(host: "box", port: nil, protocolName: .ssh)
+    let result = PostQuantumServerTester.sshResult(target: target, preferred: "debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com\n",
+                                                   forced: "", now: Date())
+    #expect(result.message.contains("sntrup761"))
+    #expect(result.isPostQuantum == false)
+}
+
+@Test func sshFixIsNotOfferedWhenAnotherSSHWouldBreak() {
+    let finding = PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.6p1, LibreSSL 3.3.6",
+                                       supportedKex: modernKex, effectiveConfig: appleSSHConfig,
+                                       clientsWithoutMLKEM: ["/usr/local/bin/ssh"])
+    #expect(finding.status == .actionNeeded)
+    #expect(finding.fix == nil && finding.copyableFix == nil)
+    #expect(finding.action?.contains("/usr/local/bin/ssh") == true)
+
+    // The old client itself says why it stopped working after the fix.
+    let old = PostQuantumRules.ssh(path: "/usr/local/bin/ssh", versionOutput: "OpenSSH_9.6p1, OpenSSL 3.0.2",
+                                   supportedKex: "curve25519-sha256\n", effectiveConfig: nil, fixApplied: true)
+    #expect(old.summary.contains("refuses to run"))
+}
+
+@Test func sshFixIsNotOfferedWhenAnEarlierLineWouldWin() async {
+    let finding = PostQuantumRules.ssh(path: "/usr/bin/ssh", versionOutput: "OpenSSH_10.6p1, LibreSSL 3.3.6",
+                                       supportedKex: modernKex, effectiveConfig: appleSSHConfig, fixWouldWork: false)
+    #expect(finding.fix == nil && finding.copyableFix == nil)
+    #expect(finding.summary.contains("would have no effect"))
+    // The earlier line is the cause, not macOS's crypto.conf.
+    #expect(!finding.summary.contains("crypto.conf"))
+
+    // The inspector tries the fix on a copy of the config first.
+    let simulated = CommandLog()
+    let inspector = PostQuantumInspector(
+        run: { executable, arguments in
+            guard executable == "/usr/bin/ssh" else { return nil }
+            switch arguments.first {
+            case "-V": return "OpenSSH_10.6p1, LibreSSL 3.3.6"
+            case "-Q": return modernKex
+            default: return appleSSHConfig
+            }
+        },
+        isExecutable: { $0 == "/usr/bin/ssh" },
+        readText: { $0 == "/Users/a/.ssh/config" ? "KexAlgorithms curve25519-sha256\n" : nil },
+        home: "/Users/a",
+        operatingSystemVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0),
+        simulateSSHConfig: { ssh, contents in
+            simulated.append(ssh + "\n" + contents)
+            return "kexalgorithms curve25519-sha256\n"
+        }
+    )
+    let ssh = await inspector.inspect(browsers: []).first { $0.id == "ssh|/usr/bin/ssh" }
+    #expect(ssh?.fix == nil)
+    #expect(simulated.all.count == 1)
+    #expect(simulated.all.first?.hasSuffix(SSHConfigEditor.block + "\n") == true)
+}
+
+@Test func sshTestIgnoresRemoteCommandAndUsesAnSSHThatKnowsMLKEM() async {
+    let recorded = CommandLog()
+    let tester = PostQuantumServerTester(
+        run: { executable, arguments in
+            recorded.append(([executable] + arguments).joined(separator: " "))
+            if arguments == ["-Q", "kex"] {
+                return executable == "/opt/homebrew/bin/ssh" ? "curve25519-sha256\n" : modernKex
+            }
+            return "debug1: kex: algorithm: mlkem768x25519-sha256\n"
+        },
+        isExecutable: { $0 == "/opt/homebrew/bin/ssh" || $0 == "/usr/bin/ssh" },
+        openSSLVersion: { _ in nil },
+        probeTLS: { _, _, _ in TLSHelloProbe.Report(failure: "offline") }
+    )
+    let result = await tester.test("github.com", protocolName: .ssh)
+    #expect(result.isPostQuantum == true)
+    let probes = recorded.all.filter { $0.contains(" -- ") }
+    #expect(probes.allSatisfy { $0.hasPrefix("/usr/bin/ssh ") && $0.contains("RemoteCommand=none") })
+    #expect(!probes.isEmpty)
+}
+
+@Test func undoKeepsHostStarWhenSettingsWereAddedBelowIt() throws {
+    let below = "Host work\n  User me\n\n" + SSHConfigEditor.block + "\n    ServerAliveInterval 60\n"
+    let removed = try #require(SSHConfigEditor.removingBlock(from: below))
+    // ServerAliveInterval still applies to every host, not to "work".
+    #expect(removed == "Host work\n  User me\n\nHost *\n    ServerAliveInterval 60\n")
+    #expect(!removed.contains("KexAlgorithms"))
+
+    let nothingBelow = "Host work\n  User me\n\n" + SSHConfigEditor.block + "\n# note\n\nHost next\n  User x\n"
+    #expect(SSHConfigEditor.removingBlock(from: nothingBelow) == "Host work\n  User me\n# note\n\nHost next\n  User x\n")
+}
+
+@Test func browserChannelsCountButWebAppShimsDoNot() {
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.google.Chrome") == .chromium)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.google.Chrome.beta") == .chromium)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.google.Chrome.canary") == .chromium)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.brave.Browser.nightly") == .chromium)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan") == nil)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.microsoft.edgemac.app.abc") == nil)
+    #expect(PostQuantumRules.browserEngine(bundleIdentifier: "com.google.Chrome.RemoteDesktopHost") == nil)
+}
+
+@Test func goAdviceMentionsGoMod() {
+    let old = PostQuantumRules.go(path: "/opt/homebrew/bin/go", output: "go version go1.23.4 darwin/arm64")
+    #expect(old.action?.contains("go.mod") == true)
+    let ready = PostQuantumRules.go(path: "/opt/homebrew/bin/go", output: "go version go1.25.1 darwin/arm64")
+    #expect(ready.status == .ready)
+    #expect(ready.summary.contains("go.mod"))
+}
+
+@Test func includedSSHConfigFilesAreFollowed() {
+    let files = [
+        "/Users/a/.ssh/config.d/work": "Host build\n  HostName 10.0.0.2\nInclude nested\n",
+        "/Users/a/.ssh/nested": "Host deep\n  KexAlgorithms curve25519-sha256\n",
+        "/Users/a/.orbstack/ssh/config": "Host orb\n  HostName 127.0.0.1\n"
+    ]
+    let config = "Include config.d/*\nInclude ~/.orbstack/ssh/config\n\nHost laptop\n  User me\n"
+    let expanded = PostQuantumRules.expandingIncludes(
+        config, sshDirectory: "/Users/a/.ssh", home: "/Users/a",
+        glob: { pattern in pattern.hasSuffix("*") ? files.keys.filter { $0.hasPrefix(String(pattern.dropLast())) } : [pattern] },
+        read: { files[$0] })
+    #expect(PostQuantumRules.sshHostAliases(inConfig: expanded) == ["build", "deep", "orb", "laptop"])
+    #expect(PostQuantumRules.hasOtherKexAlgorithms(inConfig: expanded))
+    // A loop of includes stops instead of hanging.
+    let loop = PostQuantumRules.expandingIncludes("Include self\n", sshDirectory: "/s", home: "/h",
+                                                  glob: { [$0] }, read: { _ in "Include self\n" })
+    #expect(loop.components(separatedBy: "Include self").count == 18)
 }

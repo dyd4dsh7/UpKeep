@@ -2,7 +2,8 @@ import Foundation
 
 /// Reads post-quantum key exchange support from this Mac. Every probe is a
 /// local version or configuration query: nothing connects to a server, and
-/// no file is changed.
+/// no file is changed. (Checking whether the SSH fix would work reads a
+/// temporary copy of ~/.ssh/config, deleted straight after.)
 struct PostQuantumInspector: Sendable {
     /// Runs a command and returns stdout and stderr together, or nil when it
     /// could not run or exited with an error.
@@ -16,6 +17,10 @@ struct PostQuantumInspector: Sendable {
     var plistValue: @Sendable (_ path: String, _ key: String) -> String? = { _, _ in nil }
     var home: String = NSHomeDirectory()
     var operatingSystemVersion: OperatingSystemVersion
+    /// Files matching an Include pattern in ~/.ssh/config.
+    var expandGlob: @Sendable (_ pattern: String) -> [String] = { _ in [] }
+    /// `ssh -F <copy> -G` output for a copy of ~/.ssh/config with `contents`.
+    var simulateSSHConfig: @Sendable (_ ssh: String, _ contents: String) async -> String? = { _, _ in nil }
 
     /// `ssh -G` needs a host name. `.invalid` never resolves, so the result
     /// is the configuration every host gets.
@@ -46,7 +51,21 @@ struct PostQuantumInspector: Sendable {
         plistValue: { path, key in
             (NSDictionary(contentsOfFile: path)?[key] as? String)
         },
-        operatingSystemVersion: ProcessInfo.processInfo.operatingSystemVersion
+        operatingSystemVersion: ProcessInfo.processInfo.operatingSystemVersion,
+        expandGlob: { SSHConfigEditor.globPaths($0) },
+        simulateSSHConfig: { ssh, contents in
+            let fileManager = FileManager.default
+            let copy = fileManager.temporaryDirectory.appendingPathComponent("upkeep-ssh-config-\(UUID().uuidString)")
+            guard fileManager.createFile(atPath: copy.path, contents: Data(contents.utf8),
+                                         attributes: [.posixPermissions: 0o600]) else { return nil }
+            defer { try? fileManager.removeItem(at: copy) }
+            guard let result = try? await CommandRunner.run(
+                URL(fileURLWithPath: ssh), ["-F", copy.path, "-G", PostQuantumInspector.sshProbeHost],
+                environment: CommandRunner.commandEnvironment(ProcessInfo.processInfo.environment),
+                timeout: 15, maximumOutputBytes: 256 * 1_024
+            ), result.status == 0 else { return nil }
+            return String(decoding: result.output, as: UTF8.self)
+        }
     )
 
     struct Browser: Sendable {
@@ -137,11 +156,15 @@ struct PostQuantumInspector: Sendable {
 
     private func inspectSSH() async -> [PostQuantumFinding] {
         var findings: [PostQuantumFinding] = []
-        let userConfig = readText(home + "/.ssh/config") ?? ""
-        let legacyFixWithHostOverrides = SSHConfigEditor.hasLegacyFix(userConfig)
+        let rawConfig = readText(home + "/.ssh/config") ?? ""
+        // Host blocks and KexAlgorithms lines in included files count too.
+        let userConfig = PostQuantumRules.expandingIncludes(rawConfig, sshDirectory: home + "/.ssh", home: home,
+                                                            glob: expandGlob, read: readText)
+        let legacyFixWithHostOverrides = SSHConfigEditor.hasLegacyFix(rawConfig)
             && PostQuantumRules.hasOtherKexAlgorithms(inConfig: userConfig)
-        let fixApplied = SSHConfigEditor.isApplied(userConfig)
-        let clients = candidates(["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh"].map { Candidate(path: $0) })
+        let fixApplied = SSHConfigEditor.isApplied(rawConfig)
+        let clients = candidates(["/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh", "/opt/local/bin/ssh"]
+            .map { Candidate(path: $0) })
         let probed = await concurrently(clients) { candidate -> SSHProbe? in
             // `ssh -V` prints to stderr; `run` returns both streams.
             async let version = run(candidate.path, ["-V"])
@@ -150,13 +173,30 @@ struct PostQuantumInspector: Sendable {
             guard let version = await version else { return nil }
             return SSHProbe(path: candidate.path, version: version, supportedKex: await kex, effectiveConfig: await config)
         }
-        for probe in probed.compactMap({ $0 }) {
+        let probes = probed.compactMap { $0 }
+        // Every ssh reads ~/.ssh/config, and one that doesn't know ML-KEM
+        // refuses to run with the fix, so it isn't offered then.
+        let withoutMLKEM = probes.filter {
+            PostQuantumRules.sshSupportsMLKEM(versionOutput: $0.version, supportedKex: $0.supportedKex) == false
+        }.map(\.path)
+        let modern = probes.first { $0.supportedKex?.contains("mlkem") == true }
+        // Before offering the fix, check it would win over an earlier
+        // KexAlgorithms line in the person's own file, on a copy with it added.
+        // Running it beside the probes measured no faster: they share ssh's slots.
+        var fixWouldWork: Bool?
+        if !fixApplied, let modern, probes.contains(where: {
+            PostQuantumRules.kexAlgorithms(inEffectiveConfig: $0.effectiveConfig ?? "").first?.hasPrefix("mlkem") != true
+        }), let simulated = await simulateSSHConfig(modern.path, SSHConfigEditor.updatedContents(rawConfig)) {
+            fixWouldWork = PostQuantumRules.kexAlgorithms(inEffectiveConfig: simulated).first?.hasPrefix("mlkem") == true
+        }
+        for probe in probes {
             findings.append(PostQuantumRules.ssh(path: probe.path, versionOutput: probe.version, supportedKex: probe.supportedKex,
                                                  effectiveConfig: probe.effectiveConfig, homebrewFormula: formula(for: probe.path),
-                                                 legacyFixWithHostOverrides: legacyFixWithHostOverrides, fixApplied: fixApplied))
+                                                 legacyFixWithHostOverrides: legacyFixWithHostOverrides, fixApplied: fixApplied,
+                                                 fixWouldWork: fixWouldWork, clientsWithoutMLKEM: withoutMLKEM))
         }
         // Host blocks are read once, with the first client that supports ML-KEM.
-        if let probe = probed.compactMap({ $0 }).first(where: { $0.supportedKex?.contains("mlkem") == true }) {
+        if let probe = modern {
             findings += await inspectSSHHosts(ssh: probe.path, config: userConfig,
                                               globalKex: PostQuantumRules.kexAlgorithms(inEffectiveConfig: probe.effectiveConfig ?? ""))
         }

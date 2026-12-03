@@ -64,6 +64,15 @@ enum CommandRunner {
         return arguments.contains(where: mutations.contains) && !arguments.contains("--dry-run") ? 2_400 : 120
     }
 
+    /// Network work that isn't a process, such as Test Server's TLS probes,
+    /// takes a slot in the same pool as network commands. nil when the slot
+    /// never came or the task was cancelled.
+    static func withNetworkPermit<T: Sendable>(_ server: String, timeout: TimeInterval = 120,
+                                               operation: @Sendable () async -> T) async -> T? {
+        let key = networkAdmissionPrefix + server.lowercased()
+        return try? await networkProcessGate.withPermit(host: key, queueTimeout: .seconds(timeout)) { await operation() }
+    }
+
     static func run(
         _ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
         directory: URL? = nil, timeout: TimeInterval = 120, maximumOutputBytes: Int = 16 * 1_024 * 1_024,

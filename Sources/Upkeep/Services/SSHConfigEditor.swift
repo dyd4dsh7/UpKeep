@@ -74,15 +74,45 @@ struct SSHConfigEditor: Sendable {
 
     static func isApplied(_ contents: String) -> Bool { contents.contains(block) }
 
+    /// Whether ~/.ssh/config is a link, as into a dotfiles repository. Every
+    /// machine that shares the file then gets the setting.
+    var isSymlink: Bool {
+        (try? FileManager.default.attributesOfItem(atPath: configURL.path))?[.type] as? FileAttributeType == .typeSymbolicLink
+    }
+
+    /// ~/.ssh/config with its Include files, for listing Host blocks.
+    var contentsWithIncludes: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let read: (String) -> String? = { try? String(contentsOfFile: $0, encoding: .utf8) }
+        return PostQuantumRules.expandingIncludes(read(configURL.path) ?? "", sshDirectory: configURL.deletingLastPathComponent().path,
+                                                  home: home, glob: Self.globPaths, read: read)
+    }
+
+    /// Paths matching a shell pattern, as ssh's Include matches them.
+    static func globPaths(_ pattern: String) -> [String] {
+        var result = glob_t()
+        defer { globfree(&result) }
+        guard glob(pattern, 0, nil, &result) == 0 else { return [] }
+        return (0..<Int(result.gl_matchc)).compactMap { result.gl_pathv[$0].map { String(cString: $0) } }.sorted()
+    }
+
     /// `contents` without Upkeep's block, or nil when the block isn't there.
     static func removingBlock(from contents: String) -> String? {
         guard let range = contents.range(of: block) else { return nil }
         var before = String(contents[..<range.lowerBound])
-        var after = String(contents[range.upperBound...])
-        if after.hasPrefix("\n") { after.removeFirst() }
+        let after = String(contents[range.upperBound...])
+        // Settings added below the block since Apply belong to its Host *.
+        // Keep that line, so they don't fall under the Host block above.
+        let following = after.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .prefix { !$0.lowercased().hasPrefix("host ") && !$0.lowercased().hasPrefix("match ") }
+        if following.contains(where: { !$0.isEmpty && !$0.hasPrefix("#") }) {
+            return before + "Host *" + after
+        }
+        var rest = after
+        if rest.hasPrefix("\n") { rest.removeFirst() }
         // Drop the blank line Upkeep added before its block.
         if before.hasSuffix("\n\n") { before.removeLast() }
-        return before + after
+        return before + rest
     }
 
     func apply(now: Date = Date()) throws -> Change {
@@ -106,7 +136,9 @@ struct SSHConfigEditor: Sendable {
                 permissions = mode.intValue
             }
             let stamp = Self.stamp(now)
-            let copy = directory.appendingPathComponent("\(file.lastPathComponent).upkeep-backup-\(stamp)")
+            // Next to ~/.ssh/config, not in the folder a link points to.
+            let copy = configURL.deletingLastPathComponent()
+                .appendingPathComponent("\(configURL.lastPathComponent).upkeep-backup-\(stamp)")
             try fileManager.copyItem(at: file, to: copy)
             backup = copy
         }

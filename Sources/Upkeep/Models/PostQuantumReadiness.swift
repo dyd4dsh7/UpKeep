@@ -223,9 +223,15 @@ enum PostQuantumRules {
 
     static func browserEngine(bundleIdentifier: String) -> BrowserEngine? {
         let identifier = bundleIdentifier.lowercased()
+        // The browser or one of its channels, such as com.google.Chrome.beta.
+        // Web-app shims (com.google.Chrome.app.<id>) are apps, not browsers.
+        func matches(_ base: String) -> Bool {
+            identifier == base || (identifier.hasPrefix(base + ".")
+                && ["beta", "dev", "canary", "nightly"].contains(identifier.dropFirst(base.count + 1)))
+        }
         // Brave's version starts with its Chromium major, as in 158.1.100.62.
         if ["com.google.chrome", "com.microsoft.edgemac", "com.brave.browser", "org.chromium.chromium"]
-            .contains(where: identifier.hasPrefix) { return .chromium }
+            .contains(where: matches) { return .chromium }
         if identifier.hasPrefix("org.mozilla.firefox") || identifier == "org.mozilla.nightly" { return .gecko }
         if identifier == "com.apple.safari" || identifier == "com.apple.safaritechnologypreview" { return .webKit }
         return nil
@@ -287,14 +293,23 @@ enum PostQuantumRules {
     /// the setting at the top of ~/.ssh/config and a Host block sets its own
     /// KexAlgorithms, which that line silently overrides. `fixApplied` is
     /// true when Upkeep's block is already at the end of ~/.ssh/config.
+    /// Whether an ssh knows ML-KEM, from `ssh -Q kex` or else its version.
+    static func sshSupportsMLKEM(versionOutput: String, supportedKex: String?) -> Bool? {
+        let supported = Set((supportedKex ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
+        guard supported.isEmpty else { return supported.contains { $0.hasPrefix("mlkem") } }
+        return openSSHVersion(in: versionOutput).map { VersionComparator.compare($0, openSSHVersion) != .orderedAscending }
+    }
+
+    /// `fixWouldWork` is whether ~/.ssh/config with Upkeep's block added
+    /// offers ML-KEM first, or nil when that couldn't be read.
+    /// `clientsWithoutMLKEM` lists other ssh copies on this Mac that read the
+    /// same file and would refuse to run with the setting.
     static func ssh(path: String, versionOutput: String, supportedKex: String?, effectiveConfig: String?,
                     homebrewFormula: String? = nil, legacyFixWithHostOverrides: Bool = false,
-                    fixApplied: Bool = false) -> PostQuantumFinding {
+                    fixApplied: Bool = false, fixWouldWork: Bool? = nil,
+                    clientsWithoutMLKEM: [String] = []) -> PostQuantumFinding {
         let version = openSSHVersion(in: versionOutput)
-        let supported = Set((supportedKex ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
-        let supportsMLKEM = supported.isEmpty
-            ? version.map { VersionComparator.compare($0, openSSHVersion) != .orderedAscending }
-            : supported.contains { $0.hasPrefix("mlkem") }
+        let supportsMLKEM = sshSupportsMLKEM(versionOutput: versionOutput, supportedKex: supportedKex)
         let id = "ssh|" + path
         let system = isSystemPath(path)
         let name = "SSH"
@@ -306,7 +321,9 @@ enum PostQuantumRules {
         guard supportsMLKEM else {
             return PostQuantumFinding(
                 id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
-                summary: "This OpenSSH has no ML-KEM key exchange.",
+                summary: "This OpenSSH has no ML-KEM key exchange." + (fixApplied
+                    ? " It refuses to run while ~/.ssh/config has Upkeep's post-quantum setting, because it doesn't know the algorithm. Update it, or undo the setting."
+                    : ""),
                 action: system ? "Update macOS, or install OpenSSH 10 or later with Homebrew."
                     : "Update OpenSSH to 10.0 or later.",
                 copyableFix: system ? "brew install openssh" : nil,
@@ -336,14 +353,23 @@ enum PostQuantumRules {
         if system && first == "ecdh-sha2-nistp256" && offered.contains(where: { $0.hasPrefix("mlkem") }) {
             reason += " macOS sets this order in /etc/ssh/crypto.conf."
         }
-        if fixApplied {
+        if fixApplied || fixWouldWork == false {
             // ssh keeps the first KexAlgorithms it reads, so an earlier line
             // in ~/.ssh/config (or a file it includes) wins over Upkeep's block.
             return PostQuantumFinding(
                 id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
-                summary: orderProblem(offered, subject: "Your SSH config")
-                    + " Upkeep's block at the end of ~/.ssh/config has no effect, because an earlier KexAlgorithms line comes first.",
+                summary: orderProblem(offered, subject: "Your SSH config") + (fixApplied
+                    ? " Upkeep's block at the end of ~/.ssh/config has no effect, because an earlier KexAlgorithms line comes first."
+                    : " An earlier KexAlgorithms line in ~/.ssh/config, or a file it includes, sets this, so a block at the end of the file would have no effect."),
                 action: "Remove the earlier KexAlgorithms line from ~/.ssh/config or a file it includes, or add ^mlkem768x25519-sha256 to the start of its list."
+            )
+        }
+        let others = clientsWithoutMLKEM.filter { $0 != path }
+        if !others.isEmpty {
+            return PostQuantumFinding(
+                id: id, name: name, kind: .ssh, version: version, path: path, status: .actionNeeded,
+                summary: reason,
+                action: "Upkeep doesn't add the setting to ~/.ssh/config, because \(others.formatted()) on this Mac \(others.count == 1 ? "reads" : "read") that file too and \(others.count == 1 ? "doesn't" : "don't") know ML-KEM, so \(others.count == 1 ? "it" : "they") would refuse to run. Update or remove \(others.count == 1 ? "it" : "them"), then check again."
             )
         }
         return PostQuantumFinding(
@@ -352,6 +378,35 @@ enum PostQuantumRules {
             action: "Add these lines to the end of ~/.ssh/config. Host blocks above keep their own settings, and this takes priority over the system file.",
             copyableFix: sshConfigBlock, fix: .sshConfig
         )
+    }
+
+    /// The config with each Include followed, as ssh reads it: relative paths
+    /// are in ~/.ssh, globs match in sorted order, and nesting stops at 16.
+    static func expandingIncludes(_ config: String, sshDirectory: String, home: String,
+                                  glob: (String) -> [String], read: (String) -> String?, depth: Int = 0) -> String {
+        guard depth < 16, config.range(of: "include", options: .caseInsensitive) != nil else { return config }
+        var lines: [String] = []
+        for line in config.split(separator: "\n", omittingEmptySubsequences: false) {
+            lines.append(String(line))
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let keyword = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" }).first,
+                  keyword.lowercased() == "include" else { continue }
+            let values = trimmed.dropFirst(keyword.count)
+                .drop { $0 == " " || $0 == "\t" || $0 == "=" }
+                .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"")) }
+                .prefix { !$0.hasPrefix("#") }
+            for value in values where !value.isEmpty {
+                let expanded = value.hasPrefix("~/") ? home + value.dropFirst() : value
+                let pattern = expanded.hasPrefix("/") ? expanded : sshDirectory + "/" + expanded
+                for file in glob(pattern).sorted() {
+                    guard let text = read(file) else { continue }
+                    lines.append(expandingIncludes(text, sshDirectory: sshDirectory, home: home,
+                                                   glob: glob, read: read, depth: depth + 1))
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Whether the config sets KexAlgorithms anywhere besides Upkeep's own lines.
@@ -490,8 +545,10 @@ enum PostQuantumRules {
         return PostQuantumFinding(
             id: "go|" + path, name: "Go", kind: .runtime, version: version, path: path,
             status: ready ? .ready : .actionNeeded,
-            summary: ready ? "crypto/tls offers X25519MLKEM768 by default." : "crypto/tls in this Go uses classical key exchange by default.",
-            action: ready ? nil : "Update Go to \(goVersion) or later, then rebuild your programs.",
+            summary: ready
+                ? "crypto/tls offers X25519MLKEM768 by default to programs whose go.mod says go \(goVersion) or later. Older go lines keep classical key exchange."
+                : "crypto/tls in this Go uses classical key exchange by default.",
+            action: ready ? nil : "Update Go to \(goVersion) or later, set go \(goVersion) or later in each program's go.mod, then rebuild it.",
             homebrewFormulae: homebrewFormula.map { [$0] } ?? []
         )
     }

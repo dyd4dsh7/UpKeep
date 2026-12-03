@@ -5,7 +5,9 @@ import Foundation
 ///
 /// Each server gets two probes, as a TLS audit would: one offering ML-KEM
 /// first with classical fallbacks, to see what the server picks, and one
-/// offering only ML-KEM, to see whether it supports it at all.
+/// offering only ML-KEM, to see whether it supports it at all. Direct TLS
+/// servers also get TLSHelloProbe's checks for bugs that break
+/// post-quantum clients.
 struct PostQuantumServerTester: Sendable {
     enum ServerProtocol: String, CaseIterable, Identifiable, Sendable {
         case https = "HTTPS"
@@ -42,6 +44,15 @@ struct PostQuantumServerTester: Sendable {
 
         var startTLS: String? { self == .https || self == .ssh ? nil : key }
 
+        /// The port a mail protocol uses with TLS from the start, not STARTTLS.
+        var implicitTLSPort: Int? {
+            switch self {
+            case .smtp: 465
+            case .imap: 993
+            default: nil
+            }
+        }
+
         init?(key: String) {
             guard let match = Self.allCases.first(where: { $0.key == key.lowercased() }) else { return nil }
             self = match
@@ -73,6 +84,12 @@ struct PostQuantumServerTester: Sendable {
             explicitPort.map { "\(bracketedHost):\($0):\(protocolName.key)" } ?? "\(bracketedHost):\(protocolName.key)"
         }
 
+        /// TLS from the first byte: HTTPS, and mail on its implicit-TLS ports
+        /// (SMTP 465, IMAP 993, POP3 995), which don't answer STARTTLS.
+        var usesDirectTLS: Bool {
+            protocolName == .https || (protocolName.startTLS != nil && [465, 993, 995].contains(port))
+        }
+
         /// "host:port", or just the host for SSH without a typed port.
         var display: String {
             if explicitPort == nil && protocolName == .ssh { return host }
@@ -96,6 +113,10 @@ struct PostQuantumServerTester: Sendable {
         let testedAt: Date
         /// false when the input wasn't a host name, so there is nothing to save.
         var isValidTarget = true
+        /// Server bugs that break post-quantum clients, as Cloudflare Radar
+        /// reports them. Checked only for TLS 1.3 servers tested directly.
+        var tlsBugs: [TLSHelloProbe.Bug] = []
+        var checkedTLSBugs: [TLSHelloProbe.Bug] = []
     }
 
     /// Runs a command and returns its combined output even when it exits
@@ -103,6 +124,9 @@ struct PostQuantumServerTester: Sendable {
     var run: @Sendable (_ executable: String, _ arguments: [String]) async -> String?
     var isExecutable: @Sendable (_ path: String) -> Bool
     var openSSLVersion: @Sendable (_ path: String) async -> String?
+    /// Direct TLS servers are tested with Upkeep's own ClientHellos, so they
+    /// need no OpenSSL.
+    var probeTLS: @Sendable (_ host: String, _ serverName: String?, _ port: Int) async -> TLSHelloProbe.Report
 
     static let live = PostQuantumServerTester(
         run: { executable, arguments in
@@ -119,6 +143,11 @@ struct PostQuantumServerTester: Sendable {
             guard let result = try? await CommandRunner.run(URL(fileURLWithPath: path), ["version"], timeout: 10),
                   result.status == 0 else { return nil }
             return String(decoding: result.output, as: UTF8.self)
+        },
+        probeTLS: { host, serverName, port in
+            await CommandRunner.withNetworkPermit("\(host):\(port)") {
+                await TLSHelloProbe.live.run(host: host, serverName: serverName, port: port)
+            } ?? TLSHelloProbe.Report(failure: "Upkeep had too many connections open to test this server. Try again.")
         }
     )
 
@@ -139,7 +168,8 @@ struct PostQuantumServerTester: Sendable {
     /// Client offers: ML-KEM first, then what browsers and OpenSSH fall back
     /// to, so the first probe matches a normal connection.
     static let tlsGroups = "X25519MLKEM768:X25519:P-256:P-384"
-    static let sshKex = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256"
+    /// OpenSSH 8.5 to 9.8 know sntrup761 only by its @openssh.com name.
+    static let sshKex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256"
 
     /// Splits "host", "host:port", "host:port:postgres", "host:ssh",
     /// "[::1]:443", "https://host/path" or "user@host". A port that belongs to
@@ -147,9 +177,11 @@ struct PostQuantumServerTester: Sendable {
     static func parseTarget(_ input: String, protocolName: ServerProtocol) -> Target? {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: text), let host = url.host(), let scheme = url.scheme {
-            let named = ServerProtocol(key: scheme == "postgresql" ? "postgres" : scheme) ?? protocolName
+            let implicit: [String: ServerProtocol] = ["smtps": .smtp, "imaps": .imap, "postgresql": .postgres]
+            let named = implicit[scheme.lowercased()] ?? ServerProtocol(key: scheme) ?? protocolName
+            let port = url.port ?? (implicit[scheme.lowercased()]?.implicitTLSPort)
             let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
-            return PostQuantumRules.isSafeHostName(bare) ? Target(host: bare, port: url.port, protocolName: named) : nil
+            return PostQuantumRules.isSafeHostName(bare) ? Target(host: bare, port: port, protocolName: named) : nil
         }
         if let slash = text.firstIndex(of: "/") { text = String(text[..<slash]) }
 
@@ -231,11 +263,16 @@ struct PostQuantumServerTester: Sendable {
     }
 
     private func testTLS(_ target: Target, now: Date) async -> Result {
+        let serverName = target.host.split(separator: "@").last.map(String.init) ?? target.host
+        if target.usesDirectTLS {
+            // Server names are for DNS names; IP addresses are sent without one.
+            let report = await probeTLS(serverName, Self.isIPAddress(serverName) ? nil : serverName, target.port)
+            return Self.helloResult(target: target, report: report, now: now)
+        }
         guard let openSSL = await modernOpenSSL() else {
             return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
-                          message: "Testing TLS needs OpenSSL 3.5 or later. Install it with: brew install openssl@3", testedAt: now)
+                          message: "Testing STARTTLS needs OpenSSL 3.5 or later. Install it with: brew install openssl@3", testedAt: now)
         }
-        let serverName = target.host.split(separator: "@").last.map(String.init) ?? target.host
         func probe(_ groups: String) async -> String {
             let connectHost = serverName.contains(":") ? "[\(serverName)]" : serverName
             var arguments = ["s_client", "-connect", "\(connectHost):\(target.port)"]
@@ -252,6 +289,32 @@ struct PostQuantumServerTester: Sendable {
         let handshake = preferredGroup != nil || preferred.contains("Protocol version:")
         let forced = !handshake || preferredGroup.map(Self.isMLKEM) == true ? preferred : await probe("X25519MLKEM768")
         return Self.tlsResult(target: target, preferred: preferred, forced: forced, now: now)
+    }
+
+    static func helloResult(target: Target, report: TLSHelloProbe.Report, now: Date) -> Result {
+        if let failure = report.failure {
+            return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil, message: failure, testedAt: now)
+        }
+        let pq = !report.postQuantumHelloFails && report.group.map(TLSHelloProbe.isMLKEM) == true
+        let supports = report.supportsMLKEM ?? false
+        let message: String
+        if report.postQuantumHelloFails {
+            message = "Connections that offer ML-KEM, as current browsers do, fail. Classical connections work, so the server or something in front of it mishandles post-quantum ClientHellos."
+        } else if pq {
+            message = "The server chose post-quantum key exchange."
+        } else if report.version != 0x0304 {
+            message = "The server uses TLS 1.2, which has no post-quantum key exchange. It needs TLS 1.3 and ML-KEM."
+        } else if supports {
+            message = "The server supports ML-KEM but picks classical key exchange when a client also offers it. Its operator can change that preference."
+        } else {
+            message = "The server doesn't support ML-KEM, so every connection uses classical key exchange."
+        }
+        var result = Result(target: target, negotiated: report.group.map(TLSHello.groupName), isPostQuantum: pq, supportsMLKEM: supports,
+                            tlsVersion: report.version.map(TLSHello.versionName), cipher: report.cipher.map(TLSHello.cipherName),
+                            signature: report.certificateKey, message: message, testedAt: now)
+        result.tlsBugs = report.bugs
+        result.checkedTLSBugs = report.checked
+        return result
     }
 
     static func isIPAddress(_ host: String) -> Bool {
@@ -289,10 +352,18 @@ struct PostQuantumServerTester: Sendable {
     // MARK: SSH
 
     private func testSSH(_ target: Target, now: Date) async -> Result {
-        let ssh = ["/opt/homebrew/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/ssh"].first(where: isExecutable) ?? "/usr/bin/ssh"
+        // The first ssh that knows ML-KEM, so an old copy earlier in the
+        // list doesn't stop the test when a newer one is installed.
+        var ssh = "/usr/bin/ssh"
+        var kexList: String?
+        for path in ["/opt/homebrew/bin/ssh", "/usr/local/bin/ssh", "/opt/local/bin/ssh", "/usr/bin/ssh"] where isExecutable(path) {
+            let list = await run(path, ["-Q", "kex"])
+            if kexList == nil || list?.contains("mlkem") == true { ssh = path; kexList = list }
+            if list?.contains("mlkem") == true { break }
+        }
         // ssh refuses to start when asked for an algorithm it doesn't know,
         // so offer only what this ssh supports.
-        let offers = Self.supportedOffers(Self.sshKex, kexList: await run(ssh, ["-Q", "kex"]))
+        let offers = Self.supportedOffers(Self.sshKex, kexList: kexList)
         guard offers.contains(where: { $0.hasPrefix("mlkem") }) else {
             return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
                           message: "This Mac's ssh can't offer ML-KEM, so it can't test for it. Install a newer OpenSSH with: brew install openssh",
@@ -311,6 +382,9 @@ struct PostQuantumServerTester: Sendable {
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
                 "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
                 "-o", "GSSAPIAuthentication=no", "-o", "HostbasedAuthentication=no",
+                // A RemoteCommand in the config would stop ssh before it
+                // connects, and forwardings and local commands aren't needed.
+                "-o", "RemoteCommand=none", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
                 "-o", "KexAlgorithms=\(kex)",
                 "--", target.host, "true"
             ]) ?? ""

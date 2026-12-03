@@ -41,6 +41,11 @@ import Testing
         let busy = commands.reduce(0) { $0 + milliseconds($1.1) }
         print("run \(index): \(total) ms · \(findings.count) findings · \(commands.count) commands, \(busy) ms of command time")
     }
+    if ProcessInfo.processInfo.environment["UPKEEP_POST_QUANTUM_VERBOSE"] == "1" {
+        for finding in await inspector.inspect(browsers: browsers) {
+            print("  \(finding.status) \(finding.id) fix=\(finding.fix.map { "\($0)" } ?? "-") · \(finding.summary.prefix(140))")
+        }
+    }
     let sorted = totals.sorted()
     print("median \(sorted[sorted.count / 2]) ms · min \(sorted.first!) ms · max \(sorted.last!) ms")
     print("Slowest commands in the last run")
@@ -51,25 +56,29 @@ import Testing
 
 /// Opt-in, because it connects to the servers named in
 /// UPKEEP_POST_QUANTUM_SERVERS (comma-separated, HTTPS unless a protocol is
-/// given). Compares testing them one after another with the page's test.
+/// given, or as UPKEEP_POST_QUANTUM_PROTOCOL says, such as ssh). Compares testing them one after another with the page's test.
 @MainActor @Test func postQuantumServerBenchmark() async throws {
     guard let list = ProcessInfo.processInfo.environment["UPKEEP_POST_QUANTUM_SERVERS"], !list.isEmpty else { return }
     let targets = PostQuantumServerTester.splitTargets(list)
+    let protocolName = PostQuantumServerTester.ServerProtocol(
+        key: ProcessInfo.processInfo.environment["UPKEEP_POST_QUANTUM_PROTOCOL"] ?? "https") ?? .https
     let tester = PostQuantumServerTester.live
     let clock = ContinuousClock()
     var start = clock.now
-    for target in targets { _ = await tester.test(target, protocolName: .https) }
+    for target in targets { _ = await tester.test(target, protocolName: protocolName) }
     let serial = milliseconds(start.duration(to: clock.now))
     let suite = "upkeep-pq-benchmark-\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let state = PostQuantumState(defaults: defaults)
     start = clock.now
-    await state.testServers(list, protocolName: .https, tester: tester)
+    await state.testServers(list, protocolName: protocolName, tester: tester)
     let concurrent = milliseconds(start.duration(to: clock.now))
     print("Server test, \(targets.count) servers: one at a time \(serial) ms · Upkeep \(concurrent) ms")
     for result in state.serverResults {
-        print("  \(result.target.display): \(result.negotiated ?? "-") \(result.isPostQuantum == true ? "post-quantum" : "")")
+        print("  \(result.target.display): \(result.negotiated ?? "-") \(result.isPostQuantum == true ? "post-quantum" : "")"
+              + " · ML-KEM \(result.supportsMLKEM.map(String.init) ?? "-") · \(result.tlsVersion ?? "-") \(result.cipher ?? "-")"
+              + " · \(result.signature ?? "-") · bugs \(result.tlsBugs.map(\.rawValue)) of \(result.checkedTLSBugs.count) · \(result.message)")
     }
 }
 

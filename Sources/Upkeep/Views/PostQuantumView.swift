@@ -82,7 +82,10 @@ struct PostQuantumView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Upkeep adds a Host * block with “\(PostQuantumRules.sshConfigFix)” to the end of ~/.ssh/config and saves a backup first. SSH then offers ML-KEM before classical key exchange, servers without it still connect, and your Host blocks keep their own settings. You can undo this.")
+            Text("Upkeep adds a Host * block with “\(PostQuantumRules.sshConfigFix)” to the end of ~/.ssh/config and saves a backup first. SSH then offers ML-KEM before classical key exchange, servers without it still connect, and your Host blocks keep their own settings. You can undo this."
+                 + (SSHConfigEditor.user.isSymlink
+                    ? "\n\n~/.ssh/config is a link to another file, so every computer that shares that file gets this setting. ssh older than OpenSSH 9.9 there will refuse to run until it's updated or the setting is removed."
+                    : ""))
         }
     }
 
@@ -389,7 +392,8 @@ struct PostQuantumDetail: View {
     var undoSSHFix: () -> Void
     var showMacOSUpdates: () -> Void
     var testServer: () -> Void
-    @UpkeepState private var copied = false
+    /// The text last copied, so only its Copy button says Copied.
+    @UpkeepState private var copied: String?
 
     var body: some View {
         ScrollView {
@@ -588,7 +592,7 @@ struct PostQuantumDetail: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            Button(copied ? "Copied" : "Copy") { copy(fix) }
+            Button(copied == fix ? "Copied" : "Copy") { copy(fix) }
                 .buttonStyle(.link)
                 .accessibilityLabel("Copy \(fix)")
         }
@@ -598,7 +602,11 @@ struct PostQuantumDetail: View {
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        copied = true
+        copied = text
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if copied == text { copied = nil }
+        }
     }
 
     private var coverage: String {
@@ -620,6 +628,7 @@ struct PostQuantumDetail: View {
 // MARK: - Test Server
 
 struct PostQuantumServerTestSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     let state: PostQuantumState
     let done: () -> Void
     @UpkeepState private var host = ""
@@ -640,7 +649,7 @@ struct PostQuantumServerTestSheet: View {
     private var explanation: String {
         switch protocolName {
         case .https:
-            "Upkeep connects with OpenSSL twice: once offering ML-KEM first like a current browser, to see what the server picks, and once offering only ML-KEM, to see whether it supports it at all."
+            "Like Cloudflare Radar's checker, Upkeep sends a few TLS ClientHellos and reads only the server's first reply, so no request is sent: one offering ML-KEM first like a current browser, one offering only ML-KEM, and three that look for server bugs that break post-quantum connections."
         case .ssh:
             "Upkeep connects with ssh, offering ML-KEM first and then only ML-KEM, and stops after key exchange. It never logs in and doesn’t save the host key."
         default:
@@ -727,8 +736,7 @@ struct PostQuantumServerTestSheet: View {
         .frame(width: 640, height: 560)
         .upkeepWorkspaceAppearance()
         .task {
-            let config = (try? String(contentsOf: SSHConfigEditor.user.configURL, encoding: .utf8)) ?? ""
-            sshAliases = PostQuantumRules.sshHostAliases(inConfig: config)
+            sshAliases = PostQuantumRules.sshHostAliases(inConfig: SSHConfigEditor.user.contentsWithIncludes)
         }
     }
 
@@ -783,7 +791,23 @@ struct PostQuantumServerTestSheet: View {
                     if let version = result.tlsVersion { row("Protocol", version, monospaced: true) }
                     if let cipher = result.cipher { row("Cipher", cipher, monospaced: true) }
                     if let signature = result.signature { row("Signature", signature + " · classical, not yet urgent", monospaced: false) }
+                    if !result.checkedTLSBugs.isEmpty && result.tlsBugs.isEmpty {
+                        row("TLS bugs", result.checkedTLSBugs.count == 1 ? "None found (split ClientHello)" : "None found")
+                            .help(result.checkedTLSBugs.map(\.title).formatted())
+                    }
                 }
+            }
+            ForEach(result.tlsBugs, id: \.self) { bug in
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(bug.title).font(.callout.weight(.semibold))
+                        Text(bug.explanation).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(UpkeepColors.warning(in: colorScheme))
+                }
+                .accessibilityElement(children: .combine)
             }
             Text(result.testedAt, format: .dateTime.hour().minute())
                 .font(.caption).foregroundStyle(.tertiary)
@@ -819,9 +843,9 @@ struct PostQuantumCoverageSheet: View {
                     section("Why this matters",
                         "On 2 December 2026, CISA, NSA and ONCD, with Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI and Oracle, urged a fast move to NIST's post-quantum standards. Traffic recorded today with classical key exchange could be decrypted later.")
                     section("What Upkeep checks",
-                        "macOS networking and Safari (macOS 26 or later, without the classical fallback setting), Chrome, Edge, Brave and Chromium (131 or later), Firefox (132 or later), browser policies that turn it off, and Electron apps (Electron 35 or later). Also the SSH client, the key exchange order your SSH config and each Host block offer, OpenSSL and curl (OpenSSL 3.5 or later), Node.js, Python, Ruby and Go (1.24 or later) from Homebrew and version managers, GnuPG (2.5 or later), Caddy (2.10 or later) and nginx (OpenSSL 3.5 or later, and its ssl_ecdh_curve lines). FileVault, and large unencrypted database dumps in your home folder.")
+                        "macOS networking and Safari (macOS 26 or later, without the classical fallback setting), Chrome, Edge, Brave and Chromium (131 or later), Firefox (132 or later), browser policies that turn it off, and Electron apps (Electron 34 or later). Also the SSH client, the key exchange order your SSH config and each Host block offer, OpenSSL and curl (OpenSSL 3.5 or later), Node.js, Python, Ruby and Go (1.24 or later) from Homebrew and version managers, GnuPG (2.5 or later), Caddy (2.10 or later) and nginx (OpenSSL 3.5 or later, and its ssl_ecdh_curve lines). FileVault, and large unencrypted database dumps in your home folder.")
                     section("Test Server",
-                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol, cipher and signature. Save servers to test them again later.")
+                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol, cipher and signature. HTTPS servers are also checked for the three bugs Cloudflare Radar reports: a split ClientHello, a failed HelloRetryRequest and an unknown key share. Save servers to test them again later.")
                     section("Already quantum-safe",
                         "Symmetric encryption and hashes such as AES-256-GCM, ChaCha20-Poly1305, SHA-256 and SHA-512, HMAC, HKDF and Argon2 hold up against quantum computers. FileVault uses AES-256. The risk is key exchange, which is what Upkeep checks.")
                     section("Signatures",
@@ -829,7 +853,7 @@ struct PostQuantumCoverageSheet: View {
                     section("Fixes",
                         "Updates go through Upkeep's usual review. The SSH fix adds a Host * block to the end of ~/.ssh/config after you confirm, saves a backup, and can be undone; your own Host blocks keep their settings. Other fixes are commands to copy.")
                     section("What leaves your Mac",
-                        "The check reads version output, preferences, app version files, `ssh -G` and `fdesetup status` locally, and connects to nothing. It finds database dumps with Spotlight and reads only their names and sizes, never their contents. Test Server connects only to the servers you name, and saved servers stay in Upkeep's preferences.")
+                        "The check reads version output, preferences, app version files, `ssh -G` and `fdesetup status` locally, and connects to nothing. It finds database dumps with Spotlight and reads only their names and sizes, never their contents. Test Server connects only to the servers you name and never logs in or sends a request, and saved servers stay in Upkeep's preferences.")
                     section("Limits",
                         "Ready means the software offers post-quantum key exchange. The server must support it too. Apps with their own TLS libraries, VPNs, certificates and SSH keys are not checked.")
                     InspectorSection(title: "Sources") {
@@ -838,6 +862,7 @@ struct PostQuantumCoverageSheet: View {
                             Link("Industry joint statement", destination: URL(string: "https://www.anthropic.com/news/joint-statement-post-quantum-cryptography")!)
                             Link("NSA advisory", destination: URL(string: "https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/")!)
                             Link("Apple: quantum-secure encryption in TLS", destination: URL(string: "https://support.apple.com/en-us/122756")!)
+                            Link("Cloudflare Radar: post-quantum adoption", destination: URL(string: "https://radar.cloudflare.com/post-quantum")!)
                         }
                         .font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
