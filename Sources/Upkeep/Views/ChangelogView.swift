@@ -118,6 +118,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.2", date: "4 December 2026", changes: [
+            "Test Server shows when a certificate expires, and warns when it's within two weeks.",
+            "Check daily tests saved servers once a day and notifies you when one changes.",
+            "A connection that fails by chance is retried before it's reported as a server bug.",
+            "The Post-Quantum divider stays put, and settings to copy no longer break mid-word."
+        ]),
         UpkeepRelease(version: "0.27.1", date: "4 December 2026", changes: [
             "Test Server checks HTTPS servers about three times faster.",
             "The Post-Quantum page redraws with far less work, and buttons stay on one row in a narrow window."

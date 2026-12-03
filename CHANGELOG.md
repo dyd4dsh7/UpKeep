@@ -4,6 +4,14 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.2 — 2026-12-04
+
+- **Test Server** shows when an HTTPS server's certificate expires, and warns when it has expired or expires within two weeks.
+- **Check daily** in Test Server tests your saved servers once a day and sends a notification when one changes: a server that stops using post-quantum key exchange, a new server bug, or a certificate about to expire. It's off until you turn it on, and notifications need to be on in Settings.
+- A connection that fails by chance, as a busy server or network can make happen, is tried again before Test Server reports a server bug. Before, one dropped connection could be reported as a split ClientHello bug.
+- The divider on the Post-Quantum page no longer moves the first time you pick a component.
+- A setting to copy, such as the SSH one, no longer breaks in the middle of a word. Copy moves below it when it doesn't fit beside it, and a long one scrolls.
+
 ## 0.27.1 — 2026-12-04
 
 - **Test Server** checks HTTPS servers about three times faster, starting every check at once. Seven servers take about half a second.
