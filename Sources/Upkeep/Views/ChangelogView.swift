@@ -118,6 +118,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.26.3", date: "4 December 2026", changes: [
+            "Test Server reports SSH servers behind a jump host correctly, and says when this Mac's ssh can't test for ML-KEM.",
+            "Says when an earlier KexAlgorithms line in ~/.ssh/config overrides Upkeep's fix, and Undo puts back an earlier fix it moved.",
+            "Judges nginx by the OpenSSL it runs with, shows Electron 34 apps as ready, and tests github.com and github.com:443 once.",
+            "The database dump check looks only at files of 10 MB or more and says which folders it needs access to."
+        ]),
         UpkeepRelease(version: "0.26.2", date: "3 December 2026", changes: [
             "Apply Fix for SSH adds a Host * block to the end of ~/.ssh/config, so Host blocks that set their own key exchange keep working, and Undo removes only Upkeep's lines.",
             "Judges Safari by the macOS version, and Test Server uses the Port from ~/.ssh/config, accepts IPv6 addresses and treats port 22 as SSH.",

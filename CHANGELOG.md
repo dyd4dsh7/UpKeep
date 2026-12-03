@@ -4,6 +4,19 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.26.3 — 2026-12-04
+
+- **Test Server** for SSH reports the server itself, not the jump host, for hosts that use `ProxyJump`. Before, the jump host's key exchange could make a classical server look post-quantum.
+- When an earlier `KexAlgorithms` line in `~/.ssh/config` overrides Upkeep's block, SSH now says so and points to that line, instead of offering **Apply Fix…** again and saying it worked.
+- nginx is judged by the OpenSSL it runs with, not the one it was built with, and a comment after `ssl_ecdh_curve` no longer counts as a setting.
+- Apps built on Electron 34 are shown as ready, since its Chromium already offers ML-KEM.
+- **Test Server** on Macs whose ssh doesn't know ML-KEM says to install a newer OpenSSH, instead of failing every test.
+- `github.com` and `github.com:443` are the same server: tested once, and saved once.
+- **Test Server** controls are disabled while a test runs, so a second request is no longer silently ignored.
+- A comment on a `Host` line in `~/.ssh/config` is no longer listed as a host.
+- **Undo** after moving an earlier Upkeep fix puts the old line back, so `~/.ssh/config` is as it was.
+- The database dump check asks Spotlight only for files of 10 MB or more, so thousands of small `.sql` files can't make it fail, and it says that dumps in Documents, Desktop or Downloads are found only when Upkeep may read those folders.
+
 ## 0.26.2 — 2026-12-03
 
 - **Apply Fix…** for SSH now adds a `Host *` block to the end of `~/.ssh/config` instead of a line at the top. ssh uses the first value it reads, so the top line overrode `Host` blocks that set their own key exchange, and older servers that needed them could stop connecting. A fix applied by 0.26.0 or 0.26.1 is flagged when it overrides a `Host` block, and applying again moves it.
