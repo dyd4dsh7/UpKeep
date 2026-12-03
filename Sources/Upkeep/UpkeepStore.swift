@@ -1245,7 +1245,22 @@ final class UpkeepStore: ObservableObject {
         configureSelfUpdate()
         if settings.checkOnLaunch { await scan() }
         scheduleNextRefresh()
+        postQuantumState.notifyServerChanges = { [weak self] changes in await self?.notifyServerChanges(changes) }
+        postQuantumState.scheduleSavedServerCheck()
         SelfUpdateController.shared.checkAutomatically()
+    }
+
+    /// One notification for everything a daily saved-server check found.
+    func notifyServerChanges(_ changes: [String]) async {
+        guard settings.notificationsEnabled, !changes.isEmpty else { return }
+        let content = UNMutableNotificationContent()
+        content.title = changes.count == 1 ? "A saved server changed" : "\(changes.count) saved server changes"
+        var lines = Array(changes.prefix(3))
+        if changes.count > 3 { lines.append("And \(changes.count - 3) more. Open Post-Quantum to see them.") }
+        content.body = lines.joined(separator: "\n")
+        content.sound = .default
+        try? await UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "upkeep-post-quantum-servers", content: content, trigger: nil))
     }
 
     private func configureSelfUpdate() {

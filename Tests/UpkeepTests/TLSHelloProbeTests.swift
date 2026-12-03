@@ -66,6 +66,20 @@ import Testing
 
 // MARK: The Radar-style checks
 
+@Test func aDroppedConnectionIsTriedAgainBeforeItCountsAsABug() async {
+    // The browser-like and split ClientHellos and the certificate read all
+    // fail once, then work: no bugs, and the certificate is still read.
+    let flaky = await FakeTLSServer(mlkem: true, drops: DropCounter(3)).probe()
+    #expect(flaky.bugs.isEmpty)
+    #expect(flaky.postQuantumHelloFails == false)
+    #expect(flaky.group == TLSHello.x25519MLKEM768)
+    #expect(flaky.certificateKey == "ECDSA P-256")
+
+    // A real bug fails the retry too.
+    let buggy = await FakeTLSServer(mlkem: true, splitBug: true).probe()
+    #expect(buggy.bugs == [.splitClientHello])
+}
+
 @Test func probeReportsWhatABrowserGetsAndWhetherMLKEMWorks() async {
     let modern = await FakeTLSServer(mlkem: true).probe()
     #expect(modern.group == TLSHello.x25519MLKEM768)
@@ -73,6 +87,7 @@ import Testing
     #expect(modern.bugs.isEmpty)
     #expect(modern.checked == TLSHelloProbe.Bug.allCases)
     #expect(modern.certificateKey == "ECDSA P-256")
+    #expect(modern.certificateExpires == Date(timeIntervalSince1970: 1_800_000_000))
     #expect(modern.cipher == 0x1301 && modern.version == 0x0304)
 
     let classical = await FakeTLSServer(mlkem: false).probe()
@@ -206,13 +221,19 @@ private struct FakeTLSServer: Sendable {
     var retryBug = false
     var refuse = false
     var silent = false
+    /// Drops this many large ClientHellos, and certificate reads, before
+    /// answering normally, as a busy server or network can.
+    var drops: DropCounter?
 
     func probe() async -> TLSHelloProbe.Report {
         let server = self
         let probe = TLSHelloProbe(connect: { _, _ in
             if server.refuse { throw TLSHelloConnectError.refused }
             return FakeConnection(server: server)
-        }, splitPause: .zero, certificateKey: { _, _, _ in "ECDSA P-256" })
+        }, splitPause: .zero, certificate: { _, _, _ in
+            if server.drops?.take() == true { return nil }
+            return TLSCertificateInfo(key: "ECDSA P-256", expires: Date(timeIntervalSince1970: 1_800_000_000))
+        })
         return await probe.run(host: "example.com", serverName: "example.com", port: 443)
     }
 
@@ -304,6 +325,21 @@ private struct FakeTLSServer: Sendable {
     }
 }
 
+private final class DropCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+
+    init(_ count: Int) { remaining = count }
+
+    func take() -> Bool {
+        lock.withLock {
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+}
+
 private final class FakeConnection: TLSHelloConnection, @unchecked Sendable {
     private let server: FakeTLSServer
     private let lock = NSLock()
@@ -338,6 +374,10 @@ private final class FakeConnection: TLSHelloConnection, @unchecked Sendable {
             hellosAnswered += 1
             // Writes that made up this ClientHello only.
             defer { writes = 0 }
+            if hello.count > 1_000, server.drops?.take() == true {
+                closed = true
+                return .closed
+            }
             guard let reply = server.answer(hello, writes: writes, isRetry: isRetry) else {
                 closed = true
                 return .closed

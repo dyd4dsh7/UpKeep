@@ -109,6 +109,9 @@ struct PostQuantumServerTester: Sendable {
         var cipher: String?
         /// The certificate or host key signature, which stays classical for now.
         var signature: String?
+        /// When the server's certificate expires. Read for HTTPS and other
+        /// direct TLS servers.
+        var certificateExpires: Date?
         let message: String
         let testedAt: Date
         /// false when the input wasn't a host name, so there is nothing to save.
@@ -117,6 +120,39 @@ struct PostQuantumServerTester: Sendable {
         /// reports them. Checked only for TLS 1.3 servers tested directly.
         var tlsBugs: [TLSHelloProbe.Bug] = []
         var checkedTLSBugs: [TLSHelloProbe.Bug] = []
+
+        var status: PostQuantumStatus {
+            if isPostQuantum == true { return .ready }
+            if supportsMLKEM == true || negotiated?.hasPrefix("sntrup") == true { return .limited }
+            if isPostQuantum == false { return .actionNeeded }
+            return .unknown
+        }
+
+        var statusTitle: String {
+            switch status {
+            case .ready: "Post-quantum"
+            case .limited: supportsMLKEM == true ? "Not preferred" : "Not NIST standard"
+            case .actionNeeded: "Classical only"
+            case .unknown: "Couldn’t test"
+            }
+        }
+
+        /// Certificates this close to expiry get a warning.
+        static let certificateWarningDays = 14
+
+        /// Says when the certificate has expired or expires within two weeks.
+        func certificateWarning(now: Date = Date(), subject: String = "The certificate") -> String? {
+            guard let expires = certificateExpires else { return nil }
+            let date = expires.formatted(date: .abbreviated, time: .omitted)
+            if expires <= now { return "\(subject) expired on \(date), so clients refuse to connect." }
+            let days = Calendar.current.dateComponents([.day], from: now, to: expires).day ?? 0
+            guard days < Self.certificateWarningDays else { return nil }
+            switch days {
+            case 0: return "\(subject) expires today."
+            case 1: return "\(subject) expires tomorrow, on \(date)."
+            default: return "\(subject) expires in \(days) days, on \(date)."
+            }
+        }
     }
 
     /// Runs a command and returns its combined output even when it exits
@@ -313,6 +349,7 @@ struct PostQuantumServerTester: Sendable {
                             tlsVersion: report.version.map(TLSHello.versionName), cipher: report.cipher.map(TLSHello.cipherName),
                             signature: report.certificateKey, message: message, testedAt: now)
         result.tlsBugs = report.bugs
+        result.certificateExpires = report.certificateExpires
         result.checkedTLSBugs = report.checked
         return result
     }

@@ -48,12 +48,16 @@ struct PostQuantumView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
+                // A set split rather than HSplitView, which moved the divider
+                // the first time the selection changed. Dragging only ever
+                // ranged over 90 points.
                 GeometryReader { geometry in
-                    HSplitView {
+                    HStack(spacing: 0) {
                         componentList(offers: offers)
-                            .frame(minWidth: 250, idealWidth: 300, maxWidth: 340)
+                            .frame(width: min(340, max(250, geometry.size.width * 0.36)))
+                        Divider()
                         selectedDetail(offers: offers)
-                            .frame(minWidth: min(300, geometry.size.width * 0.45), maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -592,19 +596,34 @@ struct PostQuantumDetail: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// Commands and settings never wrap mid-word. Copy moves below one that
+    /// doesn't fit beside it, and one too long for the pane scrolls.
     private func fixLine(_ fix: String) -> some View {
-        HStack(spacing: 8) {
-            Text(fix)
-                .font(.callout.monospaced())
-                .textSelection(.enabled)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            Button(copied == fix ? "Copied" : "Copy") { copy(fix) }
-                .buttonStyle(.link)
-                .accessibilityLabel("Copy \(fix)")
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { fixText(fix); copyButton(fix) }
+            VStack(alignment: .leading, spacing: 6) { fixText(fix); copyButton(fix) }
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.horizontal) { fixText(fix) }
+                copyButton(fix)
+            }
         }
         .padding(.top, 2)
+    }
+
+    private func copyButton(_ fix: String) -> some View {
+        Button(copied == fix ? "Copied" : "Copy") { copy(fix) }
+            .buttonStyle(.link)
+            .accessibilityLabel("Copy \(fix)")
+    }
+
+    private func fixText(_ fix: String) -> some View {
+        Text(fix)
+            .font(.callout.monospaced())
+            .textSelection(.enabled)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func copy(_ text: String) {
@@ -637,7 +656,7 @@ struct PostQuantumDetail: View {
 
 struct PostQuantumServerTestSheet: View {
     @Environment(\.colorScheme) private var colorScheme
-    let state: PostQuantumState
+    @Bindable var state: PostQuantumState
     let done: () -> Void
     @UpkeepState private var host = ""
     @UpkeepState private var protocolName: PostQuantumServerTester.ServerProtocol = .https
@@ -736,6 +755,10 @@ struct PostQuantumServerTestSheet: View {
                 }
                 .disabled(state.savedServers.isEmpty || state.testingServer)
                 .help("Test every server you saved again")
+                Toggle("Check daily", isOn: $state.checksSavedServersDaily)
+                    .toggleStyle(.checkbox)
+                    .disabled(state.savedServers.isEmpty && !state.checksSavedServersDaily)
+                    .help("Test saved servers once a day and notify you when one changes, finds a bug or has a certificate about to expire. Notifications must be on in Settings.")
                 Spacer()
                 Button("Done", action: done)
                     .keyboardShortcut(.cancelAction)
@@ -755,21 +778,9 @@ struct PostQuantumServerTestSheet: View {
         Task { await state.testServers(input, protocolName: protocolName) }
     }
 
-    static func status(for result: PostQuantumServerTester.Result) -> PostQuantumStatus {
-        if result.isPostQuantum == true { return .ready }
-        if result.supportsMLKEM == true || result.negotiated?.hasPrefix("sntrup") == true { return .limited }
-        if result.isPostQuantum == false { return .actionNeeded }
-        return .unknown
-    }
+    static func status(for result: PostQuantumServerTester.Result) -> PostQuantumStatus { result.status }
 
-    static func statusTitle(for result: PostQuantumServerTester.Result) -> String {
-        switch status(for: result) {
-        case .ready: "Post-quantum"
-        case .limited: result.supportsMLKEM == true ? "Not preferred" : "Not NIST standard"
-        case .actionNeeded: "Classical only"
-        case .unknown: "Couldn’t test"
-        }
-    }
+    static func statusTitle(for result: PostQuantumServerTester.Result) -> String { result.statusTitle }
 
     private func resultRow(_ result: PostQuantumServerTester.Result) -> some View {
         let target = result.target
@@ -799,28 +810,38 @@ struct PostQuantumServerTestSheet: View {
                     if let version = result.tlsVersion { row("Protocol", version, monospaced: true) }
                     if let cipher = result.cipher { row("Cipher", cipher, monospaced: true) }
                     if let signature = result.signature { row("Signature", signature + " · classical, not yet urgent", monospaced: false) }
+                    if let expires = result.certificateExpires {
+                        row(expires <= result.testedAt ? "Expired" : "Expires", expires.formatted(date: .abbreviated, time: .omitted))
+                    }
                     if !result.checkedTLSBugs.isEmpty && result.tlsBugs.isEmpty {
                         row("TLS bugs", result.checkedTLSBugs.count == 1 ? "None found (split ClientHello)" : "None found")
                             .help(result.checkedTLSBugs.map(\.title).formatted())
                     }
                 }
             }
+            if let warning = result.certificateWarning(now: result.testedAt) {
+                self.warning("Certificate", warning + " Renew it, or check that automatic renewal is working.")
+            }
             ForEach(result.tlsBugs, id: \.self) { bug in
-                Label {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(bug.title).font(.callout.weight(.semibold))
-                        Text(bug.explanation).font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(UpkeepColors.warning(in: colorScheme))
-                }
-                .accessibilityElement(children: .combine)
+                self.warning(bug.title, bug.explanation)
             }
             Text(result.testedAt, format: .dateTime.hour().minute())
                 .font(.caption).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func warning(_ title: String, _ explanation: String) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.callout.weight(.semibold))
+                Text(explanation).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(UpkeepColors.warning(in: colorScheme))
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func row(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
@@ -853,7 +874,7 @@ struct PostQuantumCoverageSheet: View {
                     section("What Upkeep checks",
                         "macOS networking and Safari (macOS 26 or later, without the classical fallback setting), Chrome, Edge, Brave and Chromium (131 or later), Firefox (132 or later), browser policies that turn it off, and Electron apps (Electron 34 or later). Also the SSH client, the key exchange order your SSH config and each Host block offer, OpenSSL and curl (OpenSSL 3.5 or later), Node.js, Python, Ruby and Go (1.24 or later) from Homebrew and version managers, GnuPG (2.5 or later), Caddy (2.10 or later) and nginx (OpenSSL 3.5 or later, and its ssl_ecdh_curve lines). FileVault, and large unencrypted database dumps in your home folder.")
                     section("Test Server",
-                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol, cipher and signature. HTTPS servers are also checked for the three bugs Cloudflare Radar reports: a split ClientHello, a failed HelloRetryRequest and an unknown key share. Save servers to test them again later.")
+                        "Checks HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each test reports what the server picks by default and whether it accepts ML-KEM at all, with the protocol, cipher and signature. HTTPS servers are also checked for the three bugs Cloudflare Radar reports: a split ClientHello, a failed HelloRetryRequest and an unknown key share. Save servers to test them again later, or have Upkeep test them daily and notify you when one changes or its certificate is about to expire.")
                     section("Already quantum-safe",
                         "Symmetric encryption and hashes such as AES-256-GCM, ChaCha20-Poly1305, SHA-256 and SHA-512, HMAC, HKDF and Argon2 hold up against quantum computers. FileVault uses AES-256. The risk is key exchange, which is what Upkeep checks.")
                     section("Signatures",
@@ -861,7 +882,7 @@ struct PostQuantumCoverageSheet: View {
                     section("Fixes",
                         "Updates go through Upkeep's usual review. The SSH fix adds a Host * block to the end of ~/.ssh/config after you confirm, saves a backup, and can be undone; your own Host blocks keep their settings. Other fixes are commands to copy.")
                     section("What leaves your Mac",
-                        "The check reads version output, preferences, app version files, `ssh -G` and `fdesetup status` locally, and connects to nothing. It finds database dumps with Spotlight and reads only their names and sizes, never their contents. Test Server connects only to the servers you name and never logs in or sends a request, and saved servers stay in Upkeep's preferences.")
+                        "The check reads version output, preferences, app version files, `ssh -G` and `fdesetup status` locally, and connects to nothing. It finds database dumps with Spotlight and reads only their names and sizes, never their contents. Test Server connects only to the servers you name and never logs in or sends a request, and saved servers stay in Upkeep's preferences. With Check daily on, Upkeep tests saved servers once a day the same way.")
                     section("Limits",
                         "Ready means the software offers post-quantum key exchange. The server must support it too. Apps with their own TLS libraries, VPNs, certificates and SSH keys are not checked.")
                     InspectorSection(title: "Sources") {

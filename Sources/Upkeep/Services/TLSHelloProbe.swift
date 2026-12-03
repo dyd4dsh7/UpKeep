@@ -362,13 +362,13 @@ struct TLSHelloProbe: Sendable {
     var connect: @Sendable (_ host: String, _ port: Int) async throws -> any TLSHelloConnection
     /// How long the first half of a split ClientHello waits for the second.
     var splitPause: Duration = .milliseconds(60)
-    /// The leaf certificate's key, such as "ECDSA P-256", from a normal
-    /// handshake with the system's TLS.
-    var certificateKey: @Sendable (_ host: String, _ serverName: String?, _ port: Int) async -> String?
+    /// The leaf certificate's key, such as "ECDSA P-256", and expiry, from a
+    /// normal handshake with the system's TLS.
+    var certificate: @Sendable (_ host: String, _ serverName: String?, _ port: Int) async -> TLSCertificateInfo?
 
     static let live = TLSHelloProbe(
         connect: { host, port in try await NetworkTLSHelloConnection.open(host: host, port: port) },
-        certificateKey: { host, serverName, port in await TLSCertificateKey.read(host: host, serverName: serverName, port: port) }
+        certificate: { host, serverName, port in await TLSCertificateKey.read(host: host, serverName: serverName, port: port) }
     )
 
     enum Bug: String, CaseIterable, Hashable, Sendable {
@@ -409,6 +409,7 @@ struct TLSHelloProbe: Sendable {
         /// told apart when a classical ClientHello fails too.
         var checked: [Bug] = []
         var certificateKey: String?
+        var certificateExpires: Date?
     }
 
     /// What one connection saw: the reply to the first ClientHello, and,
@@ -438,21 +439,41 @@ struct TLSHelloProbe: Sendable {
         // browser opens several connections, so a server takes about one
         // round trip of probes rather than four. Results that turn out not
         // to apply, such as key share bugs on a TLS 1.2 server, are ignored.
-        async let browserProbe = exchange(host, serverName, port, groups: Self.browserGroups,
-                                          shares: [TLSHello.x25519MLKEM768, TLSHello.x25519])
-        async let classicalProbe = exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519])
-        async let mlkemProbe = exchange(host, serverName, port, groups: [TLSHello.x25519MLKEM768], shares: [TLSHello.x25519MLKEM768])
+        func browserHello() async -> Exchange {
+            await exchange(host, serverName, port, groups: Self.browserGroups, shares: [TLSHello.x25519MLKEM768, TLSHello.x25519])
+        }
         // Padded like a ClientHello with an ML-KEM key share, but classical,
         // and sent in two segments, so only the split itself can fail.
-        async let splitProbe = exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519],
-                                        padTo: 1_600, split: true)
+        func splitHello() async -> Exchange {
+            await exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519],
+                           padTo: 1_600, split: true)
+        }
         // Only a key share the server can't know: a compliant server asks
         // for another with a HelloRetryRequest.
-        async let unknownProbe = exchange(host, serverName, port,
-                                          groups: [TLSHello.grease, TLSHello.x25519MLKEM768, TLSHello.x25519, TLSHello.p256],
-                                          shares: [TLSHello.grease])
-        async let certificate = certificateKey(host, serverName, port)
-        let (browser, classical, mlkem, split, unknown) = await (browserProbe, classicalProbe, mlkemProbe, splitProbe, unknownProbe)
+        func unknownShareHello() async -> Exchange {
+            await exchange(host, serverName, port,
+                           groups: [TLSHello.grease, TLSHello.x25519MLKEM768, TLSHello.x25519, TLSHello.p256],
+                           shares: [TLSHello.grease])
+        }
+        async let browserProbe = browserHello()
+        async let classicalProbe = exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519])
+        async let mlkemProbe = exchange(host, serverName, port, groups: [TLSHello.x25519MLKEM768], shares: [TLSHello.x25519MLKEM768])
+        async let splitProbe = splitHello()
+        async let unknownProbe = unknownShareHello()
+        async let leaf = certificate(host, serverName, port)
+        let (classical, mlkem) = await (classicalProbe, mlkemProbe)
+        var (browser, split, unknown, info) = await (browserProbe, splitProbe, unknownProbe, leaf)
+
+        // A connection can fail by chance, as when a busy server or a network
+        // drops one, and the large ClientHellos are the likeliest to go. So a
+        // failure beside a working classical ClientHello is tried once more on
+        // its own before it counts as a server bug or a missing certificate.
+        if classical.hello != nil {
+            if browser.hello == nil { browser = await browserHello() }
+            if split.hello == nil { split = await splitHello() }
+            if case .reply(.retry) = unknown.first {} else { unknown = await unknownShareHello() }
+            if info == nil { info = await certificate(host, serverName, port) }
+        }
 
         guard let baseline = classical.hello ?? browser.hello else {
             return Report(failure: Self.failureMessage(classical))
@@ -482,11 +503,15 @@ struct TLSHelloProbe: Sendable {
                     // No key share at all asks for a HelloRetryRequest directly.
                     retried = await exchange(host, serverName, port, groups: Self.browserGroups, shares: [])
                 }
-                if case .reply(.retry) = retried.first, retried.hello == nil { report.bugs.append(.helloRetryFailure) }
+                if case .reply(.retry) = retried.first, retried.hello == nil {
+                    retried = await exchange(host, serverName, port, groups: Self.browserGroups, shares: [])
+                    if case .reply(.retry) = retried.first, retried.hello == nil { report.bugs.append(.helloRetryFailure) }
+                }
                 report.bugs.sort { Bug.allCases.firstIndex(of: $0)! < Bug.allCases.firstIndex(of: $1)! }
             }
         }
-        report.certificateKey = await certificate
+        report.certificateKey = info?.key
+        report.certificateExpires = info?.expires
         return report
     }
 
@@ -586,17 +611,23 @@ struct TLSHelloProbe: Sendable {
 
 /// Reads the leaf certificate's key with a normal TLS handshake. The
 /// certificate isn't trusted or rejected, only read, and nothing is sent.
+struct TLSCertificateInfo: Equatable, Sendable {
+    var key: String?
+    var expires: Date?
+}
+
 enum TLSCertificateKey {
-    static func read(host: String, serverName: String?, port: Int, timeout: TimeInterval = 8) async -> String? {
+    static func read(host: String, serverName: String?, port: Int, timeout: TimeInterval = 8) async -> TLSCertificateInfo? {
         guard let endpointPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return nil }
         let tls = NWProtocolTLS.Options()
-        let found = Once<String?>()
+        let found = Once<TLSCertificateInfo?>()
         let queue = DispatchQueue(label: "Upkeep.TLSCertificateKey")
         if let serverName { sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName) }
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
             let leaf = (SecTrustCopyCertificateChain(secTrust) as? [SecCertificate])?.first
-            found.fire(leaf.flatMap(describe))
+            // Read even when the certificate has expired, so the test can say so.
+            found.fire(leaf.map { TLSCertificateInfo(key: describe($0), expires: notValidAfter($0)) })
             complete(false)
         }, queue)
         let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort,
@@ -614,6 +645,15 @@ enum TLSCertificateKey {
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) { found.fire(nil) }
         }
+    }
+
+    static func notValidAfter(_ certificate: SecCertificate) -> Date? {
+        if #available(macOS 15, *) { return SecCertificateCopyNotValidAfterDate(certificate) as Date? }
+        let oid = kSecOIDX509V1ValidityNotAfter
+        guard let values = SecCertificateCopyValues(certificate, [oid] as CFArray, nil) as? [CFString: Any],
+              let entry = values[oid] as? [CFString: Any],
+              let seconds = (entry[kSecPropertyKeyValue] as? NSNumber)?.doubleValue else { return nil }
+        return Date(timeIntervalSinceReferenceDate: seconds)
     }
 
     static func describe(_ certificate: SecCertificate) -> String? {
