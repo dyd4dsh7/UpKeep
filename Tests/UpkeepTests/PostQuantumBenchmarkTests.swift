@@ -96,3 +96,47 @@ private func milliseconds(_ duration: Duration) -> Int {
 private extension String {
     func leftPadded(_ width: Int) -> String { String(repeating: " ", count: Swift.max(0, width - count)) + self }
 }
+
+/// What one redraw of the Post-Quantum page asks the store: each row's hint,
+/// the selected detail, and the header's Review Updates count. Run with
+/// UPKEEP_POST_QUANTUM_RENDER_BENCHMARK=1.
+@MainActor @Test func postQuantumRenderBenchmark() throws {
+    guard ProcessInfo.processInfo.environment["UPKEEP_POST_QUANTUM_RENDER_BENCHMARK"] == "1" else { return }
+    let suite = "upkeep-pq-render-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = CVEStoreFixture.makeStore(settings: AppSettings(defaults: defaults))
+    // A large Mac: 600 apps, 400 developer packages (40 outdated), 300 formulae.
+    store.apps = (0..<600).map { index in
+        InstalledApp(name: "App \(index)", bundleIdentifier: "com.example.app\(index)", installedVersion: "1.0", buildVersion: nil,
+                     url: URL(fileURLWithPath: "/Applications/App \(index).app"), sparkleFeedURL: nil, githubRepository: nil,
+                     hasAppStoreReceipt: false)
+    }
+    store.developerPackages = (0..<400).map { index in
+        DeveloperPackage(name: "tool\(index)", currentVersion: "1.2.\(index % 10)",
+                         latestVersion: index % 10 == 0 ? "2.0.0" : "1.2.\(index % 10)", manager: .npm,
+                         executablePath: "/Users/a/.nvm/versions/node/v22.1.0/bin/tool\(index)")
+    }
+    store.homebrewPackages = (0..<300).map { index in
+        HomebrewPackage(token: "formula\(index)", displayName: "formula\(index)", description: nil, homepage: nil, license: nil,
+                        installedVersion: "1.0", currentVersion: index % 15 == 0 ? "1.1" : "1.0", kind: .formula,
+                        isOutdated: index % 15 == 0, isDependency: false, dependencies: [], tap: "homebrew/core")
+    }
+    let findings: [PostQuantumFinding] = (0..<21).map { index in
+        PostQuantumFinding(id: "f\(index)", name: "Finding \(index)", kind: index < 8 ? .app : .runtime, version: "1",
+                           path: index < 8 ? "/Applications/App \(index * 70).app" : "/opt/homebrew/bin/tool\(index)",
+                           status: .actionNeeded, summary: "", homebrewFormulae: index % 3 == 0 ? ["formula\(index)"] : [])
+    }
+    let clock = ContinuousClock()
+    let renders = 200
+    let start = clock.now
+    var count = 0
+    for _ in 0..<renders {
+        // What one redraw does: offers once, then rows, the detail and the header read them.
+        let offers = store.postQuantumOffers(for: findings)
+        for finding in findings { count += offers[finding.id]?.count ?? 0 }
+        count += store.postQuantumBatchUpdateItems(for: findings, from: offers).count
+    }
+    let perRender = Double(milliseconds(start.duration(to: clock.now))) / Double(renders)
+    print("Post-Quantum redraw lookups: \(String(format: "%.2f", perRender)) ms per redraw (\(count / renders) offers)")
+}

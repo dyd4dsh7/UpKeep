@@ -32,8 +32,10 @@ struct PostQuantumView: View {
     }
 
     var body: some View {
+        // Looked up once per redraw: rows, the detail and both header layouts share it.
+        let offers = store.postQuantumOffers(for: state.findings)
         VStack(spacing: 0) {
-            header
+            header(offers: offers)
             metrics
             Divider()
             if state.checkedAt == nil {
@@ -48,9 +50,9 @@ struct PostQuantumView: View {
             } else {
                 GeometryReader { geometry in
                     HSplitView {
-                        componentList
+                        componentList(offers: offers)
                             .frame(minWidth: 250, idealWidth: 300, maxWidth: 340)
-                        selectedDetail
+                        selectedDetail(offers: offers)
                             .frame(minWidth: min(300, geometry.size.width * 0.45), maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -91,16 +93,17 @@ struct PostQuantumView: View {
 
     // MARK: Header
 
-    private var header: some View {
-        ViewThatFits(in: .horizontal) {
+    private func header(offers: [String: [BatchUpdateItem]]) -> some View {
+        let updates = store.postQuantumBatchUpdateItems(for: state.findings, from: offers)
+        return ViewThatFits(in: .horizontal) {
             HStack(spacing: 16) {
                 title.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
-                headerActions
+                headerActions(updates: updates)
             }
             VStack(alignment: .leading, spacing: 12) {
                 title
-                headerActions
+                headerActions(updates: updates)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -132,9 +135,8 @@ struct PostQuantumView: View {
         return "\(WorkspaceSummary.count(state.findings.count, "item", "items")) checked · \(date)"
     }
 
-    private var headerActions: some View {
-        let updates = store.postQuantumBatchUpdateItems
-        return HStack(spacing: 8) {
+    private func headerActions(updates: [BatchUpdateItem]) -> some View {
+        HStack(spacing: 8) {
             Button(state.checkedAt == nil ? "Check Now" : "Check Again", systemImage: "arrow.clockwise") {
                 store.checkPostQuantum()
             }
@@ -195,7 +197,7 @@ struct PostQuantumView: View {
 
     // MARK: List
 
-    private var componentList: some View {
+    private func componentList(offers: [String: [BatchUpdateItem]]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Components").font(.headline)
@@ -214,7 +216,7 @@ struct PostQuantumView: View {
                                     description: Text(state.searchText.isEmpty ? "Choose another filter." : "Try a tool, browser or path."))
             } else {
                 List(displayed, selection: $state.selectedID) { finding in
-                    PostQuantumRow(finding: finding, hint: hint(for: finding), isSelected: state.selectedID == finding.id)
+                    PostQuantumRow(finding: finding, hint: hint(for: finding, hasUpdate: offers[finding.id] != nil), isSelected: state.selectedID == finding.id)
                         .tag(finding.id)
                 }
                 .listStyle(.sidebar)
@@ -227,10 +229,10 @@ struct PostQuantumView: View {
     }
 
     /// The short note after the status in a row.
-    private func hint(for finding: PostQuantumFinding) -> String? {
+    private func hint(for finding: PostQuantumFinding, hasUpdate: Bool) -> String? {
         switch finding.status {
         case .actionNeeded:
-            if !store.postQuantumUpdates(for: finding).isEmpty { return "Update available" }
+            if hasUpdate { return "Update available" }
             if finding.fix == .sshConfig { return state.sshChange == nil ? "Fix available" : "Fixed, check again" }
             if finding.fix == .macOSUpdate { return "Update macOS" }
             if case .openSettings? = finding.fix { return "Setting to change" }
@@ -243,10 +245,10 @@ struct PostQuantumView: View {
 
     // MARK: Detail
 
-    @ViewBuilder private var selectedDetail: some View {
+    @ViewBuilder private func selectedDetail(offers: [String: [BatchUpdateItem]]) -> some View {
         if let finding = displayed.first(where: { $0.id == state.selectedID }) {
             PostQuantumDetail(finding: finding, state: state,
-                              updates: store.postQuantumUpdates(for: finding),
+                              updates: offers[finding.id] ?? [],
                               hasMacOSUpdate: store.hasMacOSUpdate,
                               isBatchRunning: store.isWorking(.unifiedBatch),
                               review: { review = Review(items: $0) },
@@ -408,9 +410,12 @@ struct PostQuantumDetail: View {
                     Spacer(minLength: 0)
                 }
 
+                // In a narrow detail pane, Show in Finder moves into the More
+                // menu so the fix stays on one line with it.
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { actions }.fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 10) { actions }
+                    HStack(spacing: 10) { actions(revealInMenu: false) }.fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 10) { actions(revealInMenu: true) }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 10) { actions(revealInMenu: true) }
                 }
                 .controlSize(.regular)
 
@@ -470,7 +475,9 @@ struct PostQuantumDetail: View {
         .id(finding.id)
     }
 
-    @ViewBuilder private var actions: some View {
+    private var revealTitle: String { finding.kind == .browser || finding.kind == .app ? "Show App" : "Show in Finder" }
+
+    @ViewBuilder private func actions(revealInMenu: Bool) -> some View {
         if !updates.isEmpty {
             Button(updates.count == 1 ? "Update…" : "Review \(updates.count) Updates…") { review(updates) }
                 .buttonStyle(.bordered)
@@ -497,13 +504,14 @@ struct PostQuantumDetail: View {
             }
             .buttonStyle(.bordered)
         }
-        if let path = finding.path {
-            Button(finding.kind == .browser || finding.kind == .app ? "Show App" : "Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-            }
-            .fixedSize()
+        if let path = finding.path, !revealInMenu {
+            Button(revealTitle) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                .fixedSize()
         }
         Menu {
+            if let path = finding.path, revealInMenu {
+                Button(revealTitle) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+            }
             if let fix = finding.copyableFix {
                 Button("Copy “\(fix)”") { copy(fix) }
             }

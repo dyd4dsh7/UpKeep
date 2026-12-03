@@ -434,10 +434,25 @@ struct TLSHelloProbe: Sendable {
     private static let classicalGroups = [TLSHello.x25519, TLSHello.p256, TLSHello.p384]
 
     func run(host: String, serverName: String?, port: Int) async -> Report {
+        // Every probe that doesn't depend on another goes out at once, as a
+        // browser opens several connections, so a server takes about one
+        // round trip of probes rather than four. Results that turn out not
+        // to apply, such as key share bugs on a TLS 1.2 server, are ignored.
         async let browserProbe = exchange(host, serverName, port, groups: Self.browserGroups,
                                           shares: [TLSHello.x25519MLKEM768, TLSHello.x25519])
         async let classicalProbe = exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519])
-        let (browser, classical) = await (browserProbe, classicalProbe)
+        async let mlkemProbe = exchange(host, serverName, port, groups: [TLSHello.x25519MLKEM768], shares: [TLSHello.x25519MLKEM768])
+        // Padded like a ClientHello with an ML-KEM key share, but classical,
+        // and sent in two segments, so only the split itself can fail.
+        async let splitProbe = exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519],
+                                        padTo: 1_600, split: true)
+        // Only a key share the server can't know: a compliant server asks
+        // for another with a HelloRetryRequest.
+        async let unknownProbe = exchange(host, serverName, port,
+                                          groups: [TLSHello.grease, TLSHello.x25519MLKEM768, TLSHello.x25519, TLSHello.p256],
+                                          shares: [TLSHello.grease])
+        async let certificate = certificateKey(host, serverName, port)
+        let (browser, classical, mlkem, split, unknown) = await (browserProbe, classicalProbe, mlkemProbe, splitProbe, unknownProbe)
 
         guard let baseline = classical.hello ?? browser.hello else {
             return Report(failure: Self.failureMessage(classical))
@@ -451,44 +466,27 @@ struct TLSHelloProbe: Sendable {
             report.group = baseline.group
             report.postQuantumHelloFails = true
         }
-
         let tls13 = baseline.version == 0x0304
+        report.supportsMLKEM = report.group.map(Self.isMLKEM) == true
+            || (tls13 && mlkem.hello?.group.map(Self.isMLKEM) == true)
+
         // Bugs show only as a failure where a classical ClientHello works.
-        let comparable = classical.hello != nil
-        async let mlkemProbe: Exchange? = report.group.map(Self.isMLKEM) == true || !tls13 ? nil
-            : exchange(host, serverName, port, groups: [TLSHello.x25519MLKEM768], shares: [TLSHello.x25519MLKEM768])
-        // Padded like a ClientHello with an ML-KEM key share, but classical,
-        // and sent in two segments, so only the split itself can fail.
-        async let splitProbe: Exchange? = !comparable ? nil
-            : exchange(host, serverName, port, groups: Self.classicalGroups, shares: [TLSHello.x25519], padTo: 1_600, split: true)
-        let (mlkem, split) = await (mlkemProbe, splitProbe)
-        report.supportsMLKEM = report.group.map(Self.isMLKEM) == true || mlkem?.hello?.group.map(Self.isMLKEM) == true
-        if let split {
+        if classical.hello != nil {
             report.checked.append(.splitClientHello)
             if split.hello == nil { report.bugs.append(.splitClientHello) }
-        }
-
-        if tls13 && comparable {
-            report.checked += [.helloRetryFailure, .unknownKeyShare]
-            // Only a key share the server can't know: a compliant server asks
-            // for another with a HelloRetryRequest.
-            async let unknownProbe = exchange(host, serverName, port,
-                                              groups: [TLSHello.grease, TLSHello.x25519MLKEM768, TLSHello.x25519, TLSHello.p256],
-                                              shares: [TLSHello.grease])
-            async let certificate = certificateKey(host, serverName, port)
-            let unknown = await unknownProbe
-            var retried = unknown
-            if case .reply(.retry) = unknown.first {} else {
-                report.bugs.append(.unknownKeyShare)
-                // No key share at all asks for a HelloRetryRequest directly.
-                retried = await exchange(host, serverName, port, groups: Self.browserGroups, shares: [])
+            if tls13 {
+                report.checked += [.helloRetryFailure, .unknownKeyShare]
+                var retried = unknown
+                if case .reply(.retry) = unknown.first {} else {
+                    report.bugs.append(.unknownKeyShare)
+                    // No key share at all asks for a HelloRetryRequest directly.
+                    retried = await exchange(host, serverName, port, groups: Self.browserGroups, shares: [])
+                }
+                if case .reply(.retry) = retried.first, retried.hello == nil { report.bugs.append(.helloRetryFailure) }
+                report.bugs.sort { Bug.allCases.firstIndex(of: $0)! < Bug.allCases.firstIndex(of: $1)! }
             }
-            if case .reply(.retry) = retried.first, retried.hello == nil { report.bugs.append(.helloRetryFailure) }
-            report.bugs.sort { Bug.allCases.firstIndex(of: $0)! < Bug.allCases.firstIndex(of: $1)! }
-            report.certificateKey = await certificate
-        } else {
-            report.certificateKey = await certificateKey(host, serverName, port)
         }
+        report.certificateKey = await certificate
         return report
     }
 

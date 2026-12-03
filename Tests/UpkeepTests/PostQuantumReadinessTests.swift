@@ -646,6 +646,12 @@ private final class CommandLog: @unchecked Sendable {
     let ready = PostQuantumRules.python(path: "/opt/homebrew/bin/python3", output: "3.13.1\nOpenSSL 3.6.0 1 Oct 2025",
                                         homebrewFormula: "python@3.13")
     #expect(store.postQuantumUpdates(for: ready).isEmpty)
+
+    // A redraw looks offers up once for every finding, and the batch keeps one per installation.
+    let offers = store.postQuantumOffers(for: [firefox, pythonFinding, ready])
+    #expect(offers[firefox.id]?.map(\.id) == ["app|\(CVEStoreFixture.cveUpdate.id)"])
+    #expect(offers[pythonFinding.id]?.map(\.id) == ["homebrew|Formula:openssl@3"])
+    #expect(store.postQuantumBatchUpdateItems(for: [firefox, pythonFinding, pythonFinding, ready], from: offers).count == 2)
 }
 
 @Test func macOSToolsPointToAnInstalledReadyCopy() {
