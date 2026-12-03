@@ -8,14 +8,17 @@ struct BatchUpdateSheet: View {
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 25
     let items: [BatchUpdateItem]
     let isCVEReview: Bool
+    /// Updates that can turn on post-quantum key exchange. All start selected.
+    let isPostQuantumReview: Bool
 
     @StateObject private var state: BatchUpdateSheetState
 
-    init(items: [BatchUpdateItem], isCVEReview: Bool = false) {
+    init(items: [BatchUpdateItem], isCVEReview: Bool = false, isPostQuantumReview: Bool = false) {
         self.items = items
         self.isCVEReview = isCVEReview
+        self.isPostQuantumReview = isPostQuantumReview
         let initial = BatchUpdateSheetState(items: items)
-        if isCVEReview {
+        if isCVEReview || isPostQuantumReview {
             initial.selectedIDs = Set(items.map(\.id))
             initial.expandedGroups = Set(items.map(\.riskGroup))
         }
@@ -116,9 +119,12 @@ struct BatchUpdateSheet: View {
             if isCVEReview {
                 Text("Available updates may not fix every advisory. Finish any external updates in their source app.")
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 14)
+            } else if isPostQuantumReview {
+                Text("Upkeep checks post-quantum readiness again afterwards. Some tools need a newer major version than these updates offer.")
+                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 14)
             }
             HStack(spacing: 14) {
-                if !isCVEReview, !recommendedIDs.isEmpty {
+                if !isCVEReview, !isPostQuantumReview, !recommendedIDs.isEmpty {
                     Button("Select Recommended") { state.selectedIDs = recommendedIDs }
                         .disabled(selectedIDs == recommendedIDs)
                 }
@@ -326,7 +332,7 @@ struct BatchUpdateSheet: View {
     private var isStopRequested: Bool { store.updateExecutionState.isBatchStopRequested }
 
     private func groupDetail(_ group: UpdateRiskGroup) -> String {
-        guard !isCVEReview, settings.sidebarViewMode == .basic, group.isAdvanced else { return group.detail }
+        guard !isCVEReview, !isPostQuantumReview, settings.sidebarViewMode == .basic, group.isAdvanced else { return group.detail }
         return group.detail + " Usually reviewed in Advanced mode."
     }
 
@@ -350,6 +356,7 @@ struct BatchUpdateSheet: View {
     private var headerTitle: String {
         if state.summary != nil { return "Update Results" }
         if state.isRunning { return "Updating Software" }
+        if isPostQuantumReview { return "Update for Post-Quantum" }
         return isCVEReview ? "Update Affected Software" : "Review Updates"
     }
 

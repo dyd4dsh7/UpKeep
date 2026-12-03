@@ -102,6 +102,7 @@ final class UpkeepStore: ObservableObject {
         }
     }
     let cveScanState = CVEScanState()
+    let postQuantumState: PostQuantumState
     private var automaticCVETask: Task<Void, Never>?
     private var automaticCVEGeneration: UUID?
     private var automaticCVEOwnsScan = false
@@ -148,6 +149,7 @@ final class UpkeepStore: ObservableObject {
         self.externalUpdateVerifier = ExternalUpdateVerifier(discovery: dependencies.applicationDiscovery,
             interval: dependencies.externalVerificationInterval)
         self.scanState = UpkeepScanState(lastChecked: settings.lastCompletedScanDate)
+        self.postQuantumState = PostQuantumState(defaults: settings.userDefaults)
         self.descriptions = ItemDescriptionState(describer: dependencies.itemDescriber,
                                                  cacheURL: dependencies.descriptionCacheURL)
         bindFeatureState()
@@ -517,7 +519,7 @@ final class UpkeepStore: ObservableObject {
         case .adoptable: adoptableApps.count { visibleUpdate(for: $0.app) != nil }
         case .homebrewPackages: outdatedPackageCount
         case .macOSUpdates: macOSUpdates.count { !$0.isFullInstaller }
-        case .history, .cveChecker: 0
+        case .history, .cveChecker, .postQuantum: 0
         case .developerPackages: outdatedDeveloperPackageCount
         case .localModels: outdatedLocalModelCount
         default: visibleUpdateSourceCounts()[destination]

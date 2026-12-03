@@ -1,0 +1,263 @@
+import Foundation
+
+/// Tests servers the person names. Unlike the readiness check, this connects
+/// to them, so it only runs from the Test Server sheet.
+///
+/// Each server gets two probes, as a TLS audit would: one offering ML-KEM
+/// first with classical fallbacks, to see what the server picks, and one
+/// offering only ML-KEM, to see whether it supports it at all.
+struct PostQuantumServerTester: Sendable {
+    enum ServerProtocol: String, CaseIterable, Identifiable, Sendable {
+        case https = "HTTPS"
+        case ssh = "SSH"
+        case postgres = "PostgreSQL"
+        case mysql = "MySQL"
+        case smtp = "SMTP"
+        case imap = "IMAP"
+
+        var id: Self { self }
+
+        var defaultPort: Int {
+            switch self {
+            case .https: 443
+            case .ssh: 22
+            case .postgres: 5432
+            case .mysql: 3306
+            case .smtp: 587
+            case .imap: 143
+            }
+        }
+
+        /// `openssl s_client -starttls` name, and the suffix in saved targets.
+        var key: String {
+            switch self {
+            case .https: "https"
+            case .ssh: "ssh"
+            case .postgres: "postgres"
+            case .mysql: "mysql"
+            case .smtp: "smtp"
+            case .imap: "imap"
+            }
+        }
+
+        var startTLS: String? { self == .https || self == .ssh ? nil : key }
+
+        init?(key: String) {
+            guard let match = Self.allCases.first(where: { $0.key == key.lowercased() }) else { return nil }
+            self = match
+        }
+    }
+
+    struct Target: Hashable, Sendable {
+        let host: String
+        let port: Int
+        let protocolName: ServerProtocol
+        /// "host:port:protocol", the form saved servers are stored in.
+        var key: String { "\(host):\(port):\(protocolName.key)" }
+    }
+
+    struct Result: Identifiable, Hashable, Sendable {
+        let id = UUID()
+        let target: Target
+        /// The key exchange the server chose when ML-KEM was offered first.
+        let negotiated: String?
+        let isPostQuantum: Bool?
+        /// Whether the server completes a handshake offering only ML-KEM.
+        let supportsMLKEM: Bool?
+        var tlsVersion: String?
+        var cipher: String?
+        /// The certificate or host key signature, which stays classical for now.
+        var signature: String?
+        let message: String
+        let testedAt: Date
+    }
+
+    /// Runs a command and returns its combined output even when it exits
+    /// with an error, as `ssh` does after key exchange when login is refused.
+    var run: @Sendable (_ executable: String, _ arguments: [String]) async -> String?
+    var isExecutable: @Sendable (_ path: String) -> Bool
+    var openSSLVersion: @Sendable (_ path: String) async -> String?
+
+    static let live = PostQuantumServerTester(
+        run: { executable, arguments in
+            guard let result = try? await CommandRunner.run(
+                URL(fileURLWithPath: executable), arguments,
+                environment: CommandRunner.commandEnvironment(ProcessInfo.processInfo.environment),
+                timeout: 25, maximumOutputBytes: 512 * 1_024
+            ) else { return nil }
+            return String(decoding: result.output, as: UTF8.self)
+        },
+        isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+        openSSLVersion: { path in
+            guard let result = try? await CommandRunner.run(URL(fileURLWithPath: path), ["version"], timeout: 10),
+                  result.status == 0 else { return nil }
+            return String(decoding: result.output, as: UTF8.self)
+        }
+    )
+
+    /// Client offers: ML-KEM first, then what browsers and OpenSSH fall back
+    /// to, so the first probe matches a normal connection.
+    static let tlsGroups = "X25519MLKEM768:X25519:P-256:P-384"
+    static let sshKex = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256"
+
+    /// Splits "host", "host:port", "host:port:postgres", "https://host/path"
+    /// or "user@host". A port of 5432 or 3306 implies its database.
+    static func parseTarget(_ input: String, protocolName: ServerProtocol) -> Target? {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: text), let host = url.host(), let scheme = url.scheme {
+            let named = ServerProtocol(key: scheme == "postgresql" ? "postgres" : scheme) ?? protocolName
+            return PostQuantumRules.isSafeHostName(host) ? Target(host: host, port: url.port ?? named.defaultPort, protocolName: named) : nil
+        }
+        if let slash = text.firstIndex(of: "/") { text = String(text[..<slash]) }
+        var protocolName = protocolName
+        var port: Int?
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        // Bare IPv6 addresses have many colons and keep the default port.
+        if (2...3).contains(parts.count), let value = Int(parts[1]), (1...65_535).contains(value) {
+            port = value
+            if parts.count == 3 {
+                guard let named = ServerProtocol(key: parts[2]) else { return nil }
+                protocolName = named
+            } else if protocolName == .https, let implied = ServerProtocol.allCases.first(where: {
+                $0.startTLS != nil && $0.defaultPort == value
+            }) {
+                protocolName = implied
+            }
+            text = parts[0]
+        }
+        guard PostQuantumRules.isSafeHostName(text) else { return nil }
+        return Target(host: text, port: port ?? protocolName.defaultPort, protocolName: protocolName)
+    }
+
+    /// Several targets separated by spaces, commas or new lines.
+    static func splitTargets(_ input: String) -> [String] {
+        input.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }).map(String.init)
+    }
+
+    func test(_ input: String, protocolName: ServerProtocol, now: Date = Date()) async -> Result {
+        guard let target = Self.parseTarget(input, protocolName: protocolName) else {
+            return Result(target: Target(host: input, port: protocolName.defaultPort, protocolName: protocolName),
+                          negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
+                          message: "Enter a host name, such as example.com, git@github.com or db.example.com:5432.", testedAt: now)
+        }
+        return target.protocolName == .ssh ? await testSSH(target, now: now) : await testTLS(target, now: now)
+    }
+
+    // MARK: TLS
+
+    private func modernOpenSSL() async -> String? {
+        for path in ["/opt/homebrew/bin/openssl", "/usr/local/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl",
+                     "/usr/local/opt/openssl@3/bin/openssl"] where isExecutable(path) {
+            if let output = await openSSLVersion(path), TLSLibrary.parse(output)?.supportsMLKEM == true { return path }
+        }
+        return nil
+    }
+
+    private func testTLS(_ target: Target, now: Date) async -> Result {
+        guard let openSSL = await modernOpenSSL() else {
+            return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
+                          message: "Testing TLS needs OpenSSL 3.5 or later. Install it with: brew install openssl@3", testedAt: now)
+        }
+        let serverName = target.host.split(separator: "@").last.map(String.init) ?? target.host
+        func probe(_ groups: String) async -> String {
+            var arguments = ["s_client", "-connect", "\(serverName):\(target.port)", "-servername", serverName,
+                             "-groups", groups, "-brief"]
+            if let startTLS = target.protocolName.startTLS { arguments += ["-starttls", startTLS] }
+            return await run(openSSL, arguments) ?? ""
+        }
+        let preferred = await probe(Self.tlsGroups)
+        let preferredGroup = Self.tlsGroup(in: preferred)
+        // A server that picks ML-KEM supports it; otherwise ask for it alone.
+        // A server that never finished a handshake isn't asked twice.
+        let handshake = preferredGroup != nil || preferred.contains("Protocol version:")
+        let forced = !handshake || preferredGroup.map(Self.isMLKEM) == true ? preferred : await probe("X25519MLKEM768")
+        return Self.tlsResult(target: target, preferred: preferred, forced: forced, now: now)
+    }
+
+    static func tlsGroup(in output: String) -> String? {
+        (firstMatch(#"Negotiated TLS1\.3 group:\s*(\S+)"#, in: output)?.first
+            ?? firstMatch(#"(?:Server|Peer) Temp Key:\s*([^,\n]+)"#, in: output)?.first)?
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    static func isMLKEM(_ group: String) -> Bool { group.uppercased().contains("MLKEM") }
+
+    static func tlsResult(target: Target, preferred: String, forced: String, now: Date) -> Result {
+        let group = tlsGroup(in: preferred)
+        let handshake = preferred.contains("Protocol version:") || group != nil
+        guard handshake else {
+            return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil,
+                          message: connectionFailure(preferred, fallback: "The TLS handshake did not finish."), testedAt: now)
+        }
+        let forcedGroup = tlsGroup(in: forced)
+        let supports = forcedGroup.map(isMLKEM) ?? false
+        let pq = group.map(isMLKEM) ?? false
+        let message = pq ? "The server chose post-quantum key exchange."
+            : supports ? "The server supports ML-KEM but picks classical key exchange when a client also offers it. Its operator can change that preference."
+            : "The server doesn't support ML-KEM, so every connection uses classical key exchange."
+        return Result(target: target, negotiated: group, isPostQuantum: pq, supportsMLKEM: supports,
+                      tlsVersion: firstMatch(#"Protocol version:\s*(\S+)"#, in: preferred)?.first,
+                      cipher: firstMatch(#"Ciphersuite:\s*(\S+)"#, in: preferred)?.first,
+                      signature: firstMatch(#"Signature type:\s*(\S+)"#, in: preferred)?.first,
+                      message: message, testedAt: now)
+    }
+
+    // MARK: SSH
+
+    private func testSSH(_ target: Target, now: Date) async -> Result {
+        let ssh = ["/opt/homebrew/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/ssh"].first(where: isExecutable) ?? "/usr/bin/ssh"
+        // Key exchange happens before login, so every login method is off and
+        // the host key is neither checked nor saved. A shared connection
+        // would skip key exchange, so multiplexing is off too.
+        func probe(_ kex: String) async -> String {
+            await run(ssh, [
+                "-v", "-p", String(target.port),
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+                "-o", "GSSAPIAuthentication=no", "-o", "HostbasedAuthentication=no",
+                "-o", "KexAlgorithms=\(kex)",
+                "--", target.host, "true"
+            ]) ?? ""
+        }
+        let preferred = await probe(Self.sshKex)
+        let chosen = Self.sshKex(in: preferred)
+        let forced = chosen == nil || chosen?.hasPrefix("mlkem") == true ? preferred : await probe("mlkem768x25519-sha256")
+        return Self.sshResult(target: target, preferred: preferred, forced: forced, now: now)
+    }
+
+    static func sshKex(in output: String) -> String? {
+        firstMatch(#"kex: algorithm:\s*(\S+)"#, in: output)?.first
+    }
+
+    static func sshResult(target: Target, preferred: String, forced: String, now: Date) -> Result {
+        guard let algorithm = sshKex(in: preferred) else {
+            let reason = preferred.contains("no matching key exchange method")
+                ? "The server supports none of the key exchange methods offered."
+                : connectionFailure(preferred, fallback: "Key exchange did not finish.")
+            return Result(target: target, negotiated: nil, isPostQuantum: nil, supportsMLKEM: nil, message: reason, testedAt: now)
+        }
+        let supports = sshKex(in: forced)?.hasPrefix("mlkem") == true
+        let pq = algorithm.hasPrefix("mlkem")
+        let message = pq ? "The server chose post-quantum key exchange."
+            : algorithm.hasPrefix("sntrup") ? "The server chose sntrup761, which resists quantum attacks but is not a NIST standard."
+            : supports ? "The server supports ML-KEM but picked classical key exchange."
+            : "The server doesn't support ML-KEM, so it uses classical key exchange. Updating it to OpenSSH 9.9 or later adds ML-KEM."
+        return Result(target: target, negotiated: algorithm, isPostQuantum: pq, supportsMLKEM: supports,
+                      cipher: firstMatch(#"kex: server->client cipher:\s*(\S+)"#, in: preferred)?.first,
+                      signature: firstMatch(#"Server host key:\s*(\S+)"#, in: preferred)?.first,
+                      message: message, testedAt: now)
+    }
+
+    private static func connectionFailure(_ output: String, fallback: String) -> String {
+        let lowered = output.lowercased()
+        if lowered.contains("connection refused") { return "The server refused the connection." }
+        if lowered.contains("timed out") || lowered.contains("timeout") { return "The connection timed out." }
+        if lowered.contains("nodename nor servname") || lowered.contains("could not resolve") || lowered.contains("getaddrinfo") {
+            return "Upkeep could not find that host."
+        }
+        if lowered.contains("starttls") || lowered.contains("didn't find starttls") { return "The server didn't offer STARTTLS." }
+        return fallback
+    }
+}

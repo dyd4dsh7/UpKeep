@@ -240,6 +240,8 @@ struct ScanSettings: Sendable {
 @MainActor
 final class AppSettings: ObservableObject {
     private let defaults: UserDefaults
+    /// The store these settings use, for feature state kept beside them.
+    var userDefaults: UserDefaults { defaults }
 
     @Published var automaticallyCheckCVEs: Bool { didSet { save(automaticallyCheckCVEs, "automaticallyCheckCVEs") } }
     /// Whether Upkeep checks GitHub for its own updates without being asked.

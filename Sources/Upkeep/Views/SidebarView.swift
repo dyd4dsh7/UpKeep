@@ -48,6 +48,7 @@ struct UpkeepSidebarView: View {
             Section {
                 if settings.checkMacOS { item(.macOSUpdates) }
                 item(.cveChecker)
+                item(.postQuantum)
                 item(.history)
             } header: {
                 WorkspaceSectionLabel(title: "System")

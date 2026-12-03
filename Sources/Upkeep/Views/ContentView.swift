@@ -124,13 +124,13 @@ struct ContentView: View {
     }
 
     private var basicSidebarDestinations: Set<SidebarDestination> {
-        [.updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .history]
+        [.updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .postQuantum, .history]
     }
 
     @ViewBuilder private var detail: some View {
         VStack(spacing: 0) {
             SelfUpdateBanner()
-            if store.selection != .history && store.selection != .cveChecker {
+            if ![.history, .cveChecker, .postQuantum].contains(store.selection) {
                 ScanStatusNotice(isMacOS: store.selection == .macOSUpdates)
             }
             ZStack {
@@ -166,6 +166,8 @@ struct ContentView: View {
                 store.navigation.searchText = ""
                 store.navigation.selection = .updates
             }, showSoftware: store.showCVESoftware)
+        case .postQuantum: PostQuantumView(state: store.postQuantumState, apps: store.apps,
+                                           homebrew: store.homebrewPackages, developer: store.developerPackages)
         case .history: UpdateHistoryView()
         case .duplicates: DuplicatesView()
         case .developerPackages: DeveloperPackagesView()
@@ -192,7 +194,7 @@ struct ContentView: View {
                 case .homebrewPackages: return selectedHomebrewPackage != nil
                 case .developerPackages: return selectedDeveloperPackage != nil
                 case .localModels: return selectedLocalModel != nil
-                case .macOSUpdates, .history, .duplicates: return false
+                case .macOSUpdates, .history, .duplicates, .postQuantum: return false
                 default: return store.selectedApp != nil
                 }
             },

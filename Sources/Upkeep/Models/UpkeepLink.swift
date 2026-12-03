@@ -7,7 +7,7 @@ import Foundation
 ///     upkeep://updates            upkeep://check
 ///     upkeep://applications       upkeep://review
 ///     upkeep://homebrew           upkeep://search?q=firefox
-///     upkeep://developer, models, macos, history, duplicates, cve, adoptable
+///     upkeep://developer, models, macos, history, duplicates, cve, post-quantum, adoptable
 enum UpkeepLink: Equatable {
     case show(SidebarDestination)
     case check
@@ -26,7 +26,8 @@ enum UpkeepLink: Equatable {
         "macos": .macOSUpdates,
         "history": .history,
         "duplicates": .duplicates,
-        "cve": .cveChecker, "security": .cveChecker
+        "cve": .cveChecker, "security": .cveChecker,
+        "post-quantum": .postQuantum, "pqc": .postQuantum, "quantum": .postQuantum
     ]
 
     init?(_ url: URL) {

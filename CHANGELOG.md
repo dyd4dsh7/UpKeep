@@ -4,6 +4,15 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+- Post-Quantum Readiness, in the System sidebar, checks whether this Mac uses NIST post-quantum key exchange (ML-KEM), following the 2 December 2026 CISA, NSA and industry statements. It covers macOS networking and Safari, Chrome, Edge and Firefox, the SSH client, OpenSSL, curl, Node.js, Homebrew Python and Go. All checks are local version and configuration reads.
+- SSH is checked by the order it offers key exchange, not just its version. macOS's default SSH policy offers classical `ecdh-sha2-nistp256` before ML-KEM, so most servers skip post-quantum key exchange. **Apply Fix…** adds the line to the top of `~/.ssh/config` after you confirm, saves a backup first, and can be undone.
+- Post-Quantum Readiness also checks Brave and Chromium, browser policies and Firefox settings that turn post-quantum key exchange off, Apple's `AllowPQTLSFallback` workaround, `Host` blocks in `~/.ssh/config`, Ruby, GnuPG, and Node.js and Python installed by nvm, Volta, fnm, uv, pyenv, python.org and Conda.
+- **Review Updates…** offers the browser and Homebrew updates that help, including `openssl@3` for the Homebrew tools that link to it, through the usual update review, then checks again.
+- **Test Server** shows whether a website or SSH server actually chooses post-quantum key exchange. SSH tests stop after key exchange and never log in.
+- Post-Quantum Readiness also checks Electron apps (Electron 35 or later), Caddy (2.10 or later), nginx (OpenSSL 3.5 or later, and `ssl_ecdh_curve` lines that leave ML-KEM out), FileVault, and large unencrypted database dumps in your home folder, which it lists with **Show in Finder**.
+- **Test Server** now tests PostgreSQL, MySQL, SMTP and IMAP over STARTTLS as well as HTTPS and SSH, reports what each server picks by default and whether it accepts ML-KEM at all, with the TLS version, cipher and signature, and takes several hosts at once. You can test every SSH host in your config together and save servers to test again.
+- The page is laid out like the CVE Checker: filter metrics, a component list showing where each copy came from (macOS, Homebrew, nvm, uv and so on), and a detail pane with the next step and fix. It points macOS's curl and OpenSSL to a ready Homebrew copy when one is installed.
+
 ## 0.25.32 — 2026-12-02
 
 - Homebrew updates target the installed formula even when a cask shares its name. If Homebrew has a receipt for a missing app, Upkeep shows the reinstall command.

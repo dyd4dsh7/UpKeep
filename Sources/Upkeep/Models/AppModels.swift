@@ -728,6 +728,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
     case history = "History"
     case duplicates = "Duplicates"
     case cveChecker = "CVE Checker"
+    case postQuantum = "Post-Quantum"
     case developerPackages = "Developer"
     case localModels = "AI Models"
 
@@ -774,6 +775,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .homebrewPackages: "terminal"
         case .macOSUpdates: "apple.logo"
         case .cveChecker: "shield.lefthalf.filled"
+        case .postQuantum: "lock.shield"
         case .history: "clock.arrow.circlepath"
         case .duplicates: "square.on.square"
         case .developerPackages: "curlybraces.square"
@@ -799,6 +801,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .homebrewPackages: "terminal.fill"
         case .macOSUpdates: "apple.logo"
         case .cveChecker: "shield.lefthalf.filled"
+        case .postQuantum: "lock.shield.fill"
         case .history: "clock.arrow.circlepath"
         case .duplicates: "square.on.square"
         case .developerPackages: "curlybraces.square.fill"

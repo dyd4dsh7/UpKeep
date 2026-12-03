@@ -333,6 +333,74 @@ Apps and updates with known advisories get a CVE badge that links to the results
 
 </details>
 
+### Post-Quantum Readiness
+
+**Post-Quantum** in the System sidebar checks whether software on this Mac uses
+NIST post-quantum key exchange (ML-KEM, FIPS 203), which CISA, the NSA and major
+technology companies urged everyone to adopt in December 2026. Traffic recorded
+today with classical key exchange could be decrypted once large quantum computers
+exist.
+
+| Component | Ready when |
+| --- | --- |
+| macOS networking and Safari | macOS 26 or later, without Apple's `AllowPQTLSFallback` workaround |
+| Chrome, Edge, Brave and Chromium | Based on Chromium 131 or later, with no policy turning it off |
+| Firefox | Version 132 or later, with no policy or `about:config` setting turning it off |
+| SSH client | It supports `mlkem768x25519-sha256` **and** your SSH config offers it first |
+| SSH hosts | Each `Host` block in `~/.ssh/config` that changes key exchange still offers ML-KEM first |
+| OpenSSL and curl | Built with OpenSSL 3.5 or later (or LibreSSL 4.3 or later) |
+| Node.js, Python and Ruby | Linked to OpenSSL 3.5 or later. Covers Homebrew, nvm, Volta, fnm, uv, pyenv, python.org, Conda and rbenv copies |
+| Go | 1.24 or later |
+| GnuPG | 2.5 or later, which can use Kyber (ML-KEM) encryption keys |
+| Electron apps | Built on Electron 35 or later, read from the app's bundled Electron Framework |
+| Caddy | 2.10 or later |
+| nginx | Built with OpenSSL 3.5 or later, and no `ssl_ecdh_curve` line in its Homebrew config that leaves ML-KEM out |
+| FileVault | On. AES-256 is already quantum-safe |
+| Database dumps | No `.sql`, `.sql.gz`, `.dump` or `.pgdump` files of 10 MB or more left unencrypted in your home folder |
+
+**Fixing what it finds:**
+
+- **Updates:** when Upkeep has an update that helps (a browser, or a Homebrew
+  formula such as `openssl@3`, which Homebrew's Python, Ruby and curl link to),
+  **Review Updates…** opens the usual update review, then checks again.
+- **SSH:** **Apply Fix…** adds the `KexAlgorithms` line to the top of
+  `~/.ssh/config` after you confirm. Upkeep saves a backup first, and **Undo**
+  restores it.
+- **macOS:** opens the macOS page or Software Update.
+- **FileVault:** opens Privacy & Security in System Settings.
+- **Database dumps:** lists each file with **Show in Finder**, so you can delete
+  or encrypt it.
+- **Everything else:** a command or setting to copy. When macOS's own curl or
+  OpenSSL can't be updated but a ready Homebrew copy is installed, Upkeep points
+  to that copy.
+
+**Test Server** (toolbar) checks whether a server actually uses post-quantum key
+exchange: HTTPS, SSH, and PostgreSQL, MySQL, SMTP and IMAP over STARTTLS. Each
+test reports what the server picks when a client offers ML-KEM first, and whether
+it accepts ML-KEM at all, with the TLS version, cipher and signature. Enter
+several hosts separated by spaces or commas, test every `Host` in
+`~/.ssh/config` at once, and save servers to test again later. SSH tests stop
+after key exchange: they never log in or save the host key. STARTTLS tests never
+log in or send a query. TLS tests need OpenSSL 3.5 or later from Homebrew.
+
+> [!NOTE]
+> macOS's default SSH policy (`/etc/ssh/crypto.conf`) offers classical
+> `ecdh-sha2-nistp256` before ML-KEM, so most servers never use post-quantum key
+> exchange. Upkeep can add a `KexAlgorithms` line to the top of
+> `~/.ssh/config` once you confirm, with a backup and Undo.
+
+The readiness check is local: Upkeep reads version output, preferences, app
+version files, `ssh -G` and `fdesetup status`, finds dumps with Spotlight (names
+and sizes only), and connects to nothing. Only Test Server connects, to the
+servers you name. A ready result means the software offers post-quantum key
+exchange; the server must support it too.
+
+Symmetric encryption and hashes (AES-256, ChaCha20-Poly1305, SHA-256, HMAC) are
+already quantum-safe. Signatures on certificates, SSH keys and code still use
+RSA, ECDSA or Ed25519; they can't be used to read recorded traffic, so moving to
+ML-DSA is a medium-term change. Source code, VPNs, and apps with their own TLS
+libraries are not checked.
+
 ### Apple Silicon migration
 
 Intel-only apps are flagged on Apple Silicon Macs. **Move to Apple Silicon** points
@@ -361,7 +429,7 @@ Shortcuts' **Open URL** action. Links never install or remove anything.
 | Link | Opens |
 | --- | --- |
 | `upkeep://updates` | Updates (also `upkeep://`) |
-| `upkeep://applications`, `homebrew`, `developer`, `models`, `macos`, `history`, `duplicates`, `cve`, `adoptable` | That section |
+| `upkeep://applications`, `homebrew`, `developer`, `models`, `macos`, `history`, `duplicates`, `cve`, `post-quantum`, `adoptable` | That section |
 | `upkeep://search?q=firefox` | Search results |
 | `upkeep://review` | Update review |
 | `upkeep://check` | Starts a full check |

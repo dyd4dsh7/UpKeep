@@ -74,6 +74,26 @@ file that is deleted once it is read, and is used only during a check;
 displayed results remain in memory for the app session, shared by the CVE Checker
 and list badges. Opening advisory links contacts OSV, NVD, or GitHub.
 
+Post-Quantum Readiness checks run when you open the page or choose **Check
+Again**. They read version output from local tools (`ssh`, `openssl`, `curl`, `node`,
+`python3`, `ruby`, `go`, `gpg`, including copies from version managers),
+installed browser versions, browser policies and Firefox's `prefs.js`, Apple's
+`com.apple.network.tls` preference, your effective SSH configuration
+(`ssh -G`, which connects to nothing), the Electron version inside installed
+apps, `caddy` and `nginx` version output and nginx's `ssl_ecdh_curve` lines,
+and `fdesetup status`. Spotlight (`mdfind`) looks for database dump files in
+your home folder; Upkeep reads only their names and sizes, never their
+contents. Nothing is sent off your Mac, and results stay in memory for the app
+session.
+
+**Test Server** connects only to the hosts you enter: `openssl s_client` for
+HTTPS, and for PostgreSQL, MySQL, SMTP and IMAP using STARTTLS without logging in
+or sending a query, or `ssh` for SSH, which stops after key exchange with every
+login method off and the host key neither checked nor saved. Each server gets up
+to two connections. Servers you save are kept in Upkeep's preferences on this
+Mac. **Apply Fix…** changes
+`~/.ssh/config` only after you confirm, and saves a backup beside it.
+
 Upkeep checks for its own updates at most every six hours while it is open, and
 whenever you choose **Check for Upkeep Updates…**. Each check asks
 `api.github.com` for this project's published releases; it sends no app, package,
