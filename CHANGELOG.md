@@ -4,6 +4,15 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.4 — 2026-12-12
+
+- **Diagnostics** lets you jump straight to the last completed scan, its warnings or its errors. You can search within the scan and remove the scan filter without losing your search.
+- **Operations** shows recent updates and lets you search their command logs with ⌘F. Use ⌘G and ⇧⌘G to move between matches.
+- **History** has a **Can Restore** filter. **Recovery Storage** lists backups by size and shows which copies are protected. Regular backups now have a 5 GiB storage target. Copies needed for interrupted or pending updates stay protected.
+- **Applications** can show Intel-only apps. On Apple silicon, you can find a native edition and verify that you installed it, even if its version number stayed the same.
+- Repeated checks reuse more cached results. Upkeep compresses large publisher responses, skips unchanged file writes and formats Sparkle release notes only for the selected update.
+- The app download is smaller, and redirects and retries release temporary downloads sooner.
+
 ## 0.27.3 — 2026-12-04
 
 - **Test Server** checks whether clients trust each certificate for the host name tested, and says why not: expired, a different host name, self-signed or from an unknown authority, or revoked. It also shows who issued the certificate and how many days are left before it expires.

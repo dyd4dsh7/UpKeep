@@ -145,6 +145,13 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.4", date: "12 December 2026", changes: [
+            "In Diagnostics, select the last scan, its warnings or its errors. You can search within the results.",
+            "Press ⌘F in an Operations command log to find a message, then ⌘G to go to the next match.",
+            "Filter History to items you can restore. Recovery Storage shows backup sizes and protected copies, with a 5 GiB target for regular backups.",
+            "Filter Applications to Intel-only apps and verify a move to a native Apple silicon edition.",
+            "Upkeep has a smaller download, reuses more results between checks and skips rewriting unchanged publisher feeds."
+        ]),
         UpkeepRelease(version: "0.27.3", date: "4 December 2026", changes: [
             "Test Server checks whether clients trust each certificate, and shows its issuer and days until it expires.",
             "Mail and database servers get certificate expiry, issuer and trust too.",
