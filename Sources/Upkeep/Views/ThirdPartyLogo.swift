@@ -28,17 +28,12 @@ enum ThirdPartyLogo {
         return image
     }
 
-    private static var installedIcons: [String: NSImage] = [:]
-
-    /// The icon of the first installed app among `paths`, read from the app
-    /// itself (as for any app in Upkeep's lists) rather than bundled.
-    static func installedAppIcon(atAnyOf paths: [String]) -> NSImage? {
+    nonisolated static func installedAppIcon(atAnyOf paths: [String],
+                                            identities: AppIconIdentityCache = AppIconIdentityCache(),
+                                            icons: AppIconCache = AppIconCache()) -> NSImage? {
         for path in paths {
-            if let icon = installedIcons[path] { return icon }
-            guard FileManager.default.fileExists(atPath: path) else { continue }
-            let icon = NSWorkspace.shared.icon(forFile: path)
-            installedIcons[path] = icon
-            return icon
+            let identity = identities.identity(for: URL(fileURLWithPath: path, isDirectory: true))
+            if identity.modifiedAt != nil { return icons.image(for: identity) }
         }
         return nil
     }

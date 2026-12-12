@@ -11,44 +11,67 @@ struct BatchUpdateSheet: View {
     /// Updates that can turn on post-quantum key exchange. All start selected.
     let isPostQuantumReview: Bool
 
+    private struct Entry: Identifiable {
+        let id: String
+        let index: Int
+        let opensExternalUpdater: Bool
+        let mayRequireAdministratorPassword: Bool
+    }
+
+    private let entries: [Entry]
+    private let groups: [UpdateRiskGroup: [Entry]]
+    @UpkeepState private var savedExpansion: Set<UpdateRiskGroup>?
+    private var selectedOnly: Bool { savedExpansion != nil }
+    private let recommendedIDs: Set<String>
     @StateObject private var state: BatchUpdateSheetState
 
     init(items: [BatchUpdateItem], isCVEReview: Bool = false, isPostQuantumReview: Bool = false) {
         self.items = items
         self.isCVEReview = isCVEReview
         self.isPostQuantumReview = isPostQuantumReview
-        let initial = BatchUpdateSheetState(items: items)
-        if isCVEReview || isPostQuantumReview {
-            initial.selectedIDs = Set(items.map(\.id))
-            initial.expandedGroups = Set(items.map(\.riskGroup))
+        // Risk classification parses versions. Do it once per input list,
+        // independent of selection, group expansion and progress changes.
+        let entries = items.enumerated().map { index, item in
+            Entry(id: item.id, index: index, opensExternalUpdater: item.opensExternalUpdater,
+                  mayRequireAdministratorPassword: item.mayRequireAdministratorPassword)
         }
-        _state = StateObject(wrappedValue: initial)
+        let groups = Dictionary(grouping: entries) { items[$0.index].riskGroup }
+        let recommended = Set((groups[.automatic] ?? []).lazy.map(\.id))
+        self.entries = entries
+        self.groups = groups
+        self.recommendedIDs = recommended
+        _state = StateObject(wrappedValue: BatchUpdateSheetState(
+            selectedIDs: isCVEReview || isPostQuantumReview ? Set(entries.lazy.map(\.id)) : recommended,
+            expandedGroups: isCVEReview || isPostQuantumReview ? Set(groups.keys) : [.automatic, .manual, .major]
+        ))
     }
 
     var body: some View {
+        let selected = state.summary == nil ? selectedEntries : []
+        let running = store.runningAppsForBatch(selected.lazy.map { items[$0.index] }, matching: store.isRunningForDisplay)
         VStack(spacing: 0) {
-            header
+            header(count: selected.count)
             Divider()
             Group {
                 if let summary = state.summary {
                     resultsView(summary)
                         .upkeepStateTransition()
                 } else {
-                    reviewView
+                    reviewView(selected: selected, running: running)
                         .disabled(state.isRunning)
                         .upkeepStateTransition()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .upkeepAnimated(for: state.summary != nil, animation: UpkeepMotion.quick)
-            footer
+            footer(selected: selected, running: running)
         }
         .frame(minWidth: 680, idealWidth: 800, minHeight: 420, idealHeight: 560)
         .upkeepWorkspaceAppearance()
         .interactiveDismissDisabled(state.isRunning)
     }
 
-    private var header: some View {
+    private func header(count: Int) -> some View {
         HStack(spacing: 16) {
             WorkspaceGlyph(systemImage: headerIcon, size: 44, color: headerColor)
             VStack(alignment: .leading, spacing: 4) {
@@ -64,13 +87,13 @@ struct BatchUpdateSheet: View {
                     .help(headerSubtitle)
             }
             Spacer(minLength: 10)
-            headerCount
-                .frame(width: 140, alignment: .trailing)
+            headerCount(count)
+                .frame(width: state.isRunning ? 140 : nil, alignment: .trailing)
         }
         .padding(20)
     }
 
-    private var headerCount: some View {
+    private func headerCount(_ count: Int) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
             if state.isRunning {
                 if let progress = store.batchUpdateProgress, progress.total > 0 {
@@ -86,24 +109,26 @@ struct BatchUpdateSheet: View {
                         .accessibilityLabel("Preparing updates")
                 }
             } else if state.summary == nil {
-                Text(selectedItems.count, format: .number)
-                    .font(.title2.weight(.semibold).monospacedDigit())
+                Label("\(count) of \(items.count) selected", systemImage: count > 0 ? "checkmark.circle.fill" : "circle")
+                    .font(.callout.weight(.medium).monospacedDigit())
+                    .foregroundStyle(count > 0 ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(count > 0 ? 0.1 : 0), in: Capsule())
+                    .fixedSize()
                     .contentTransition(.numericText())
-                    .upkeepAnimated(for: selectedItems.count, animation: UpkeepMotion.quick)
-                Text("of \(visibleItems.count) selected")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .upkeepAnimated(for: count, animation: UpkeepMotion.quick)
             }
         }
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder private var reviewView: some View {
-        if visibleItems.isEmpty {
+    @ViewBuilder private func reviewView(selected: [Entry], running: [InstalledApp]) -> some View {
+        if items.isEmpty {
             WorkspaceEmptyState("Nothing to review", systemImage: "checkmark.circle",
                                 description: Text(emptyReviewDetail))
         } else {
-            populatedReviewView
+            populatedReviewView(selected: selected, running: running)
         }
     }
 
@@ -114,7 +139,7 @@ struct BatchUpdateSheet: View {
         return "These updates finished, were skipped, or changed since the list loaded. Close this review and check the Updates list again."
     }
 
-    private var populatedReviewView: some View {
+    private func populatedReviewView(selected: [Entry], running: [InstalledApp]) -> some View {
         VStack(spacing: 0) {
             if isCVEReview {
                 Text("Available updates may not fix every advisory. Finish any external updates in their source app.")
@@ -124,31 +149,44 @@ struct BatchUpdateSheet: View {
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 14)
             }
             HStack(spacing: 14) {
-                if !isCVEReview, !isPostQuantumReview, !recommendedIDs.isEmpty {
+                if !selectedOnly, !isCVEReview, !isPostQuantumReview, !recommendedIDs.isEmpty {
                     Button("Select Recommended") { state.selectedIDs = recommendedIDs }
-                        .disabled(selectedIDs == recommendedIDs)
+                        .disabled(state.selectedIDs == recommendedIDs)
                 }
-                Button("Select All") { state.selectedIDs = Set(visibleItems.map(\.id)) }
-                    .disabled(selectedItems.count == visibleItems.count)
+                if !selectedOnly {
+                    Button("Select All") { state.selectedIDs = Set(entries.lazy.map(\.id)) }
+                        .disabled(selected.count == items.count)
+                }
                 Button("Deselect All") { state.selectedIDs = [] }
-                    .disabled(selectedItems.isEmpty)
+                    .disabled(selected.isEmpty)
                 Spacer()
+                Button(action: toggleFilter) {
+                    Label(selectedOnly ? "Show All Updates" : "Show Selected",
+                          systemImage: selectedOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }
+                .disabled(selected.isEmpty && !selectedOnly)
+                .accessibilityHint("Filter the list without changing which updates will run.")
             }
             // `.link` is always system blue; this keeps the sheet's green tint.
             .buttonStyle(TintedLinkButtonStyle())
             .padding(.horizontal, 20)
             .padding(.top, 12)
+            .onChange(of: selected.isEmpty) { _, empty in
+                if empty && selectedOnly { toggleFilter() }
+            }
 
-            if !selectedRunningApps.isEmpty {
-                Label(runningAppsNotice, systemImage: "power")
+            if !running.isEmpty {
+                Label(runningAppsNotice(running), systemImage: "power")
                     .font(.callout)
+                    .lineLimit(2)
+                    .help(running.map(\.name).formatted())
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
                     .padding(.top, 9)
             }
 
-            if selectedItems.contains(where: \.mayRequireAdministratorPassword) {
+            if selected.contains(where: \.mayRequireAdministratorPassword) {
                 Label(
                     "Selected Homebrew casks may open Terminal and request your administrator password.",
                     systemImage: "lock.shield.fill"
@@ -161,34 +199,47 @@ struct BatchUpdateSheet: View {
             }
 
             ScrollView {
-                VStack(spacing: 11) {
-                    ForEach(visibleRiskGroups) { group in
-                        let groupItems = visibleItems.filter { $0.riskGroup == group }
-                        if !groupItems.isEmpty {
-                            reviewGroup(group, items: groupItems)
+                LazyVStack(spacing: 11) {
+                    ForEach(UpdateRiskGroup.allCases) { group in
+                        if let groupItems = groups[group] {
+                            let visible = selectedOnly ? groupItems.filter { state.selectedIDs.contains($0.id) } : groupItems
+                            if !visible.isEmpty {
+                                reviewGroup(group, entries: visible)
+                            }
                         }
                     }
                 }
                 .padding(20)
             }
+            .id(selectedOnly)
             .upkeepAnimated(for: state.expandedGroups)
         }
     }
 
-    private func reviewGroup(_ group: UpdateRiskGroup, items: [BatchUpdateItem]) -> some View {
+    private func toggleFilter() {
+        if let savedExpansion {
+            state.expandedGroups = savedExpansion
+            self.savedExpansion = nil
+        } else {
+            savedExpansion = state.expandedGroups
+            state.expandedGroups = Set(groups.keys)
+        }
+    }
+
+    private func reviewGroup(_ group: UpdateRiskGroup, entries: [Entry]) -> some View {
         let expanded = state.expandedGroups.contains(group)
-        return VStack(alignment: .leading, spacing: 0) {
+        let count = selectedOnly ? entries.count : entries.count { state.selectedIDs.contains($0.id) }
+        return LazyVStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                // Mixed state when only some of the group is selected.
-                Toggle(sources: items.map(selectionBinding(for:)), isOn: \.self) { EmptyView() }
+                Toggle(sources: groupBindings(entries, selectedCount: count), isOn: \.self) { EmptyView() }
                     .labelsHidden()
                     .toggleStyle(.checkbox)
                     .fixedSize()
                     .accessibilityLabel("Select all \(group.title)")
                 BatchGroupHeader(
                     group: group,
-                    itemCount: items.count,
-                    selectedCount: items.count { state.selectedIDs.contains($0.id) },
+                    itemCount: entries.count,
+                    selectedCount: count,
                     isExpanded: expanded
                 ) {
                     if expanded {
@@ -202,10 +253,11 @@ struct BatchUpdateSheet: View {
                 Text(groupDetail(group))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .padding(.leading, 26)
                     .padding(.bottom, 10)
-                ForEach(items) { item in
+                ForEach(entries) { entry in
                     Divider()
-                    BatchReviewRow(item: item, isSelected: selectionBinding(for: item))
+                    BatchReviewRow(item: items[entry.index], isSelected: selectionBinding(for: entry.id))
                 }
             }
         }
@@ -239,17 +291,18 @@ struct BatchUpdateSheet: View {
         title: String,
         in summary: BatchUpdateSummary
     ) -> some View {
-        let results = summary.results.filter { $0.outcome == outcome }
-        if !results.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
+        let indices = summary.indices(for: outcome)
+        if !indices.isEmpty {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: resultIcon(outcome))
                         .foregroundStyle(resultColor(outcome))
                         .accessibilityHidden(true)
-                    WorkspaceSectionLabel(title: title, count: results.count)
+                    WorkspaceSectionLabel(title: title, count: indices.count)
                 }
                 .padding(.vertical, 9)
-                ForEach(results) { result in
+                ForEach(indices, id: \.self) { index in
+                    let result = summary.results[index]
                     Divider()
                     VStack(alignment: .leading, spacing: 4) {
                         Text(result.item.name).font(.callout.weight(.semibold))
@@ -269,8 +322,17 @@ struct BatchUpdateSheet: View {
         }
     }
 
-    private var footer: some View {
+    private func footer(selected: [Entry], running: [InstalledApp]) -> some View {
         WorkspaceDialogFooter {
+            if state.summary == nil && !state.isRunning {
+                let external = selected.count(where: \.opensExternalUpdater)
+                if external > 0 {
+                    Label(WorkspaceSummary.count(external, "update opens another app", "updates open another app"),
+                          systemImage: "arrow.up.right.square")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Spacer()
             if state.summary != nil {
                 Button("Done") { dismiss() }
@@ -288,16 +350,17 @@ struct BatchUpdateSheet: View {
             } else {
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(batchButtonTitle, action: submit)
+                let title = running.isEmpty ? "Update \(selected.count)" : "Quit Apps and Update \(selected.count)"
+                Button(selected.isEmpty ? "Update Selected" : title, action: submit)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selectedItems.isEmpty || state.isRunning)
+                    .disabled(selected.isEmpty || state.isRunning)
             }
         }
     }
 
     private func submit() {
-        let selected = selectedItems
+        let selected = selectedEntries.map { items[$0.index] }
         guard !selected.isEmpty, !state.isRunning else { return }
         state.isRunning = true
         Task {
@@ -308,26 +371,30 @@ struct BatchUpdateSheet: View {
         }
     }
 
-    private func selectionBinding(for item: BatchUpdateItem) -> Binding<Bool> {
-        Binding(
-            get: { state.selectedIDs.contains(item.id) },
-            set: { selected in
-                if selected { state.selectedIDs.insert(item.id) }
-                else { state.selectedIDs.remove(item.id) }
+    // A native mixed checkbox needs only one source per distinct value.
+    // Only the source changing value writes the entire group in one operation.
+    private func groupBindings(_ entries: [Entry], selectedCount: Int) -> [Binding<Bool>] {
+        let mixed = selectedCount > 0 && selectedCount < entries.count
+        let values = mixed ? [false, true] : [selectedCount > 0]
+        return values.map { value in
+            Binding(get: { value }, set: { [state] selected in
+                guard selected != value else { return }
+                let ids = entries.lazy.map(\.id)
+                if selected { state.selectedIDs.formUnion(ids) }
+                else { state.selectedIDs.subtract(ids) }
+            })
+        }
+    }
+
+    private func selectionBinding(for id: String) -> Binding<Bool> {
+        return Binding(
+            get: { [state] in state.selectedIDs.contains(id) },
+            set: { [state] selected in
+                if selected { state.selectedIDs.insert(id) }
+                else { state.selectedIDs.remove(id) }
             }
         )
     }
-
-    /// Every group the Updates header counts is reviewable here, in both modes,
-    /// so "N to review" never opens an empty or shorter sheet. Basic mode keeps
-    /// advanced groups collapsed and unselected, with a note.
-    private var visibleRiskGroups: [UpdateRiskGroup] { UpdateRiskGroup.allCases }
-
-    private var visibleItems: [BatchUpdateItem] { items }
-
-    private var selectedIDs: Set<String> { Set(selectedItems.map(\.id)) }
-
-    private var recommendedIDs: Set<String> { Set(visibleItems.filter(\.isRecommendedByDefault).map(\.id)) }
 
     private var isStopRequested: Bool { store.updateExecutionState.isBatchStopRequested }
 
@@ -336,22 +403,16 @@ struct BatchUpdateSheet: View {
         return group.detail + " Usually reviewed in Advanced mode."
     }
 
-    private var runningAppsNotice: String {
-        let names = selectedRunningApps.map(\.name).formatted()
-        let pronoun = selectedRunningApps.count == 1 ? "it" : "them"
+    private func runningAppsNotice(_ running: [InstalledApp]) -> String {
+        if running.count > 3 {
+            return "Upkeep will quit \(running.count) running apps before updating and reopen them afterwards."
+        }
+        let names = running.map(\.name).formatted()
+        let pronoun = running.count == 1 ? "it" : "them"
         return "Upkeep will quit \(names) before updating and reopen \(pronoun) afterwards."
     }
 
-    private var selectedItems: [BatchUpdateItem] { visibleItems.filter { state.selectedIDs.contains($0.id) } }
-
-    private var selectedRunningApps: [InstalledApp] {
-        store.runningAppsForBatch(selectedItems)
-    }
-
-    private var batchButtonTitle: String {
-        if !selectedRunningApps.isEmpty { return "Quit Apps and Update \(selectedItems.count)" }
-        return selectedItems.isEmpty ? "Update Selected" : "Update \(selectedItems.count)"
-    }
+    private var selectedEntries: [Entry] { entries.filter { state.selectedIDs.contains($0.id) } }
 
     private var headerTitle: String {
         if state.summary != nil { return "Update Results" }
@@ -362,19 +423,25 @@ struct BatchUpdateSheet: View {
 
     private var headerSubtitle: String {
         if let summary = state.summary {
-            return WorkspaceSummary.count(summary.results.count, "update reviewed", "updates reviewed")
+            guard !summary.results.isEmpty else { return "No updates ran." }
+            return [(summary.updatedCount, "updated"), (summary.failedCount, "failed"),
+                    (summary.openedCount, "opened externally"), (summary.notStartedCount, "not started")]
+                .compactMap { count, label in count > 0 ? "\(count) \(label)" : nil }
+                .joined(separator: " · ")
         }
         if state.isRunning {
             let current = store.batchUpdateProgress?.itemName ?? "Preparing selected updates…"
             return isStopRequested ? "Stopping after \(current)" : current
         }
-        return "Choose which updates to run."
+        if selectedOnly { return "Showing selected updates only. Uncheck an item to remove it." }
+        return "Select individual updates or an entire group."
     }
 
     private var headerIcon: String {
         if let summary = state.summary {
             if summary.results.isEmpty { return "clock.arrow.circlepath" }
             if summary.failedCount > 0 { return resultIcon(.failed) }
+            if summary.notStartedCount > 0 { return resultIcon(.notStarted) }
             return resultIcon(summary.openedCount > 0 ? .opened : .updated)
         }
         return state.isRunning ? "arrow.triangle.2.circlepath" : "checklist"
@@ -383,6 +450,7 @@ struct BatchUpdateSheet: View {
     private var headerColor: Color {
         guard let summary = state.summary, !summary.results.isEmpty else { return .accentColor }
         if summary.failedCount > 0 { return UpkeepColors.warning(in: colorScheme) }
+        if summary.notStartedCount > 0 { return resultColor(.notStarted) }
         return resultColor(summary.openedCount > 0 ? .opened : .updated)
     }
 
@@ -409,10 +477,11 @@ private final class BatchUpdateSheetState: ObservableObject {
     @Published var selectedIDs: Set<String>
     @Published var summary: BatchUpdateSummary?
     @Published var isRunning = false
-    @Published var expandedGroups: Set<UpdateRiskGroup> = [.automatic, .manual, .major]
+    @Published var expandedGroups: Set<UpdateRiskGroup>
 
-    init(items: [BatchUpdateItem]) {
-        selectedIDs = Set(items.filter(\.isRecommendedByDefault).map(\.id))
+    init(selectedIDs: Set<String>, expandedGroups: Set<UpdateRiskGroup>) {
+        self.selectedIDs = selectedIDs
+        self.expandedGroups = expandedGroups
     }
 }
 
@@ -463,7 +532,7 @@ private struct BatchGroupHeader: View {
             .contentShape(Rectangle())
             .padding(.vertical, 5)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         .accessibilityLabel("\(group.title), \(WorkspaceSummary.count(itemCount, "update", "updates"))"
             + (selectedCount > 0 ? ", \(selectedCount) selected" : ""))
         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
@@ -506,11 +575,14 @@ private struct BatchReviewRow: View {
             }
             Spacer()
             VersionTransitionView(current: item.currentVersion, latest: displayedVersion)
-            if item.opensExternalUpdater {
-                Image(systemName: "arrow.up.right.square")
-                    .foregroundStyle(.secondary)
-                    .help("Requires completion outside Upkeep")
-            }
+            Color.clear.frame(width: 16, height: 16)
+                .overlay {
+                    if item.opensExternalUpdater {
+                        Image(systemName: "arrow.up.right.square")
+                            .foregroundStyle(.secondary)
+                            .help("Requires completion outside Upkeep")
+                    }
+                }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 5)
@@ -524,9 +596,9 @@ private struct BatchReviewRow: View {
     private var isAppRunning: Bool {
         switch item {
         case let .application(update):
-            store.isRunning(update.app)
+            store.isRunningForDisplay(update.app)
         case let .homebrew(package):
-            package.kind == .cask && store.homebrewPackageApp(for: package).map { store.isRunning($0) } == true
+            package.kind == .cask && store.homebrewPackageApp(for: package).map { store.isRunningForDisplay($0) } == true
         case .developer, .model:
             false
         }
@@ -534,7 +606,7 @@ private struct BatchReviewRow: View {
 
     @ViewBuilder private var itemIcon: some View {
         switch item {
-        case let .application(update): AppIcon(url: update.app.url, size: 34)
+        case let .application(update): AppIcon(app: update.app, size: 34)
         case .homebrew: PackageSourceIcon(name: "homebrew", size: 34)
         case let .developer(package): PackageManagerIcon(manager: package.manager, size: 34)
         case let .model(model): LocalModelRuntimeIcon(runtime: model.runtime, size: 34)

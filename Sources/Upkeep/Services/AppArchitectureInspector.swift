@@ -49,11 +49,10 @@ enum AppArchitectureInspector {
     }
 
     static func architectures(in data: Data) -> [String] {
-        let bytes = Array(data)
         func word(_ offset: Int, littleEndian: Bool = false) -> UInt32? {
-            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
-            let indices = littleEndian ? Array((offset..<offset + 4).reversed()) : Array(offset..<offset + 4)
-            return indices.reduce(UInt32(0)) { ($0 << 8) | UInt32(bytes[$1]) }
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            let raw = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
+            return littleEndian ? UInt32(littleEndian: raw) : UInt32(bigEndian: raw)
         }
         func name(_ cpu: UInt32) -> String {
             switch cpu {
@@ -67,7 +66,7 @@ enum AppArchitectureInspector {
         switch magic {
         case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe:
             let is64 = magic == 0xfeedfacf || magic == 0xcffaedfe
-            guard bytes.count >= (is64 ? 32 : 28),
+            guard data.count >= (is64 ? 32 : 28),
                   let cpu = word(4, littleEndian: magic == 0xcefaedfe || magic == 0xcffaedfe)
             else { return [] }
             return [name(cpu)]
@@ -75,7 +74,7 @@ enum AppArchitectureInspector {
             let littleEndian = magic == 0xbebafeca || magic == 0xbfbafeca
             let stride = magic == 0xcafebabf || magic == 0xbfbafeca ? 32 : 20
             guard let count = word(4, littleEndian: littleEndian), count > 0, count <= 64,
-                  bytes.count >= 8 + Int(count) * stride else { return [] }
+                  data.count >= 8 + Int(count) * stride else { return [] }
             return (0..<Int(count)).compactMap { index in
                 word(8 + index * stride, littleEndian: littleEndian).map(name)
             }

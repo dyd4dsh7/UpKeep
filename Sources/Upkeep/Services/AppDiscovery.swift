@@ -11,13 +11,15 @@ enum AppDiscovery {
     /// Re-reads one application bundle without enumerating either Applications folder.
     static func discover(at url: URL) async -> InstalledApp? {
         await Task.detached(priority: .userInitiated) {
-            app(at: url, microsoftRegistrations: microsoftAutoUpdateRegistrations())
+            let registrations = microsoftAutoUpdateRegistrations()
+            return app(at: url, microsoftRegistrations: registrations, registeredPaths: Set(registrations.keys))
         }.value
     }
 
     private static func discoverSynchronously() -> [InstalledApp] {
         let fileManager = FileManager.default
         let microsoftRegistrations = microsoftAutoUpdateRegistrations()
+        let registeredPaths = Set(microsoftRegistrations.keys)
         let roots = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
@@ -29,13 +31,15 @@ enum AppDiscovery {
         for root in roots where fileManager.fileExists(atPath: root.path) {
             guard let enumerator = fileManager.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isApplicationKey, .isDirectoryKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
 
             for case let url as URL in enumerator where url.pathExtension.lowercased() == "app" {
                 guard seenPaths.insert(url.standardizedFileURL.path).inserted,
-                      let app = app(at: url, microsoftRegistrations: microsoftRegistrations)
+                      let app = autoreleasepool(invoking: {
+                          app(at: url, microsoftRegistrations: microsoftRegistrations, registeredPaths: registeredPaths)
+                      })
                 else { continue }
                 discovered.append(app)
             }
@@ -46,8 +50,11 @@ enum AppDiscovery {
         }
     }
 
-    private static func app(at url: URL, microsoftRegistrations: [String: MicrosoftAutoUpdateRegistration]) -> InstalledApp? {
-        if let wrapped = wrappedIOSApp(at: url) { return wrapped }
+    private static func app(
+        at url: URL,
+        microsoftRegistrations: [String: MicrosoftAutoUpdateRegistration],
+        registeredPaths: Set<String>
+    ) -> InstalledApp? {
         let infoURL = url.appendingPathComponent("Contents/Info.plist")
         guard let infoData = try? Data(contentsOf: infoURL, options: .mappedIfSafe),
               let info = try? PropertyListSerialization.propertyList(
@@ -55,7 +62,7 @@ enum AppDiscovery {
                 options: [],
                 format: nil
               ) as? [String: Any]
-        else { return nil }
+        else { return wrappedIOSApp(at: url) }
         let dates = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         let bundleIdentifier = info["CFBundleIdentifier"] as? String
         let name = displayName(info: info, fallback: url.deletingPathExtension().lastPathComponent)
@@ -76,7 +83,7 @@ enum AppDiscovery {
         let receiptURL = url.appendingPathComponent("Contents/_MASReceipt/receipt")
         let hasReceipt = FileManager.default.fileExists(atPath: receiptURL.path)
         let contentsURL = url.appendingPathComponent("Contents", isDirectory: true)
-        let hasUpdaterFramework = containsBuiltInUpdaterFramework(in: contentsURL)
+        let appPath = url.standardizedFileURL.path
         let mozillaUpdate = mozillaUpdateMetadata(
             bundleIdentifier: bundleIdentifier,
             installedVersion: shortVersion
@@ -86,20 +93,20 @@ enum AppDiscovery {
         let steamAppID = steamAppID(at: url)
         let management = updateManagement(
             bundleIdentifier: bundleIdentifier,
-            appPath: url.standardizedFileURL.path,
+            appPath: appPath,
             hasReceipt: hasReceipt,
-            receiptType: hasReceipt ? appStoreReceiptType(at: url) : nil,
+            receiptType: appStoreReceiptType(at: url),
             hasEmbeddedProvisioningProfile: FileManager.default.fileExists(
                 atPath: contentsURL.appendingPathComponent("embedded.provisionprofile").path
             ),
             hasSetappFramework: containsSetappFramework(in: contentsURL),
             isSteamLauncher: steamAppID != nil,
-            microsoftRegisteredPaths: Set(microsoftRegistrations.keys)
+            microsoftRegisteredPaths: registeredPaths
         )
         // Microsoft AutoUpdate records each app's ID and channel; its public
         // manifests give the newest build for that channel.
         let vendorUpdateProduct: VendorUpdateProduct? = management == .microsoftAutoUpdate
-            ? microsoftRegistrations[url.standardizedFileURL.path].map { .microsoftAutoUpdate($0) }
+            ? microsoftRegistrations[appPath].map { .microsoftAutoUpdate($0) }
             : VendorUpdateProduct.product(bundleIdentifier: bundleIdentifier)
         let managedStatus = managedUpdateStatus(
             management: management,
@@ -117,9 +124,9 @@ enum AppDiscovery {
             hasAppStoreReceipt: hasReceipt,
             updateManagement: management,
             hasBuiltInUpdater: feed != nil || electronUpdate.isConfigured
-                || hasUpdaterFramework || mozillaUpdate.channel != nil
+                || mozillaUpdate.channel != nil
                 || chromiumUpdateChannel != nil || braveUpdateChannel != nil
-                || vendorUpdateProduct != nil,
+                || vendorUpdateProduct != nil || containsBuiltInUpdaterFramework(in: contentsURL),
             mozillaUpdateProduct: mozillaUpdate.product,
             mozillaUpdateChannel: mozillaUpdate.channel,
             chromiumUpdateChannel: chromiumUpdateChannel,
@@ -201,19 +208,20 @@ enum AppDiscovery {
         bundleIdentifier: String?,
         appPath: String,
         hasReceipt: Bool,
-        receiptType: String?,
-        hasEmbeddedProvisioningProfile: Bool,
-        hasSetappFramework: Bool,
+        receiptType: @autoclosure () -> String?,
+        hasEmbeddedProvisioningProfile: @autoclosure () -> Bool,
+        hasSetappFramework: @autoclosure () -> Bool,
         isSteamLauncher: Bool = false,
         microsoftRegisteredPaths: Set<String>
     ) -> AppUpdateManagement {
         let identifier = bundleIdentifier?.lowercased() ?? ""
-        if identifier.contains("-setapp") || hasSetappFramework { return .setapp }
+        if identifier.contains("-setapp") || hasSetappFramework() { return .setapp }
 
         if hasReceipt {
+            let receiptType = receiptType()
             let normalizedReceiptType = receiptType?.lowercased() ?? ""
             if normalizedReceiptType.contains("sandbox")
-                || (receiptType == nil && hasEmbeddedProvisioningProfile) {
+                || (receiptType == nil && hasEmbeddedProvisioningProfile()) {
                 return .testFlight
             }
             return .appStore

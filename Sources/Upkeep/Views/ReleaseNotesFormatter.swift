@@ -5,22 +5,46 @@ import Foundation
 /// become bold lines, list items and table rows become bullets, and quotes get a bar,
 /// instead of showing raw `#`, `-`, `|`, and `>`.
 enum ReleaseNotesFormatter {
+    static let previewLines = 10
+
+    struct Rendered: Sendable {
+        let text: AttributedString
+        let hasMore: Bool
+    }
+
+    /// A publisher may include its entire history in a single feed item.
+    @concurrent
+    static func render(_ notes: String, preview: Bool) async -> Rendered {
+        let source = preview ? notes.prefix(4_096) : notes[...]
+        let rendered = format(String(source), lineLimit: preview ? previewLines + 1 : .max)
+        return Rendered(text: rendered.text, hasMore: rendered.hasMore || source.endIndex != notes.endIndex)
+    }
+
     static func attributedString(from notes: String) -> AttributedString {
+        format(notes, lineLimit: .max).text
+    }
+
+    private static func format(_ notes: String, lineLimit: Int) -> Rendered {
         // Split on Characters so a CRLF (as GitHub sends) is one line break, not two.
-        let rawLines = notes
-            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map(String.init)
-        var lines: [AttributedString] = []
+        let rawLines = notes.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        var result = AttributedString()
+        var pendingBreaks = 0
+        var lineCount = 0
         var previousWasBlank = true
-        // A line with nothing left to show (only images) is skipped.
         func append(_ line: AttributedString) {
             guard !line.characters.isEmpty else { return }
-            lines.append(line)
+            if pendingBreaks > 0 {
+                result += AttributedString(String(repeating: "\n", count: pendingBreaks))
+            }
+            result += line
+            pendingBreaks = 1
             previousWasBlank = false
+            lineCount += 1
         }
         var fence: String?
         var index = 0
-        while index < rawLines.count {
+        while index < rawLines.count, lineCount < lineLimit {
+            if Task.isCancelled { return Rendered(text: AttributedString(), hasMore: false) }
             let rawLine = rawLines[index]
             index += 1
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -28,8 +52,12 @@ enum ReleaseNotesFormatter {
                 if line.hasPrefix(open) {
                     fence = nil
                 } else {
-                    lines.append(code(rawLine))
-                    previousWasBlank = false
+                    if rawLine.isEmpty {
+                        pendingBreaks += 1
+                        previousWasBlank = false
+                    } else {
+                        append(code(String(rawLine)))
+                    }
                 }
                 continue
             }
@@ -38,33 +66,30 @@ enum ReleaseNotesFormatter {
                 continue
             }
             if line.isEmpty || isHorizontalRule(line) {
-                if !previousWasBlank { lines.append(AttributedString()) }
+                if !previousWasBlank { pendingBreaks += 1 }
                 previousWasBlank = true
                 continue
             }
-            if index < rawLines.count, isTableDelimiter(rawLines[index]), let header = tableCells(line) {
+            if line.contains("|"), index < rawLines.count, isTableDelimiter(rawLines[index]), let header = tableCells(line) {
                 index += 1
-                var rows: [[String]] = []
-                while index < rawLines.count,
+                let labels = header.map(inline)
+                let firstRow = index
+                while index < rawLines.count, lineCount < lineLimit,
                       let cells = tableCells(rawLines[index].trimmingCharacters(in: .whitespaces)) {
-                    rows.append(cells)
+                    if Task.isCancelled { return Rendered(text: AttributedString(), hasMore: false) }
+                    append(tableLine(labels: labels, row: cells))
                     index += 1
                 }
-                tableLines(header: header, rows: rows).forEach(append)
+                if index == firstRow {
+                    append(bold(joined(labels.filter { !$0.characters.isEmpty })))
+                }
             } else if let quote = quoteContent(line) {
                 append(quoteLine(depth: quote.depth, text: quote.text))
             } else {
-                append(blockLine(line, rawLine: rawLine))
+                append(blockLine(line, rawLine: String(rawLine)))
             }
         }
-        while lines.last?.characters.isEmpty == true { lines.removeLast() }
-
-        var result = AttributedString()
-        for (index, line) in lines.enumerated() {
-            if index > 0 { result += AttributedString("\n") }
-            result += line
-        }
-        return result
+        return Rendered(text: result, hasMore: lineCount >= lineLimit)
     }
 
     /// A heading, list item, or paragraph line.
@@ -119,7 +144,7 @@ enum ReleaseNotesFormatter {
     // MARK: Tables
 
     /// A GitHub table's delimiter row, such as `|---|:--:|`.
-    private static func isTableDelimiter(_ rawLine: String) -> Bool {
+    private static func isTableDelimiter(_ rawLine: Substring) -> Bool {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
         return line.contains("|")
             && line.wholeMatch(of: /\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?/) != nil
@@ -157,38 +182,30 @@ enum ReleaseNotesFormatter {
         return cells.map { $0.replacing(/[ \t]{2,}/, with: " ").trimmingCharacters(in: .whitespaces) }
     }
 
-    /// `Text` cannot lay out a grid, and aligned columns wrap badly in a narrow pane, so
-    /// each row becomes a bullet: the first cell in bold, then "Column: value" pairs.
-    private static func tableLines(header: [String], rows: [[String]]) -> [AttributedString] {
-        let separator = AttributedString(" · ")
-        func joined(_ parts: [AttributedString]) -> AttributedString {
-            var result = AttributedString()
-            for (index, part) in parts.enumerated() {
-                if index > 0 { result += separator }
-                result += part
+    private static func joined(_ parts: [AttributedString]) -> AttributedString {
+        var result = AttributedString()
+        for (index, part) in parts.enumerated() {
+            if index > 0 { result += AttributedString(" · ") }
+            result += part
+        }
+        return result
+    }
+
+    /// Each row becomes a bullet with the first cell in bold, then "Column: value" pairs.
+    private static func tableLine(labels: [AttributedString], row: [String]) -> AttributedString {
+        var parts: [AttributedString] = []
+        for (column, cell) in row.enumerated() {
+            let value = inline(cell)
+            guard !value.characters.isEmpty else { continue }
+            if column == 0 {
+                parts.append(bold(value))
+            } else if column < labels.count, !labels[column].characters.isEmpty {
+                parts.append(labels[column] + AttributedString(": ") + value)
+            } else {
+                parts.append(value)
             }
-            return result
         }
-        guard !rows.isEmpty else {
-            return [bold(joined(header.map(inline).filter { !$0.characters.isEmpty }))]
-        }
-        return rows.map { row in
-            var parts: [AttributedString] = []
-            for (column, cell) in row.enumerated() {
-                let value = inline(cell)
-                guard !value.characters.isEmpty else { continue }
-                let label = column < header.count ? inline(header[column]) : AttributedString()
-                if column == 0 {
-                    parts.append(bold(value))
-                } else if !label.characters.isEmpty {
-                    parts.append(label + AttributedString(": ") + value)
-                } else {
-                    parts.append(value)
-                }
-            }
-            // A row of only images has nothing left to show.
-            return parts.isEmpty ? AttributedString() : AttributedString("• ") + joined(parts)
-        }
+        return parts.isEmpty ? AttributedString() : AttributedString("• ") + joined(parts)
     }
 
     // MARK: Lines

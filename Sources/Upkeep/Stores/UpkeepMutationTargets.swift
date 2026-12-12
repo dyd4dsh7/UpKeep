@@ -117,7 +117,7 @@ extension UpkeepStore {
         case let .developerPackage(id):
             return developerPackage(forID: id).map { mutationTargets(for: .developer($0)) } ?? []
         case let .localModel(id):
-            return localModels.first { $0.id == id }.map { mutationTargets(for: .model($0)) } ?? [.model(id)]
+            return localModel(forID: id).map { mutationTargets(for: .model($0)) } ?? [.model(id)]
         case let .localModelRuntimeScan(runtime): return [.modelRuntime(runtime)]
         case .localModelScan: return Set(LocalModelRuntime.allCases.map(MutationTarget.modelRuntime))
         case .homebrewInventoryScan, .homebrewCatalogScan: return [.packageEnvironment("homebrew")]

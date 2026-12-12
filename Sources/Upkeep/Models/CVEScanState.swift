@@ -11,6 +11,19 @@ final class CVEScanState {
     /// the Homebrew index is downloaded once per client).
     nonisolated static let generalConcurrency = 4
 
+    struct Counts {
+        var checked = 0
+        var findings = 0
+        var incomplete = 0
+
+        mutating func include(_ result: CVEInventoryResult) {
+            if !result.advisories.isEmpty { findings += 1 }
+            guard result.supported else { return }
+            if result.failure == nil { checked += 1 } else { incomplete += 1 }
+        }
+    }
+    private(set) var counts = Counts()
+    private(set) var uncoveredCount = 0
     var filter: CVEResultFilter = .all
     var searchText = ""
     var requestedItemID: String?
@@ -18,8 +31,10 @@ final class CVEScanState {
     /// a check runs this grows in completion order; when it finishes it follows
     /// `inventory` order.
     private(set) var results: [CVEInventoryResult] = []
-    /// Latest known result per inventory ID. Previous results stay here until
-    /// a new check replaces them, so list badges do not flicker during a check.
+    /// Only this scan's results belong in the checker and its update review.
+    /// Other inventory screens can keep their badges while a refresh is pending.
+    private var previousResults: [String: CVEInventoryResult] = [:]
+    private(set) var orderGeneration: UInt64 = 0
     private(set) var resultsByID: [String: CVEInventoryResult] = [:]
     private(set) var inventory: [CVEInventoryItem] = []
     private(set) var checkedAt: Date?
@@ -40,17 +55,33 @@ final class CVEScanState {
         var reused: [CVEInventoryResult] = []
         var pending: [CVEInventoryItem] = []
         var seen = Set<String>()
+        var uncovered = 0
         for item in inventory {
-            if reuseFreshResults, seen.insert(item.id).inserted, let result = reusableResult(for: item, now: now) {
+            if item.target == nil {
+                // Unsupported items require neither a worker nor a network request.
+                uncovered += 1
+                reused.append(CVEInventoryResult(item: item, advisories: [], failure: nil))
+                resultDates[item.id] = now
+            } else if reuseFreshResults, seen.insert(item.id).inserted, let result = reusableResult(for: item, now: now) {
                 reused.append(result)
             } else {
                 pending.append(item)
             }
         }
         self.inventory = inventory
-        inventoryByID = Dictionary(inventory.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        inventoryByID = Dictionary(inventory.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         results = reused
-        for result in reused { resultsByID[result.id] = result }
+        uncoveredCount = uncovered
+        previousResults = [:]
+        if !resultsByID.isEmpty {
+            for item in pending {
+                if let old = resultsByID[item.id], !old.advisories.isEmpty,
+                   old.item.hasSameCheckIdentity(as: item) { previousResults[item.id] = old }
+            }
+        }
+        resultsByID = Dictionary(reused.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        counts = reused.reduce(into: Counts()) { $0.include($1) }
+        orderGeneration &+= 1
         checkedAt = now
         running = true
         task = Task { await run(inventory: inventory, pending: pending, client: client, startedAt: now) }
@@ -60,7 +91,9 @@ final class CVEScanState {
     func cancel() { task?.cancel() }
     func waitForCompletion() async { await task?.value }
 
-    func result(for id: String) -> CVEInventoryResult? { resultsByID[id] }
+    func result(for id: String) -> CVEInventoryResult? { resultsByID[id] ?? previousResults[id] }
+
+    var currentItem: CVEInventoryItem? { currentItemID.flatMap { inventoryByID[$0] } }
 
     /// True when `inventory` matches the last check and every result is a
     /// successful check younger than `freshnessInterval`.
@@ -84,7 +117,7 @@ final class CVEScanState {
     private func reusableResult(for item: CVEInventoryItem, now: Date) -> CVEInventoryResult? {
         guard let previous = resultsByID[item.id], previous.failure == nil,
               previous.item.hasSameCheckIdentity(as: item), isFreshResult(previous, now: now) else { return nil }
-        return CVEInventoryResult(item: item, advisories: previous.advisories, failure: nil)
+        return CVEInventoryResult(item: item, reusing: previous)
     }
 
     private enum Lane: CaseIterable {
@@ -116,7 +149,7 @@ final class CVEScanState {
             return nil
         }))
         var queues: [Lane: ArraySlice<CVEInventoryItem>] = [:]
-        for lane in Lane.allCases { queues[lane] = ArraySlice(pending.filter { Lane($0) == lane }) }
+        for item in pending { queues[Lane(item), default: []].append(item) }
         var active: [Lane: Int] = [:]
         await withTaskGroup(of: (Lane, CVEInventoryResult?).self) { group in
             while true {
@@ -145,6 +178,12 @@ final class CVEScanState {
                 checkingItemIDs.remove(result.id)
                 if currentItemID == result.id { currentItemID = checkingItemIDs.first }
                 results.append(result)
+                counts.include(result)
+                // Successful checks without findings keep the pending row's sort position.
+                if !result.advisories.isEmpty || result.failure != nil || resultsByID[result.id] != nil {
+                    orderGeneration &+= 1
+                }
+                previousResults.removeValue(forKey: result.id)
                 resultsByID[result.id] = result
                 resultDates[result.id] = startedAt
             }
@@ -166,10 +205,13 @@ final class CVEScanState {
         for item in inventory {
             guard let result = byID[item.id] else { continue }
             if emitted.insert(item.id).inserted { ordered.append(result) }
-            else { ordered.append(CVEInventoryResult(item: item, advisories: result.advisories, failure: result.failure)) }
+            else { ordered.append(CVEInventoryResult(item: item, reusing: result)) }
         }
         results = ordered
+        counts = ordered.reduce(into: Counts()) { $0.include($1) }
         resultsByID = byID
+        previousResults = [:]
+        orderGeneration &+= 1
         resultDates = resultDates.filter { byID[$0.key] != nil }
     }
 }

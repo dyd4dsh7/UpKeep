@@ -11,7 +11,7 @@ enum PublisherHTTPClient {
             maximumBytes: Int64(maximumBytes)
         )
         defer { try? FileManager.default.removeItem(at: result.bodyURL) }
-        return (try Data(contentsOf: result.bodyURL), result.response)
+        return (try Data(contentsOf: result.bodyURL, options: .mappedIfSafe), result.response)
     }
 
     static func data(
@@ -228,8 +228,8 @@ enum PublisherCurlTransport {
         let fileManager = FileManager.default
         let workspace = fileManager.temporaryDirectory
             .appendingPathComponent("Upkeep-Publisher-Curl-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: true)
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workspace.path)
+        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
         defer { try? fileManager.removeItem(at: workspace) }
 
         var request = initialRequest
@@ -254,6 +254,7 @@ enum PublisherCurlTransport {
                 guard redirectCount < maximumRedirects else {
                     throw URLError(.httpTooManyRedirects)
                 }
+                try fileManager.removeItem(at: hop.bodyURL)
                 request = redirected
                 continue
             }
@@ -304,8 +305,16 @@ enum PublisherCurlTransport {
         let bodyURL = workspace.appendingPathComponent("\(identifier).body")
         let requestBodyURL = workspace.appendingPathComponent("\(identifier).request")
         let requestHeadersURL = workspace.appendingPathComponent("\(identifier).request-headers")
-        if let body = request.httpBody { try body.write(to: requestBodyURL) }
         let requestHeaders = try validatedHeaderLines(for: request)
+        // A retry may start another large download before the workspace is removed.
+        var keepBody = false
+        defer {
+            if !keepBody { _ = unlink(bodyURL.path) }
+            _ = unlink(headerURL.path)
+            if request.httpBody != nil { _ = unlink(requestBodyURL.path) }
+            if !requestHeaders.isEmpty { _ = unlink(requestHeadersURL.path) }
+        }
+        if let body = request.httpBody { try body.write(to: requestBodyURL) }
         if !requestHeaders.isEmpty {
             try Data((requestHeaders.joined(separator: "\n") + "\n").utf8)
                 .write(to: requestHeadersURL, options: .atomic)
@@ -339,11 +348,14 @@ enum PublisherCurlTransport {
                 headerFields: try responseHeaders(at: headerURL)
               )
         else { throw PublisherHTTPClient.HTTPError.invalidResponse }
+        // curl may omit the output file entirely for a bodyless 304.
+        if statusCode == 304 { try Data().write(to: bodyURL) }
         let attributes = try FileManager.default.attributesOfItem(atPath: bodyURL.path)
         guard let size = attributes[.size] as? NSNumber, size.int64Value <= maximumBytes else {
             throw PublisherHTTPClient.HTTPError.responseTooLarge
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bodyURL.path)
+        keepBody = true
         return Result(bodyURL: bodyURL, response: response)
     }
 
@@ -373,6 +385,12 @@ enum PublisherCurlTransport {
             "--proto-redir", "=https",
             "--noproxy", "*",
         ]
+        // Release metadata is highly compressible. Opt in only on the API
+        // hop, never on installer downloads or redirects to another host.
+        if method == "GET", GitHubAPIAccess.isAPIRequest(request),
+           request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" {
+            arguments.append("--compressed")
+        }
         // `--request HEAD` makes curl wait for a body; `--head` does not.
         arguments += method == "HEAD" ? ["--head"] : ["--request", method]
         arguments += [
@@ -416,6 +434,7 @@ enum PublisherCurlTransport {
         try PublisherURLPolicy.validate(destination)
         var redirected = request
         redirected.url = destination
+        redirected.setValue(nil, forHTTPHeaderField: "If-None-Match")
         if response.statusCode == 303
             || ([301, 302].contains(response.statusCode) && request.httpMethod == "POST") {
             redirected.httpMethod = "GET"

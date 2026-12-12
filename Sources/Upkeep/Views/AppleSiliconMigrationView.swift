@@ -2,24 +2,32 @@ import AppKit
 import SwiftUI
 
 struct IntelAppBadge: View {
+    @Environment(\.upkeepItemRowSelected) private var isSelected
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        Label("Intel app", systemImage: "exclamationmark.triangle.fill")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.orange)
-            .fixedSize()
-            .help("This app has no Apple Silicon executable. Open its details to review migration options.")
+        ViewThatFits(in: .horizontal) {
+            Label("Intel", systemImage: "exclamationmark.triangle.fill")
+            Image(systemName: "exclamationmark.triangle.fill")
+        }
+        .font(.caption2.weight(.semibold))
+        .lineLimit(1)
+        .foregroundStyle(isSelected ? Color.primary : UpkeepColors.warning(in: scheme))
+        .accessibilityLabel("Intel-only app")
+        .help("This app is Intel-only. Open its details to review migration options.")
     }
 }
 
 struct AppleSiliconMigrationWarning: View {
+    @Environment(\.colorScheme) private var scheme
     let showGuide: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Intel app on an Apple Silicon Mac", systemImage: "exclamationmark.triangle.fill")
+            Label("Intel-only app", systemImage: "exclamationmark.triangle.fill")
                 .font(.headline)
-                .foregroundStyle(.orange)
-            Text("This installation has no native Apple Silicon executable. Check whether the developer offers an Apple Silicon or Universal edition.")
+                .foregroundStyle(UpkeepColors.warning(in: scheme))
+            Text("Check for an Apple Silicon or Universal edition that runs natively on this Mac.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Button("Move to Apple Silicon…", action: showGuide)
@@ -34,127 +42,145 @@ struct AppleSiliconMigrationView: View {
     @UpkeepStoreReference private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @StateObject private var state = AppleSiliconMigrationState()
+    @UpkeepState private var isChecking = false
+    @UpkeepState private var verification: AppleSiliconVerification?
+    @UpkeepState private var openingFailed = false
     let app: InstalledApp
 
-    private var source: AppleSiliconMigrationSource {
-        .resolve(app: app, homebrewToken: store.homebrewPackage(for: app)?.token)
-    }
-
     var body: some View {
+        let source = AppleSiliconMigrationSource.resolve(app: app, homebrewToken: store.homebrewPackage(for: app)?.token)
         VStack(spacing: 0) {
             WorkspaceSummary(title: "Move to Apple Silicon", detail: app.name, systemImage: "cpu") {
-                AppIcon(url: app.url, size: 38)
+                AppIcon(app: app, size: 38)
                     .accessibilityHidden(true)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    step("1. Find a native edition", text: sourceInstructions) {
-                        sourceButton
-                        if state.openingFailed {
+                VStack(alignment: .leading, spacing: 20) {
+                    step(1, "Find a native edition", text: sourceInstructions(source)) {
+                        sourceButton(source)
+                        if openingFailed {
                             Label("The source could not be opened. Try the developer’s website.", systemImage: "exclamationmark.triangle")
                                 .font(.callout)
                                 .foregroundStyle(UpkeepColors.warning(in: scheme))
                         }
                     }
-                    step("2. Install the replacement", text: installInstructions) {
+                    step(2, "Replace the Intel copy", text: installInstructions(source)) {
                         Text(app.url.path)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button("Show Installed App in Finder", systemImage: "folder") {
                             NSWorkspace.shared.activateFileViewerSelecting([app.url])
-                        }
-                    }
-                    step("3. Verify Apple Silicon support", text: "After installation, check the replacement app. Upkeep verifies its executable even when the version number stays the same.") {
-                        if let verification = state.verification {
-                            Label(verification.message, systemImage: verification == .native ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(verification == .native ? UpkeepPalette.accent(in: scheme) : UpkeepColors.warning(in: scheme))
-                                .font(.callout.weight(.medium))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityIdentifier("appleSiliconVerification")
                         }
                     }
                 }
                 .padding(UpkeepLayout.pageInset)
             }
+            .scrollBounceBehavior(.basedOnSize)
+
+            // Keep the result next to Verify even when the installation path wraps.
+            if let verification, !isChecking {
+                let tint = verification == .native ? Color.green : UpkeepColors.warning(in: scheme)
+                Label {
+                    Text(verification.message)
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: verification == .native ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(tint)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                .padding([.horizontal, .bottom], UpkeepLayout.pageInset)
+                .accessibilityIdentifier("appleSiliconVerification")
+            } else {
+                step(3, "Verify Apple Silicon support", text: "After installing, check the app here even if the version number hasn’t changed.") {
+                    EmptyView()
+                }
+                .padding([.horizontal, .bottom], UpkeepLayout.pageInset)
+            }
 
             WorkspaceDialogFooter {
-                Button(state.verification == .native ? "Done" : "Close") { dismiss() }
+                Button(verification == .native ? "Done" : "Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button {
-                    state.isChecking = true
-                    Task {
-                        state.verification = await store.verifyAppleSiliconMigration(app)
-                        state.isChecking = false
-                    }
-                } label: {
-                    WorkingActionLabel(isWorking: state.isChecking, idleTitle: "Verify Installed App", workingTitle: "Checking…")
+                Button { isChecking = true } label: {
+                    WorkingActionLabel(isWorking: isChecking, idleTitle: "Verify Installed App", workingTitle: "Checking…")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(state.isChecking)
+                .disabled(isChecking)
             }
         }
         .frame(width: 540, height: 500)
+        .task(id: isChecking) {
+            guard isChecking else { return }
+            let result = await store.verifyAppleSiliconMigration(app)
+            guard !Task.isCancelled else { return }
+            verification = result
+            isChecking = false
+        }
         .upkeepWorkspaceAppearance()
     }
 
-    private func step<Actions: View>(_ title: String, text: String, @ViewBuilder actions: () -> Actions) -> some View {
-        InspectorSection(title: title) {
-            VStack(alignment: .leading, spacing: 9) {
+    private func step<Actions: View>(_ number: Int, _ title: String, text: String, @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            let accent = UpkeepPalette.accent(in: scheme)
+            Text(String(number))
+                .font(.callout.weight(.bold))
+                .foregroundStyle(accent)
+                .frame(width: 24, height: 24)
+                .background(accent.opacity(0.12), in: Circle())
+            VStack(alignment: .leading, spacing: 7) {
+                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
                 Text(text).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 actions()
             }
+            .padding(.top, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private var sourceInstructions: String {
+    private func sourceInstructions(_ source: AppleSiliconMigrationSource) -> String {
         switch source {
         case .updateManager:
-            "Check \(app.updateManagement.rawValue) for an Apple Silicon or Universal edition. Availability depends on the developer; a normal update may still be Intel-only."
+            "Look for an Apple Silicon or Universal edition in \(app.updateManagement.rawValue). An update may still be Intel-only."
         case .homebrew:
-            "Review this Homebrew cask for Apple Silicon support. A current version number alone does not confirm that the installed app is native."
+            "Check the Homebrew cask for Apple Silicon support. A newer version may still be Intel-only."
         case .releases:
-            "Look for a macOS download marked Apple Silicon, ARM64, AArch64, or Universal in the developer’s releases. Upkeep has not verified that a native edition is available."
+            "Check the developer’s macOS releases for Apple Silicon, ARM64, AArch64 or Universal downloads."
         case .builtInUpdater:
-            "Open the app’s update menu or developer website and look for an Apple Silicon or Universal edition. Its updater may continue offering Intel builds."
+            "Check the app’s update menu or the developer’s website for an Apple Silicon or Universal edition."
         case .developerWebsite:
-            "Upkeep has no known download source for this app. Visit the developer’s official website and look for an Apple Silicon or Universal edition. If none is offered, migration is not available yet."
+            "Visit the developer’s official website. Only continue if an Apple Silicon or Universal edition is available."
         }
     }
 
-    private var installInstructions: String {
+    private func installInstructions(_ source: AppleSiliconMigrationSource) -> String {
         switch source {
         case .updateManager:
-            "Save your work and quit the app. Use \(app.updateManagement.rawValue) to install the native edition, keeping the same app location."
+            "Save your work and quit the app. Use \(app.updateManagement.rawValue) to install the native edition at the same location."
         case .homebrew:
-            "Save your work and quit the app. Use an Apple Silicon installation of Homebrew to reinstall this cask. Keep this app managed by Homebrew."
+            "Save your work and quit the app. Use Apple Silicon Homebrew to reinstall the cask at the same location."
         default:
-            "Save your work and quit the app. Follow the developer’s installation instructions to replace the Intel copy at the location below with the Apple Silicon or Universal edition."
+            "Save your work and quit the app. Follow the developer’s instructions to install the native edition at this location."
         }
     }
 
-    @ViewBuilder private var sourceButton: some View {
+    @ViewBuilder private func sourceButton(_ source: AppleSiliconMigrationSource) -> some View {
         switch source {
         case .updateManager:
             Button(app.updateManagement.actionTitle) { store.openUpdateManager(for: app) }
         case let .homebrew(url):
-            Button("Review Homebrew Cask") { state.openingFailed = !NSWorkspace.shared.open(url) }
+            Button("Review Homebrew Cask") { openingFailed = !NSWorkspace.shared.open(url) }
         case let .releases(url):
-            Button("Open Developer Releases") { state.openingFailed = !NSWorkspace.shared.open(url) }
+            Button("Open Developer Releases") { openingFailed = !NSWorkspace.shared.open(url) }
         case .builtInUpdater:
-            Button("Open App") { state.openingFailed = !NSWorkspace.shared.open(app.url) }
+            Button("Open App") { openingFailed = !NSWorkspace.shared.open(app.url) }
         case .developerWebsite:
             EmptyView()
         }
     }
-}
-
-@MainActor
-private final class AppleSiliconMigrationState: ObservableObject {
-    @Published var isChecking = false
-    @Published var verification: AppleSiliconVerification?
-    @Published var openingFailed = false
 }

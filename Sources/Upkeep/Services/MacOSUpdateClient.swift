@@ -1,7 +1,12 @@
 import AppKit
 import Foundation
 
-enum MacOSScanScope: Sendable { case updates, installers }
+enum MacOSScanScope: Sendable {
+    case updates, installers, all
+
+    var checksUpdates: Bool { self != .installers }
+    var checksInstallers: Bool { self != .updates }
+}
 
 struct MacOSUpdateClient: Sendable {
     struct Report: Sendable {
@@ -36,7 +41,7 @@ struct MacOSUpdateClient: Sendable {
     }
 
     func scan(scope: MacOSScanScope) async -> Report {
-        await scan(checkUpdates: scope == .updates, includeInstallers: scope == .installers, reuseRecentListings: false)
+        await scan(checkUpdates: scope.checksUpdates, includeInstallers: scope.checksInstallers, reuseRecentListings: false)
     }
 
     private func scan(checkUpdates: Bool, includeInstallers: Bool, reuseRecentListings: Bool) async -> Report {
@@ -232,7 +237,7 @@ private func shellValue(_ path: String, _ arguments: [String]) async -> String {
 }
 
 private func runCommand(_ executable: URL, _ arguments: [String]) async throws -> Data {
-    let result = try await CommandRunner.run(executable, arguments, timeout: 120)
+    let result = try await CommandRunner.run(executable, arguments, timeout: 120, mergeStandardError: true)
     guard result.status == 0 else {
         let message = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         throw MacOSUpdateError.commandFailed(message.isEmpty ? "Command exited with status \(result.status)." : message)

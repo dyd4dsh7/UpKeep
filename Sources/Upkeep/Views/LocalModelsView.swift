@@ -3,9 +3,12 @@ import SwiftUI
 struct LocalModelsView: View {
     @UpkeepStoreReference private var store
     @UpkeepState private var modelPendingUninstall: LocalLLMModel?
+    @UpkeepState private var largestFirst = false
+    @UpkeepState private var projection = ProjectionCache<InventorySnapshot<LocalLLMModel>, ListProjectionKey<Bool>>()
 
     var body: some View {
-        let models = sortedModels
+        let snapshot = modelSnapshot
+        let models = snapshot.items
         VStack(spacing: 0) {
             if models.isEmpty, store.isScanning || store.isWorking(.localModelScan) {
                 WorkspaceScanningState(title: "Checking local models…",
@@ -18,15 +21,26 @@ struct LocalModelsView: View {
                 )
                 .upkeepStateTransition()
             } else {
-                modelList(models)
+                modelList(snapshot)
                     .upkeepStateTransition()
             }
         }
-        .upkeepAnimated(for: models.map(\.id))
+        .upkeepAnimated(for: snapshot.ids)
+        .onChange(of: snapshot.ids, initial: true) { _, ids in
+            if store.needsReselection(store.selectedLocalModelID, in: ids), store.selectedLocalModelID != ids.first {
+                store.selectedLocalModelID = ids.first
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSummary(title: "Local AI Models",
-                detail: "\(WorkspaceSummary.count(models.count, "model", "models")) · \(WorkspaceSummary.count(models.count { $0.isOutdated && !store.isExcluded($0) }, "update", "updates")) available",
-                systemImage: "brain.head.profile")
+            WorkspaceSummary(title: "AI Models",
+                detail: "\(WorkspaceSummary.count(models.count, "model", "models")) · \(WorkspaceSummary.count(snapshot.updateCount, "update", "updates"))",
+                systemImage: "brain.head.profile") {
+                if models.count > 1 {
+                    Toggle("Largest First", isOn: $largestFirst)
+                        .toggleStyle(.button)
+                        .help("Sort by reported size, with unknown sizes last. Turn off to show updates first.")
+                }
+            }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -41,8 +55,8 @@ struct LocalModelsView: View {
         .localModelUninstallConfirmation($modelPendingUninstall)
     }
 
-    private func modelList(_ models: [LocalLLMModel]) -> some View {
-        List(models, selection: $store.navigation.selectedLocalModelID) { model in
+    private func modelList(_ snapshot: InventorySnapshot<LocalLLMModel>) -> some View {
+        List(snapshot.items, selection: $store.navigation.selectedLocalModelID) { model in
             LocalModelRow(
                 store: store,
                 model: model,
@@ -56,21 +70,22 @@ struct LocalModelsView: View {
             .tag(model.id)
         }
         .upkeepContentList()
-        .onAppear { ensureModelSelection(in: models) }
-        .onChange(of: models.map(\.id)) { _, _ in ensureModelSelection(in: models) }
-        .task(id: models.map(\.id)) { await store.loadDescriptions(for: models) }
+        .task(id: store.library.localModelGeneration) { await store.loadDescriptions(for: snapshot.items) }
     }
 
-    private var sortedModels: [LocalLLMModel] {
-        store.localModels.sorted { left, right in
-            if left.isOutdated != right.isOutdated { return left.isOutdated }
-            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+    private var modelSnapshot: InventorySnapshot<LocalLLMModel> {
+        let key = ListProjectionKey(generation: store.library.localModelGeneration,
+            exclusions: store.settings.exclusionCacheRevision, query: "", filter: largestFirst)
+        return projection.values(for: key, expiresAt: store.settings.nextExclusionExpiration) {
+            let models = store.localModels.sorted { left, right in
+                if key.filter, left.sizeBytes != right.sizeBytes {
+                    return (left.sizeBytes ?? -1) > (right.sizeBytes ?? -1)
+                }
+                if left.isOutdated != right.isOutdated { return left.isOutdated }
+                return left.name.localizedStandardCompare(right.name) == .orderedAscending
+            }
+            return InventorySnapshot(models) { $0.isOutdated && !store.isExcluded($0) }
         }
-    }
-
-    private func ensureModelSelection(in models: [LocalLLMModel]) {
-        guard store.needsReselection(store.selectedLocalModelID, in: models.map(\.id)) else { return }
-        store.selectedLocalModelID = models.first?.id
     }
 }
 
@@ -158,9 +173,7 @@ struct LocalModelDetail: View {
                                              latest: model.isOutdated ? model.latestRevision : nil)
                         InfoChip(text: model.runtime.rawValue)
                         if let variant = model.variant { InfoChip(text: variant) }
-                        if let size = model.sizeBytes {
-                            InfoChip(text: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                        }
+                        if let size = model.formattedSize { InfoChip(text: size) }
                         if let channel = model.prereleaseChannel { PrereleaseBadge(channel: channel, isChip: true) }
                     }
                 } content: {
@@ -174,7 +187,7 @@ struct LocalModelDetail: View {
                             GridRow { label("Runtime"); Text(model.runtime.rawValue) }
                             GridRow { label("Installed"); Text(model.installedRevision).monospacedDigit() }
                             GridRow { label("Latest"); Text(model.latestRevision).monospacedDigit() }
-                            if let size = model.sizeBytes { GridRow { label("Size"); Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) } }
+                            GridRow { label("Reported size"); Text(model.formattedSize ?? "Unknown") }
                             if let modified = model.modifiedAt { GridRow { label("Downloaded"); Text(modified.formatted(date: .abbreviated, time: .shortened)) } }
                             if let homepage = model.homepage { GridRow { label("Source"); Link(homepage.host() ?? "Open model page", destination: homepage) } }
                         }
@@ -306,14 +319,14 @@ private struct LocalModelUninstallConfirmation: ViewModifier {
     }
 
     private func message(for model: LocalLLMModel) -> String {
-        let size = model.sizeBytes.map { " This frees about \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file))." } ?? ""
+        let size = model.formattedSize.map { " (\($0))" } ?? ""
         switch model.runtime {
         case .ollama:
-            return "Ollama will remove \(model.name). Ollama must be running.\(size)"
+            return "Ollama will remove \(model.name)\(size). Shared layers stay on disk. Ollama must be running."
         case .lmStudio:
-            return "The \(model.variant ?? model.name) model file will be moved to the Trash.\(size)"
+            return "The \(model.variant ?? model.name) model file\(size) will move to the Trash. It uses space until the Trash is emptied."
         case .huggingFace:
-            return "The cached copy of \(model.name) will be moved to the Trash.\(size)"
+            return "The cached copy of \(model.name)\(size) will move to the Trash. It uses space until the Trash is emptied."
         }
     }
 }

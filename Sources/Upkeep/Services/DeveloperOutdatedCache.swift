@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 typealias DeveloperCommandResult = (data: Data, status: Int32)
@@ -16,8 +17,12 @@ actor DeveloperOutdatedCache {
     static let maximumAge: TimeInterval = 30 * 60
     static let maximumEntries = 64
 
+    // Bound the retained command output as well as the number of executables.
+    private static let maximumResultBytes = 4 * 1_024 * 1_024
+    private static let maximumFileBytes = 8 * 1_024 * 1_024
+
     private struct Entry: Codable {
-        let inventory: Data
+        let inventoryDigest: Data
         let outdated: Data
         let outdatedStatus: Int32
         let date: Date
@@ -52,10 +57,13 @@ actor DeveloperOutdatedCache {
         return entry
     }
 
-    private func store(_ key: String, inventory: Data, outdated: DeveloperCommandResult, at date: Date) {
+    private func store(_ key: String, digest: Data, outdated: DeveloperCommandResult, at date: Date) {
+        guard outdated.data.count <= Self.maximumResultBytes, !Task.isCancelled else { return }
         loadIfNeeded()
-        entries[key] = Entry(inventory: inventory, outdated: outdated.data, outdatedStatus: outdated.status, date: date)
-        persist(now: date)
+        entries[key] = Entry(inventoryDigest: digest, outdated: outdated.data,
+                             outdatedStatus: outdated.status, date: date)
+        trim(now: date)
+        persist()
     }
 
     func removeAll() {
@@ -67,19 +75,33 @@ actor DeveloperOutdatedCache {
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        guard let fileURL, let data = try? Data(contentsOf: fileURL),
+        guard let fileURL,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.intValue <= Self.maximumFileBytes,
+              let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
               let stored = try? JSONDecoder().decode([String: Entry].self, from: data) else { return }
-        let now = Date()
-        entries = stored.filter { isFresh($0.value, now: now) }
+        entries = stored
+        trim(now: Date())
     }
 
-    private func persist(now: Date) {
-        guard let fileURL else { return }
-        let kept = entries.filter { isFresh($0.value, now: now) }
-            .sorted { $0.value.date > $1.value.date }
-            .prefix(Self.maximumEntries)
-        entries = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
-        guard let data = try? JSONEncoder().encode(entries) else { return }
+    private func trim(now: Date) {
+        var bytes = 0
+        for (key, entry) in entries {
+            if !isFresh(entry, now: now) { entries[key] = nil }
+            else { bytes += entry.outdated.count }
+        }
+        guard entries.count > Self.maximumEntries || bytes > Self.maximumResultBytes else { return }
+        for (key, entry) in entries.sorted(by: { $0.value.date < $1.value.date }) {
+            entries[key] = nil
+            bytes -= entry.outdated.count
+            if entries.count <= Self.maximumEntries, bytes <= Self.maximumResultBytes { break }
+        }
+    }
+
+    private func persist() {
+        guard let fileURL, let data = try? JSONEncoder().encode(entries),
+              data.count <= Self.maximumFileBytes else { return }
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: fileURL, options: .atomic)
     }
@@ -96,19 +118,26 @@ actor DeveloperOutdatedCache {
         outdated runOutdated: @Sendable () async -> DeveloperCommandResult,
         isCacheable: @Sendable (_ inventory: DeveloperCommandResult, _ outdated: DeveloperCommandResult) -> Bool
     ) async -> (inventory: DeveloperCommandResult, outdated: DeveloperCommandResult, reused: Bool) {
+        let inventory: DeveloperCommandResult
+        let outdated: DeveloperCommandResult
+        let digest: Data
         if let cached = fresh(for: key, now: now()) {
-            let inventory = await runInventory()
-            if inventory.status == 0, inventory.data == cached.inventory {
+            inventory = await runInventory()
+            digest = Data(SHA256.hash(data: inventory.data))
+            if inventory.status == 0, isFresh(cached, now: now()), digest == cached.inventoryDigest {
                 return (inventory, (cached.outdated, cached.outdatedStatus), true)
             }
-            let outdated = await runOutdated()
-            if isCacheable(inventory, outdated) { store(key, inventory: inventory.data, outdated: outdated, at: now()) }
-            return (inventory, outdated, false)
+            outdated = await runOutdated()
+        } else {
+            async let inventoryCommand = runInventory()
+            async let outdatedCommand = runOutdated()
+            inventory = await inventoryCommand
+            digest = Data(SHA256.hash(data: inventory.data))
+            outdated = await outdatedCommand
         }
-        async let inventoryCommand = runInventory()
-        async let outdatedCommand = runOutdated()
-        let (inventory, outdated) = await (inventoryCommand, outdatedCommand)
-        if isCacheable(inventory, outdated) { store(key, inventory: inventory.data, outdated: outdated, at: now()) }
+        if inventory.status == 0, !Task.isCancelled, isCacheable(inventory, outdated) {
+            store(key, digest: digest, outdated: outdated, at: now())
+        }
         return (inventory, outdated, false)
     }
 }

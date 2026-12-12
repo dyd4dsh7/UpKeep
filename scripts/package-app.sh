@@ -48,17 +48,31 @@ cp "${PROJECT_DIR}/Support/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.
 cp "${PROJECT_DIR}/LICENSE" "${APP_DIR}/Contents/Resources/LICENSE"
 cp "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
 if [[ -d "${BIN_DIR}/Upkeep_Upkeep.bundle" ]]; then
-    ditto "${BIN_DIR}/Upkeep_Upkeep.bundle" "${APP_DIR}/Contents/Resources/Upkeep_Upkeep.bundle"
+    RESOURCE_BUNDLE="${APP_DIR}/Contents/Resources/Upkeep_Upkeep.bundle"
+    ditto "${BIN_DIR}/Upkeep_Upkeep.bundle" "${RESOURCE_BUNDLE}"
+    # Resize only the staged copies. Finder retains the full-resolution ICNS.
+    # The dynamic Dock art fits a 256pt Retina tile, manager logos at most 56pt.
+    RESOURCES="${RESOURCE_BUNDLE}/Contents/Resources"
+    [[ -d "${RESOURCES}" ]] || RESOURCES="${RESOURCE_BUNDLE}"
+    # The light 512px artwork already ships inside AppIcon.icns. Keep the
+    # SwiftPM fallback only in unpackaged builds.
+    rm -f "${RESOURCES}/AppIcon.png"
+    /usr/bin/sips -Z 512 "${RESOURCES}/AppIconDark.png" >/dev/null
+    # Keep the small Python logo intact. Re-encoding it with sips
+    # doubles its size. Recompress only the artwork that was resized.
+    LOGOS=("${RESOURCES}"/{bun,cargo,composer,nix,rubygems,sparkle}.png)
+    /usr/bin/sips -Z 128 "${LOGOS[@]}" >/dev/null
+    mkdir "${STAGING_DIR}/compressed"
+    xcrun pngcrush -q -d "${STAGING_DIR}/compressed" "${RESOURCES}/AppIconDark.png" "${LOGOS[@]}"
+    mv "${STAGING_DIR}/compressed/"*.png "${RESOURCES}/"
 fi
 chmod +x "${APP_DIR}/Contents/MacOS/Upkeep"
 
 if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
-    # Keep debug symbols beside the archive for crash symbolication, then
-    # strip them from the shipped binary (about 15 MB to 6 MB).
-    mkdir -p "${OUTPUT_DIR}"
-    rm -rf "${OUTPUT_DIR}/Upkeep.app.dSYM"
-    dsymutil "${APP_DIR}/Contents/MacOS/Upkeep" -o "${OUTPUT_DIR}/Upkeep.app.dSYM"
+    # Preserve the previous build's symbols until the new app passes signing.
+    dsymutil "${APP_DIR}/Contents/MacOS/Upkeep" -o "${STAGING_DIR}/Upkeep.app.dSYM"
     strip -x "${APP_DIR}/Contents/MacOS/Upkeep"
+    ditto -c -k --keepParent "${STAGING_DIR}/Upkeep.app.dSYM" "${STAGING_DIR}/Upkeep.app.dSYM.zip"
 fi
 
 xattr -cr "${APP_DIR}"
@@ -82,7 +96,12 @@ codesign --verify --deep --strict "${APP_DIR}"
 
 mkdir -p "${OUTPUT_DIR}"
 STAGED_ARCHIVE=${STAGING_DIR}/Upkeep.zip
-ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${STAGED_ARCHIVE}"
+archive_app() {
+    local level=6
+    if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then level=9; fi
+    ditto -c -k --zlibCompressionLevel "${level}" --sequesterRsrc --keepParent "${APP_DIR}" "${STAGED_ARCHIVE}"
+}
+archive_app
 
 if [[ "${CONFIGURATION}" == "release" ]]; then
     xcrun notarytool submit "${STAGED_ARCHIVE}" \
@@ -91,12 +110,13 @@ if [[ "${CONFIGURATION}" == "release" ]]; then
     xcrun stapler staple "${APP_DIR}"
     xcrun stapler validate "${APP_DIR}"
     rm -f "${STAGED_ARCHIVE}"
-    ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${STAGED_ARCHIVE}"
+    archive_app
     "${PROJECT_DIR}/scripts/validate-release.sh" "${APP_DIR}"
 fi
 
 mv -f "${STAGED_ARCHIVE}" "${ARCHIVE_PATH}"
 if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
+    mv -f "${STAGING_DIR}/Upkeep.app.dSYM.zip" "${OUTPUT_DIR}/Upkeep.app.dSYM.zip"
     (cd "${OUTPUT_DIR}" && shasum -a 256 Upkeep.zip > Upkeep.zip.sha256)
     # Installed copies of Upkeep only install updates signed with this key.
     UPDATE_KEY=${UPKEEP_UPDATE_SIGNING_KEY:-$HOME/.config/upkeep/update-signing.key}

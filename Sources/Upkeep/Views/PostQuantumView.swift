@@ -343,9 +343,8 @@ struct PostQuantumIcon: View {
 
     var body: some View {
         Group {
-            if finding.kind == .browser || finding.kind == .app, let path = finding.path,
-               FileManager.default.fileExists(atPath: path) {
-                AppIcon(url: URL(fileURLWithPath: path), size: size)
+            if finding.kind == .browser || finding.kind == .app, let path = finding.path {
+                AppIcon(url: URL(fileURLWithPath: path, isDirectory: true), size: size, fallback: symbol)
             } else if let logo {
                 PackageSourceIcon(name: logo, size: size)
             } else {
@@ -565,8 +564,7 @@ struct PostQuantumDetail: View {
         let home = NSHomeDirectory()
         let folder = url.deletingLastPathComponent().path
         return HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                .resizable().frame(width: 20, height: 20)
+            AppIcon(url: url, size: 20, fallback: "doc")
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(url.lastPathComponent).font(.callout).lineLimit(1).truncationMode(.middle)

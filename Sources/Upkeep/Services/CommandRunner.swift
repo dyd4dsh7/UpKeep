@@ -73,16 +73,19 @@ enum CommandRunner {
         return try? await networkProcessGate.withPermit(host: key, queueTimeout: .seconds(timeout)) { await operation() }
     }
 
+    /// For callers that only consume combined output, redirect stderr into the
+    /// stdout pipe at launch. This uses one reader and one bounded buffer.
     static func run(
         _ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
         directory: URL? = nil, timeout: TimeInterval = 120, maximumOutputBytes: Int = 16 * 1_024 * 1_024,
-        admissionKey: String? = nil, admissionTimeout: TimeInterval = 120
+        admissionKey: String? = nil, admissionTimeout: TimeInterval = 120, mergeStandardError: Bool = false
     ) async throws -> Result {
         do {
             let key = admissionKey ?? executableAdmissionKey(executable)
             return try await admissionGate(for: key).withPermit(host: key, queueTimeout: .seconds(admissionTimeout)) {
                 try await runAdmitted(executable, arguments, environment: environment, directory: directory,
-                                      timeout: timeout, maximumOutputBytes: maximumOutputBytes)
+                                      timeout: timeout, maximumOutputBytes: maximumOutputBytes,
+                                      mergeStandardError: mergeStandardError)
             }
         } catch is CancellationError { throw Failure.cancelled }
         catch SourceRequestGate.AdmissionFailure.timedOut { throw Failure.timedOut }
@@ -100,7 +103,7 @@ enum CommandRunner {
 
     private static func runAdmitted(
         _ executable: URL, _ arguments: [String], environment: [String: String]?,
-        directory: URL?, timeout: TimeInterval, maximumOutputBytes: Int
+        directory: URL?, timeout: TimeInterval, maximumOutputBytes: Int, mergeStandardError: Bool
     ) async throws -> Result {
         let control = Control()
         let log = OperationCommandLogContext.current
@@ -110,7 +113,8 @@ enum CommandRunner {
                 DispatchQueue.global(qos: .utility).async {
                     do {
                         continuation.resume(returning: try capture(executable, arguments, environment: environment,
-                            directory: directory, timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control, log: log))
+                            directory: directory, timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control,
+                            log: log, mergeStandardError: mergeStandardError))
                     } catch { continuation.resume(throwing: error) }
                 }
             }
@@ -120,22 +124,24 @@ enum CommandRunner {
     static func capture(
         _ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
         directory: URL? = nil, timeout: TimeInterval = 120, maximumOutputBytes: Int = 16 * 1_024 * 1_024,
-        cancellation: Cancellation? = nil
+        cancellation: Cancellation? = nil, mergeStandardError: Bool = false
     ) throws -> Result {
         try capture(executable, arguments, environment: environment, directory: directory,
                     timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: cancellation?.control ?? Control(),
-                    log: OperationCommandLogContext.current)
+                    log: OperationCommandLogContext.current, mergeStandardError: mergeStandardError)
     }
 
     private static func capture(
         _ executable: URL, _ arguments: [String], environment: [String: String]?, directory: URL?,
-        timeout: TimeInterval, maximumOutputBytes: Int, control: Control, log: OperationCommandLog?
+        timeout: TimeInterval, maximumOutputBytes: Int, control: Control,
+        log: OperationCommandLog?, mergeStandardError: Bool
     ) throws -> Result {
         log?.append("Command: " + executable.lastPathComponent + " " + arguments.joined(separator: " "))
         do {
             do {
                 return try captureProcess(executable, arguments, environment: environment, directory: directory,
-                    timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control, log: log)
+                    timeout: timeout, maximumOutputBytes: maximumOutputBytes, control: control, log: log,
+                    mergeStandardError: mergeStandardError)
             } catch let error as NSError where executable.lastPathComponent == "pnpm"
                 && error.domain == NSPOSIXErrorDomain && error.code == Int(ENOEXEC) {
                 // pnpm's npm-installed fallback is intentionally shebangless.
@@ -143,7 +149,8 @@ enum CommandRunner {
                 log?.append("Retrying the pnpm launcher with /bin/sh.")
                 return try captureProcess(URL(fileURLWithPath: "/bin/sh"), [executable.path] + arguments,
                     environment: environment, directory: directory, timeout: timeout,
-                    maximumOutputBytes: maximumOutputBytes, control: control, log: log)
+                    maximumOutputBytes: maximumOutputBytes, control: control, log: log,
+                    mergeStandardError: mergeStandardError)
             }
         } catch {
             log?.append("Command failed: \(error.localizedDescription)")
@@ -153,15 +160,17 @@ enum CommandRunner {
 
     private static func captureProcess(
         _ executable: URL, _ arguments: [String], environment: [String: String]?, directory: URL?,
-        timeout: TimeInterval, maximumOutputBytes: Int, control: Control, log: OperationCommandLog?
+        timeout: TimeInterval, maximumOutputBytes: Int, control: Control,
+        log: OperationCommandLog?, mergeStandardError: Bool
     ) throws -> Result {
-        let process = Process(), stdout = Pipe(), stderr = Pipe()
+        let process = Process(), stdout = Pipe()
+        let stderr = mergeStandardError ? nil : Pipe()
         process.executableURL = executable
         process.arguments = arguments
         process.environment = commandEnvironment(environment ?? ProcessInfo.processInfo.environment)
         process.currentDirectoryURL = directory
         process.standardOutput = stdout
-        process.standardError = stderr
+        process.standardError = stderr ?? stdout
         // Event-driven wait: termination and stop requests wake the waiter
         // instead of polling `isRunning`.
         process.terminationHandler = { _ in control.markExited() }
@@ -169,13 +178,17 @@ enum CommandRunner {
         defer { control.finish() }
         let output = Output(limit: max(1, maximumOutputBytes))
         defer {
-            let result = output.result(status: process.terminationStatus)
-            log?.append("Exit status: \(result.status)")
-            log?.append(String(decoding: result.output.prefix(8_192), as: UTF8.self))
-            if result.output.count > 8_192 { log?.append("[Command output truncated]") }
+            if let log {
+                let result = output.result(status: process.terminationStatus)
+                log.append("Exit status: \(result.status)")
+                log.append(String(decoding: result.output.prefix(8_192), as: UTF8.self))
+                if result.output.count > 8_192 { log.append("[Command output truncated]") }
+            }
         }
         let readers = DispatchGroup()
-        for (handle, isError) in [(stdout.fileHandleForReading, false), (stderr.fileHandleForReading, true)] {
+        var streams = [(stdout.fileHandleForReading, false)]
+        if let stderr { streams.append((stderr.fileHandleForReading, true)) }
+        for (handle, isError) in streams {
             readers.enter()
             DispatchQueue.global(qos: .utility).async {
                 defer { readers.leave(); try? handle.close() }
@@ -207,7 +220,7 @@ enum CommandRunner {
             control.stop(.timedOut)
             control.finishTermination()
             try? stdout.fileHandleForReading.close()
-            try? stderr.fileHandleForReading.close()
+            try? stderr?.fileHandleForReading.close()
             throw Failure.timedOut
         }
         // Cancellation can arrive while waiting for descendants to close pipes.
@@ -305,19 +318,27 @@ enum CommandRunner {
     private final class Output: @unchecked Sendable {
         private let lock = NSLock()
         private let limit: Int
-        private var stdout = Data(), stderr = Data(), combined = Data()
+        private var stdout = Data(), stderr = Data()
+        // Single-stream commands can share the stream's storage with the merged result.
+        private var combined: Data?
         init(limit: Int) { self.limit = limit }
         func append(_ chunk: Data, isError: Bool) -> Bool {
             lock.withLock {
-                let remaining = limit - combined.count
+                let remaining = limit - stdout.count - stderr.count
                 let accepted = chunk.prefix(remaining)
+                if combined == nil, isError ? !stdout.isEmpty : !stderr.isEmpty {
+                    combined = isError ? stdout : stderr
+                }
+                combined?.append(accepted)
                 if isError { stderr.append(accepted) } else { stdout.append(accepted) }
-                combined.append(accepted)
                 return chunk.count <= remaining
             }
         }
         func result(status: Int32) -> Result {
-            lock.withLock { Result(stdout: stdout, stderr: stderr, output: combined, status: status) }
+            lock.withLock {
+                let output = combined ?? (stderr.isEmpty ? stdout : stderr)
+                return Result(stdout: stdout, stderr: stderr, output: output, status: status)
+            }
         }
     }
 }

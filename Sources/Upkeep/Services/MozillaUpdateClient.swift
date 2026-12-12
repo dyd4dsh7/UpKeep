@@ -204,16 +204,7 @@ struct MozillaUpdateClient: Sendable {
         )!
         let releases: [BraveRelease]
         do {
-            let data = try await PublisherResponseCache.shared.data(
-                for: "github-brave_brave-browser",
-                maximumAge: 30 * 60
-            ) {
-                try await PublisherHTTPClient.data(
-                    from: url,
-                    accepting: "application/vnd.github+json"
-                )
-            }
-            releases = try JSONDecoder().decode([BraveRelease].self, from: data)
+            releases = try await GitHubClient.cachedReleases(at: url, key: "github-brave_brave-browser")
         } catch {
             releases = try await GitHubAtomClient.entries(
                 repository: "brave/brave-browser"
@@ -245,7 +236,7 @@ struct MozillaUpdateClient: Sendable {
         )
     }
 
-    struct BraveRelease: Decodable, Equatable {
+    struct BraveRelease: Codable, Equatable, Sendable {
         let tagName: String
         let name: String
         let prerelease: Bool?

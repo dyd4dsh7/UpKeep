@@ -116,7 +116,7 @@ struct UpkeepApp: App {
                     store.isShowingBatchReview = true
                 }
                 .keyboardShortcut("u", modifiers: [.command, .option])
-                .disabled(store.availableBatchUpdateItems.isEmpty)
+                .disabled(!store.updatePlan.hasBatchItems)
             }
         }
 

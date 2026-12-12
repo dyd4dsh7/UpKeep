@@ -81,11 +81,11 @@ extension UpkeepStore {
 
     var macOSCheckState: UpdateCheckState {
         guard settings.checkMacOS else { return .disabled }
-        if isScanning { return .checking }
+        if isScanning || isWorking(.macOSSourceScan) { return .checking }
         switch scanState.macOSStatus {
         case .none, .disabled: return .notChecked
         case .failed: return .failed
-        case .succeeded: return .complete
+        case .succeeded: return scanWarnings.contains { $0.source == .macOS } ? .partial : .complete
         }
     }
 }

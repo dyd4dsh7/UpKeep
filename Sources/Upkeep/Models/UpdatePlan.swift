@@ -80,16 +80,34 @@ struct UpdatePlan: Sendable {
     let developerUpdates: [DeveloperPackage]
     let modelUpdates: [LocalLLMModel]
 
-    var batchItems: [BatchUpdateItem] {
-        return applicationUpdates.map(BatchUpdateItem.application)
-            + unrepresentedHomebrewUpdates.map(BatchUpdateItem.homebrew)
-            + developerUpdates.map(BatchUpdateItem.developer)
-            + modelUpdates.filter { !$0.requiresHuggingFaceCLI }.map(BatchUpdateItem.model)
+    let unrepresentedHomebrewUpdates: [HomebrewPackage]
+
+    init(applicationUpdates: [AvailableUpdate], homebrewUpdates: [HomebrewPackage], macOSUpdates: [MacOSUpdate],
+         developerUpdates: [DeveloperPackage], modelUpdates: [LocalLLMModel]) {
+        self.applicationUpdates = applicationUpdates
+        self.homebrewUpdates = homebrewUpdates
+        self.macOSUpdates = macOSUpdates
+        self.developerUpdates = developerUpdates
+        self.modelUpdates = modelUpdates
+        // Deduplicate once for the badges, menu, list and batch review.
+        let tokens = Set(applicationUpdates.lazy.flatMap { $0.candidates.lazy.compactMap(\.homebrewToken) })
+        unrepresentedHomebrewUpdates = homebrewUpdates.filter { $0.kind != .cask || !tokens.contains($0.token) }
     }
 
-    var unrepresentedHomebrewUpdates: [HomebrewPackage] {
-        let tokens = Set(applicationUpdates.flatMap { $0.candidates.compactMap(\.homebrewToken) })
-        return homebrewUpdates.filter { $0.kind != .cask || !tokens.contains($0.token) }
+    var hasBatchItems: Bool {
+        !applicationUpdates.isEmpty || !unrepresentedHomebrewUpdates.isEmpty || !developerUpdates.isEmpty
+            || modelUpdates.contains { !$0.requiresHuggingFaceCLI }
+    }
+
+    var batchItems: [BatchUpdateItem] {
+        var items: [BatchUpdateItem] = []
+        items.reserveCapacity(applicationUpdates.count + unrepresentedHomebrewUpdates.count
+                              + developerUpdates.count + modelUpdates.count)
+        for app in applicationUpdates { items.append(.application(app)) }
+        for package in unrepresentedHomebrewUpdates { items.append(.homebrew(package)) }
+        for package in developerUpdates { items.append(.developer(package)) }
+        for model in modelUpdates where !model.requiresHuggingFaceCLI { items.append(.model(model)) }
+        return items
     }
 
     var recommendedBatchItems: [BatchUpdateItem] {
@@ -97,13 +115,9 @@ struct UpdatePlan: Sendable {
     }
 
     var primaryUpdateCount: Int {
-        Self.primaryUpdateCount(
-            applicationUpdates: applicationUpdates,
-            homebrewUpdates: homebrewUpdates,
-            macOSUpdates: macOSUpdates,
-            developerUpdates: developerUpdates,
-            modelUpdates: modelUpdates
-        )
+        applicationUpdates.count + unrepresentedHomebrewUpdates.count
+            + macOSUpdates.count(where: { !$0.isFullInstaller })
+            + developerUpdates.count + modelUpdates.count
     }
 
     static func primaryUpdateCount(
@@ -113,15 +127,9 @@ struct UpdatePlan: Sendable {
         developerUpdates: [DeveloperPackage] = [],
         modelUpdates: [LocalLLMModel] = []
     ) -> Int {
-        let representedCaskTokens = Set(applicationUpdates.flatMap { $0.candidates.compactMap(\.homebrewToken) })
-        let homebrewCount = homebrewUpdates.count {
-            $0.kind != .cask || !representedCaskTokens.contains($0.token)
-        }
-        return applicationUpdates.count
-            + homebrewCount
-            + macOSUpdates.count(where: { !$0.isFullInstaller })
-            + developerUpdates.count
-            + modelUpdates.count
+        UpdatePlan(applicationUpdates: applicationUpdates, homebrewUpdates: homebrewUpdates,
+                   macOSUpdates: macOSUpdates, developerUpdates: developerUpdates,
+                   modelUpdates: modelUpdates).primaryUpdateCount
     }
 
     static func isMajorVersionChange(from current: String, to available: String) -> Bool {

@@ -108,21 +108,34 @@ groups you marked **Not a Duplicate** use macOS UserDefaults. History records of
 uninstalls include where the item was and where it went in the Trash, so it can be
 put back. Diagnostics, update history, and app backups are stored under
 `~/Library/Application Support/Upkeep/`. Diagnostics retain up to 2,000 entries;
-backups retain up to three per app and twenty in total. Installing an Upkeep update
-keeps the previous version in `Self Update Backup` in the same folder.
+regular backups have a 5 GiB storage target with up to three per app and twenty
+in total. Protected recovery copies can exceed these limits. Installing an Upkeep
+update keeps the previous version in `Self Update Backup` in the same folder.
 
-To make later checks faster, Upkeep caches some results in `~/Library/Caches/`:
-developer package names and versions (up to 30 minutes), macOS update and installer
-lists (up to six hours), Homebrew's public cask catalog, and publisher update
-feeds and release details from Sparkle, Electron update servers, GitHub, Mozilla, and other publisher release services (up to 30 minutes). Downloaded Upkeep
-updates are staged there until they are installed. macOS may clear these caches
-at any time; Upkeep rebuilds them on the next check.
+Upkeep caches results in `~/Library/Caches/` to speed up later checks. It reuses
+developer inventory fingerprints and outdated package results for up to 30 minutes,
+macOS update and installer lists for up to six hours, publisher feeds and release
+details for up to 30 minutes, and Docker's official image list for up to a day.
+Upkeep reuses a compressed copy of Homebrew's public cask names, versions,
+app names, update flags and descriptions for up to six hours.
+
+Upkeep can ask GitHub to confirm that an older cached release list is still current.
+Upkeep compresses large publisher responses when this saves at least 10% of
+their size. The cache targets 64 MiB. During cache writes, periodic cleanup
+removes responses older than seven days and makes room by removing the oldest
+responses first. These limits apply only to publisher responses. Downloaded Upkeep
+updates are staged separately until installation. macOS may clear caches at any time.
 
 Diagnostics redact common credential patterns, URL queries, and the home-directory
 prefix before storage/export. Redaction cannot guarantee that every sensitive
 value is removed. Review exported logs before sharing them. Exports include app
 and macOS versions and may include installed application names and source hosts.
 Nothing automatically uploads diagnostic exports to the project.
+
+The Operations window keeps up to 100 recent operations in memory for the
+current session. Each command log holds up to 32 KiB of output. Searching a log
+does not put the search term on the shared macOS Find pasteboard. Review any
+text you copy before sharing it, as automatic redaction can miss sensitive data.
 
 ## Automatic updates, uninstalls, and links
 

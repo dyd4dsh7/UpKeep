@@ -33,15 +33,23 @@ enum OperationID: Hashable, Sendable {
 final class UpkeepLibraryState: ObservableObject {
     private(set) var appGeneration: UInt64 = 0
     private(set) var adoptableGeneration: UInt64 = 0
+    private(set) var historyGeneration: UInt64 = 0
+    private(set) var localModelGeneration: UInt64 = 0
     private(set) var developerGeneration: UInt64 = 0
     private(set) var homebrewGeneration: UInt64 = 0
     private(set) var primaryUpdateGeneration: UInt64 = 0
+    private(set) var appUpdateGeneration: UInt64 = 0
+    /// App source detection depends on installed apps, casks and app updates.
+    /// Changes to models, macOS and developer packages leave these rows intact.
+    var applicationSourceGeneration: UInt64 {
+        appGeneration &+ homebrewGeneration &+ appUpdateGeneration
+    }
     // Stable legacy publisher; all sends remain inside this MainActor model.
     @ObservationIgnored nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     private(set) var generation: UInt64 = 0
     private func changed() { generation &+= 1 }
     var apps: [InstalledApp] = [] { willSet { objectWillChange.send() } didSet { appGeneration &+= 1; changed(); rebuildAppLookups() } }
-    var updates: [AvailableUpdate] = [] { willSet { objectWillChange.send() } didSet { primaryUpdateGeneration &+= 1; changed(); rebuildUpdateLookup() } }
+    var updates: [AvailableUpdate] = [] { willSet { objectWillChange.send() } didSet { appUpdateGeneration &+= 1; primaryUpdateGeneration &+= 1; changed(); rebuildUpdateLookup() } }
     var homebrewPackages: [HomebrewPackage] = [] { willSet { objectWillChange.send() } didSet { homebrewGeneration &+= 1; primaryUpdateGeneration &+= 1; changed(); rebuildHomebrewLookups() } }
     var homebrewServices: [HomebrewService] = [] { willSet { objectWillChange.send() } }
     var homebrewServicesCheckedAt: Date? { willSet { objectWillChange.send() } }
@@ -50,54 +58,114 @@ final class UpkeepLibraryState: ObservableObject {
     var isCheckingHomebrewServices = false { willSet { objectWillChange.send() } }
     var adoptableApps: [AdoptableApp] = [] { willSet { objectWillChange.send() } didSet { adoptableGeneration &+= 1; changed(); rebuildAdoptableLookups() } }
     var macOSUpdates: [MacOSUpdate] = [] { willSet { objectWillChange.send() } didSet { primaryUpdateGeneration &+= 1; changed() } }
-    var updateHistory: [UpdateRecord] = [] { willSet { objectWillChange.send() } didSet { changed() } }
+    var updateHistory: [UpdateRecord] = [] { willSet { objectWillChange.send() } didSet { historyGeneration &+= 1; changed() } }
     var developerPackages: [DeveloperPackage] = [] { willSet { objectWillChange.send() } didSet { developerGeneration &+= 1; primaryUpdateGeneration &+= 1; changed(); rebuildDeveloperPackageLookup() } }
     var installedDeveloperManagers: [DeveloperPackageManager] = [] { willSet { objectWillChange.send() } }
-    var localModels: [LocalLLMModel] = [] { willSet { objectWillChange.send() } didSet { primaryUpdateGeneration &+= 1; changed(); rebuildLocalModelLookup() } }
+    var localModels: [LocalLLMModel] = [] { willSet { objectWillChange.send() } didSet { localModelGeneration &+= 1; primaryUpdateGeneration &+= 1; changed(); rebuildLocalModelLookup() } }
 
-    private var appByID: [String: InstalledApp] = [:]
+    // Keep records in their inventory arrays. Each array's didSet rebuilds
+    // its indices synchronously, including after reordering or removal.
+    private var appIndexByID: [String: Int] = [:]
     private var appIndexByProductName: [String: Int] = [:]
     private var appNameVariants: [String: Set<String>] = [:]
-    private var updateByAppID: [String: AvailableUpdate] = [:]
-    private var homebrewPackageByID: [String: HomebrewPackage] = [:]
+    private var updateIndexByAppID: [String: Int] = [:]
+    private var homebrewIndexByID: [String: Int] = [:]
     private var caskIndexByProductName: [String: Int] = [:]
     private var homebrewNameVariants: [String: Set<String>] = [:]
-    private var adoptableAppByID: [String: AdoptableApp] = [:]
-    private var adoptableAppByAppID: [String: AdoptableApp] = [:]
-    private var developerPackageByID: [String: DeveloperPackage] = [:]
-    private var localModelByID: [String: LocalLLMModel] = [:]
+    private var adoptableIndexByID: [String: Int] = [:]
+    private var developerIndexByID: [String: Int] = [:]
+    private var localModelIndexByID: [String: Int] = [:]
+
+    /// Only publish changes. Each write rebuilds indexes and invalidates list projections.
+    func reconcileVerifiedApp(_ installed: InstalledApp) {
+        if let index = appIndexByID[installed.id], apps[index] != installed {
+            apps[index] = installed
+        }
+        if let index = updateIndexByAppID[installed.id] {
+            let update = updates[index]
+            let candidates = update.candidates.filter { $0.isNewer(than: installed) }
+            if candidates.isEmpty {
+                updates.remove(at: index)
+            } else if update.app != installed || candidates.count != update.candidates.count {
+                updates[index] = AvailableUpdate(app: installed, candidates: candidates)
+            }
+        }
+        if let index = adoptableIndexByID[installed.id], adoptableApps[index].app != installed {
+            let item = adoptableApps[index]
+            adoptableApps[index] = AdoptableApp(app: installed, caskToken: item.caskToken, caskVersion: item.caskVersion)
+        }
+    }
 
     func app(forID id: String) -> InstalledApp? {
-        appByID[id]
+        appIndexByID[id].map { apps[$0] }
     }
 
     func update(for appID: String) -> AvailableUpdate? {
-        updateByAppID[appID]
+        updateIndexByAppID[appID].map { updates[$0] }
     }
 
     func homebrewPackage(forID id: String) -> HomebrewPackage? {
-        homebrewPackageByID[id]
+        homebrewIndexByID[id].map { homebrewPackages[$0] }
     }
 
     func adoptableApp(forID id: String) -> AdoptableApp? {
-        adoptableAppByID[id]
+        adoptableIndexByID[id].map { adoptableApps[$0] }
     }
 
     func adoptableApp(forAppID id: String) -> AdoptableApp? {
-        adoptableAppByAppID[id]
+        // AdoptableApp uses the installed app's identifier.
+        adoptableApp(forID: id)
     }
 
     func developerPackage(forID id: String) -> DeveloperPackage? {
-        developerPackageByID[id]
+        developerIndexByID[id].map { developerPackages[$0] }
     }
 
     func localModel(forID id: String) -> LocalLLMModel? {
-        localModelByID[id]
+        localModelIndexByID[id].map { localModels[$0] }
+    }
+
+    /// Immutable references to the same indexes used by the app list. Searches can
+    /// resolve sources on a worker without touching observable state.
+    struct SourceLookup: Sendable {
+        let updates: [AvailableUpdate]
+        let updateIndices: [String: Int]
+        let appNames: [String: Set<String>]
+        let casks: [String: Int]
+
+        func sources(for app: InstalledApp) -> [UpdateSource] {
+            var detected = Set<UpdateSource>()
+            let update = updateIndices[app.id].map { updates[$0] }
+            if let update {
+                detected.formUnion(update.candidates.lazy.map(\.source))
+            }
+            if app.updateManagement == .appStore { detected.insert(.appStore) }
+            if app.updateManagement == .microsoftAutoUpdate, app.usesDeveloperUpdateService { detected.insert(.developer) }
+            if !casks.isEmpty {
+                let names = appNames[app.name] ?? homebrewProductNameVariants(app.name)
+                if names.contains(where: { casks[$0] != nil }) { detected.insert(.homebrew) }
+            }
+            if app.updateManagement == .direct {
+                if app.usesDeveloperUpdateService { detected.insert(.developer) }
+                if app.sparkleFeedURL != nil { detected.insert(.sparkle) }
+                if app.githubRepository != nil { detected.insert(.github) }
+            }
+            let preferredOrder: [UpdateSource] = [.appStore, .homebrew, .developer, .sparkle, .github]
+            let ordered = preferredOrder.filter(detected.contains)
+            guard let primary = update?.source else { return ordered }
+            return [primary] + ordered.filter { $0 != primary }
+        }
+    }
+
+    var sourceLookup: SourceLookup {
+        SourceLookup(updates: updates, updateIndices: updateIndexByAppID,
+                     appNames: appNameVariants, casks: caskIndexByProductName)
     }
 
     func homebrewPackage(forAppNamed name: String) -> HomebrewPackage? {
-        (appNameVariants[name] ?? Self.productNameVariants(name))
-            .compactMap { caskIndexByProductName[$0] }
+        guard !caskIndexByProductName.isEmpty else { return nil }
+        return (appNameVariants[name] ?? Self.productNameVariants(name))
+            .lazy.compactMap { self.caskIndexByProductName[$0] }
             .min()
             .map { homebrewPackages[$0] }
     }
@@ -106,13 +174,20 @@ final class UpkeepLibraryState: ObservableObject {
         (homebrewNameVariants[package.displayName] ?? Self.productNameVariants(package.displayName))
             .union(homebrewNameVariants[package.token] ?? Self.productNameVariants(package.token))
             .union(package.appMatchNames)
-            .compactMap { appIndexByProductName[$0] }
+            .lazy.compactMap { self.appIndexByProductName[$0] }
             .min()
             .map { apps[$0] }
     }
 
+    private static func firstIndices<Item>(in items: [Item], by id: (Item) -> String) -> [String: Int] {
+        var indices = [String: Int](minimumCapacity: items.count)
+        // Earlier entries win when discovery reports the same ID twice.
+        for index in items.indices.reversed() { indices[id(items[index])] = index }
+        return indices
+    }
+
     private func rebuildAppLookups() {
-        appByID = Dictionary(apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        appIndexByID = Self.firstIndices(in: apps, by: \.id)
         appIndexByProductName.removeAll(keepingCapacity: true)
         appNameVariants.removeAll(keepingCapacity: true)
         for (index, app) in apps.enumerated() {
@@ -125,14 +200,11 @@ final class UpkeepLibraryState: ObservableObject {
     }
 
     private func rebuildUpdateLookup() {
-        updateByAppID = Dictionary(updates.map { ($0.app.id, $0) }, uniquingKeysWith: { first, _ in first })
+        updateIndexByAppID = Self.firstIndices(in: updates, by: \.app.id)
     }
 
     private func rebuildHomebrewLookups() {
-        homebrewPackageByID = Dictionary(
-            homebrewPackages.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        homebrewIndexByID = Self.firstIndices(in: homebrewPackages, by: \.id)
         caskIndexByProductName.removeAll(keepingCapacity: true)
         // Retain only names in the current inventory, keeping memory bounded and
         // allowing lookups of external snapshots to fall back to normalization.
@@ -151,28 +223,15 @@ final class UpkeepLibraryState: ObservableObject {
     }
 
     private func rebuildAdoptableLookups() {
-        adoptableAppByID = Dictionary(
-            adoptableApps.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        adoptableAppByAppID = Dictionary(
-            adoptableApps.map { ($0.app.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        adoptableIndexByID = Self.firstIndices(in: adoptableApps, by: \.id)
     }
 
     private func rebuildDeveloperPackageLookup() {
-        developerPackageByID = Dictionary(
-            developerPackages.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        developerIndexByID = Self.firstIndices(in: developerPackages, by: \.id)
     }
 
     private func rebuildLocalModelLookup() {
-        localModelByID = Dictionary(
-            localModels.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        localModelIndexByID = Self.firstIndices(in: localModels, by: \.id)
     }
 
     private static func productNameVariants(_ value: String) -> Set<String> {
@@ -262,13 +321,13 @@ final class UpkeepUpdateExecutionState: ObservableObject {
     @ObservationIgnored nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     var activeOperations = Set<OperationID>() { willSet { objectWillChange.send() } }
     private(set) var activities: [OperationID: UpdateActivity] = [:] { willSet { objectWillChange.send() } }
+    static let recentLimit = 100
     private(set) var completedOperations: [CompletedOperation] = [] { willSet { objectWillChange.send() } }
     var batchUpdateProgress: BatchUpdateProgress? { willSet { objectWillChange.send() } }
     /// Checked between batch items; never interrupts an install in progress.
     var isBatchStopRequested = false { willSet { objectWillChange.send() } }
     var appManagementPermissionCheck: AppManagementPermissionCheck? { willSet { objectWillChange.send() } }
-    var runningBundleIdentifiers = Set<String>() { willSet { objectWillChange.send() } }
-    var runningApplicationPaths = Set<String>() { willSet { objectWillChange.send() } }
+    var runningApplications = RunningApplications(identifiers: [], paths: []) { willSet { objectWillChange.send() } }
     var externalUpdateVerifications: [String: ExternalUpdateVerification] = [:] { willSet { objectWillChange.send() } }
 
     func begin(_ operation: OperationID, targets: Set<MutationTarget>, phase: UpdatePhase,
@@ -277,28 +336,33 @@ final class UpkeepUpdateExecutionState: ObservableObject {
     }
 
     func setPhase(_ phase: UpdatePhase, for operation: OperationID) {
+        guard let current = activities[operation]?.phase, current != phase else { return }
         activities[operation]?.phase = phase
     }
 
     func recordVerification(_ result: OperationResult, for operation: OperationID,
                             commandError: String? = nil, verification: OperationVerificationDetail? = nil) {
-        activities[operation]?.result = result
-        activities[operation]?.commandError = commandError
-        activities[operation]?.verification = verification
+        guard var activity = activities[operation] else { return }
+        activity.result = result
+        activity.commandError = commandError
+        activity.verification = verification
+        activities[operation] = activity
     }
 
     /// Input has already passed command-log redaction. Bound the aggregate too,
     /// since an operation can execute multiple individually bounded commands.
     func appendRedactedCommandLog(_ text: String, for operation: OperationID) {
-        guard let previous = activities[operation]?.commandLog else { return }
-        let marker = "\n[Log output truncated]\n"
-        guard !previous.hasSuffix(marker) else { return }
-        let limit = 32_768
-        if previous.count + text.count <= limit {
-            activities[operation]?.commandLog = previous + text
+        guard !text.isEmpty, let previous = activities[operation]?.commandLog,
+              !previous.hasSuffix(OperationCommandLog.truncationMarker) else { return }
+        let limit = OperationCommandLog.limit
+        if previous.utf8.count + text.utf8.count <= limit {
+            activities[operation]?.commandLog = previous.isEmpty ? text : previous + text
         } else {
-            let prefix = String((previous + text).prefix(limit - marker.count))
-            activities[operation]?.commandLog = prefix + marker
+            let marker = OperationCommandLog.truncationMarker
+            let capacity = limit - marker.utf8.count
+            let prefix = OperationCommandLog.prefix(previous, maximumBytes: capacity)
+            let suffix = OperationCommandLog.prefix(text, maximumBytes: capacity - prefix.utf8.count)
+            activities[operation]?.commandLog = prefix + suffix + marker
         }
     }
 
@@ -308,7 +372,7 @@ final class UpkeepUpdateExecutionState: ObservableObject {
             startedAt: activity.startedAt, finishedAt: date, result: activity.result ?? .unverified,
             label: activity.label, commandError: activity.commandError, verification: activity.verification,
             commandLog: activity.commandLog), at: 0)
-        completedOperations = Array(completedOperations.prefix(100))
+        if completedOperations.count > Self.recentLimit { completedOperations.removeLast() }
     }
 
 }
@@ -329,8 +393,38 @@ struct ExternalUpdateVerification: Equatable, Sendable {
 final class UpkeepDiagnosticsState: ObservableObject {
     // Stable legacy publisher; all sends remain inside this MainActor model.
     @ObservationIgnored nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
-    var diagnosticEntries = DiagnosticsStore.shared.entries() { willSet { objectWillChange.send() } }
+    // The log store owns the history. Only retain a display copy while the
+    // diagnostics pane is open.
+    @ObservationIgnored var isVisible = false
+    @ObservationIgnored var displayedRevision: UInt64?
+    var lastScanOnly = false { willSet { objectWillChange.send() } }
+    private(set) var lastScan: DiagnosticScan?
+    var diagnosticEntries: [DiagnosticEntry] = [] {
+        willSet { objectWillChange.send() }
+        didSet { lastScan = DiagnosticScan(entries: diagnosticEntries) }
+    }
     var diagnosticsSearchText = "" { willSet { objectWillChange.send() } }
     var diagnosticsLevelFilter = DiagnosticLevelFilter.all { willSet { objectWillChange.send() } }
     var diagnosticsCategoryFilter: DiagnosticCategory? { willSet { objectWillChange.send() } }
+}
+
+/// Bounds refer to the newest-first display copy. A truncated log can lose
+/// the start of a scan, so never count unrelated activity as part of it.
+struct DiagnosticScan {
+    let range: ClosedRange<Int>
+    let warnings: Int
+    let errors: Int
+    let duration: String?
+
+    init?(entries: [DiagnosticEntry]) {
+        guard let end = entries.firstIndex(where: {
+            $0.category == .scan && $0.message == "Update scan completed"
+        }), let start = entries[(end + 1)...].firstIndex(where: {
+            $0.category == .scan && ($0.message == "Update scan started" || $0.message == "Update scan completed")
+        }), entries[start].message == "Update scan started" else { return nil }
+        range = end...start
+        warnings = entries[range].count { $0.level == .warning }
+        errors = entries[range].count { $0.level == .error }
+        duration = entries[end].metadata["Duration"]
+    }
 }

@@ -3,13 +3,14 @@ import SwiftUI
 struct PackageCleanupSheet: View {
     @UpkeepStoreReference private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     let targets: [PackageCleanupTarget]
     @Binding var result: PackageCleanupResult?
     @UpkeepState private var selectedID: String
     @UpkeepState private var estimate: PackageCleanupEstimate?
     @UpkeepState private var completed: PackageCleanupResult?
     @UpkeepState private var failure: String?
-    @UpkeepState private var isChecking = false
+    @UpkeepState private var checkTask: Task<Void, Never>?
     @UpkeepState private var isCleaning = false
     @UpkeepState private var showsConfirmation = false
 
@@ -20,13 +21,13 @@ struct PackageCleanupSheet: View {
     }
 
     private var target: PackageCleanupTarget? { targets.first { $0.id == selectedID } }
-    private var isBusy: Bool { isChecking || isCleaning }
+    private var isBusy: Bool { checkTask != nil || isCleaning }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            WorkspaceSummary(title: "Package Cleanup", detail: "Review unused files before removing them.", systemImage: "trash")
+            WorkspaceSummary(title: "Package Cleanup", detail: "Review disk usage before removing files.", systemImage: "internaldrive")
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 16) {
                     if targets.count > 1 {
                         Picker("Package manager", selection: $selectedID) {
                             ForEach(targets) { target in
@@ -36,23 +37,26 @@ struct PackageCleanupSheet: View {
                         .disabled(isBusy)
                     }
                     if let target {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(target.kind.cleanupSubject, systemImage: "shippingbox")
-                                .font(.headline)
-                            Text(target.kind.confirmationMessage)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .top, spacing: 14) {
+                            PackageSourceIcon(name: target.title.lowercased(), size: 36)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(target.kind.cleanupSubject).font(.headline)
+                                Text(target.kind.confirmationMessage)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
-                        .upkeepOutlinedInspectorCard()
 
-                        VStack(alignment: .leading, spacing: 7) { status }
+                        VStack(alignment: .leading, spacing: 7) { status(for: target) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .upkeepOutlinedInspectorCard()
 
                         DisclosureGroup("Command details") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(target.commandDescription).font(.callout.monospaced())
-                                Text(target.executablePath).font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
+                            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                                commandRow("Check", target.kind.checkDescription)
+                                commandRow("Clean up", target.commandDescription)
+                                commandRow("Executable", target.executablePath)
                             }
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -60,23 +64,25 @@ struct PackageCleanupSheet: View {
                         }
                     }
                 }
-                .padding(24)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
             }
             WorkspaceDialogFooter {
                 if !isBusy, completed == nil, estimate != nil {
-                    Button("Check Again") { Task { await check() } }
+                    Button("Check Again", action: check)
                 }
                 Spacer()
-                Button(completed == nil ? "Cancel" : "Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isBusy)
+                Button(completed == nil ? "Cancel" : "Done") {
+                    checkTask?.cancel()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isCleaning)
                 if !isBusy, completed == nil {
                     if failure != nil || estimate == nil {
-                        Button(failure == nil ? "Check for Cleanup" : "Try Again") {
-                            Task { await check() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
+                        Button(failure == nil ? "Check for Cleanup" : "Try Again", action: check)
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
                     } else if estimate?.shouldOfferCleanup == true {
                         Button("Clean Up…") { showsConfirmation = true }
                             .buttonStyle(.borderedProminent)
@@ -86,7 +92,8 @@ struct PackageCleanupSheet: View {
         }
         .frame(width: 530, height: 440)
         .upkeepWorkspaceAppearance()
-        .interactiveDismissDisabled(isBusy)
+        .interactiveDismissDisabled(isCleaning)
+        .onDisappear { checkTask?.cancel() }
         .onChange(of: selectedID) { _, _ in
             estimate = nil
             completed = nil
@@ -102,12 +109,19 @@ struct PackageCleanupSheet: View {
         }
     }
 
-    @ViewBuilder private var status: some View {
+    private func commandRow(_ title: String, _ value: String) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(value).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private func status(for target: PackageCleanupTarget) -> some View {
         if isBusy {
             HStack(spacing: 12) {
                 ProgressView().controlSize(.small)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(isCleaning ? "Cleaning up…" : "Checking for unused files…").font(.headline)
+                    Text(isCleaning ? "Cleaning up…" : target.kind == .homebrew ? "Checking for unused files…" : "Measuring disk usage…").font(.headline)
                     Text(isCleaning ? "Keep this window open until cleanup finishes." : "No files are removed during this check.")
                         .foregroundStyle(.secondary)
                 }
@@ -118,41 +132,49 @@ struct PackageCleanupSheet: View {
                 .font(.headline).foregroundStyle(.green)
             Text(completed.message).foregroundStyle(.secondary)
         } else if let failure {
-            Label("\(target?.title ?? "Package") cleanup needs attention", systemImage: "exclamationmark.triangle")
-                .font(.headline)
+            Label("\(target.title) cleanup needs attention", systemImage: "exclamationmark.triangle")
+                .font(.headline).foregroundStyle(UpkeepColors.warning(in: colorScheme))
             Text(failure).foregroundStyle(.secondary).textSelection(.enabled)
         } else if let estimate {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(estimate.basis == .unavailable ? "Cleanup estimate unavailable"
-                     : estimate.basis == .reclaimable ? "Estimated space to recover" : "Current cache size")
+            if estimate.basis == .unavailable {
+                Label("Cleanup estimate unavailable", systemImage: "info.circle")
                     .font(.headline)
-                if estimate.basis != .unavailable {
-                    Text(ByteCountFormatter.string(fromByteCount: estimate.bytes, countStyle: .file))
-                        .font(.largeTitle.weight(.semibold).monospacedDigit())
-                }
-                Text(estimate.basis == .unavailable ? estimate.confirmationMessage
-                     : estimate.basis == .cacheFootprintOnly
-                     ? "The manager cannot estimate how much it will remove. This is the total cache size; cleanup may recover less or no space."
+                Text("\(target.title) didn’t report how much space it could free. You can still run cleanup after confirming.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(estimate.measurementTitle).font(.headline)
+                Text(estimate.formattedSize).font(.title.weight(.semibold).monospacedDigit())
+                Text(estimate.basis == .cacheFootprintOnly
+                     ? "This is the full size on disk. Cleanup may recover some or none of this space."
                      : estimate.shouldOfferCleanup
                      ? "The final amount may differ from this estimate."
-                     : "No unused files were found. There is nothing to clean up.")
+                     : "Homebrew found no unused files to remove.")
                     .foregroundStyle(.secondary)
             }
         } else {
-            Label("Ready to check", systemImage: "magnifyingglass").font(.headline)
-            Text("Check the selected manager to see its cleanup estimate or cache size. No files are removed until you confirm cleanup.")
+            let dryRun = target.kind == .homebrew
+            Label(dryRun ? "Estimate recoverable space" : "Measure disk usage", systemImage: "magnifyingglass")
+                .font(.headline)
+            Text(dryRun
+                 ? "Homebrew will run a preview. No files will be removed during the check."
+                 : "This check measures the entire \(target.kind == .pnpm ? "store" : "cache"). No files will be removed during the check.")
                 .foregroundStyle(.secondary)
         }
     }
 
-    private func check() async {
+    private func check() {
         guard !isBusy, let target else { return }
-        isChecking = true
         failure = nil
         estimate = nil
-        defer { isChecking = false }
-        estimate = await store.scanCleanup(target, onError: { failure = $0 })
-        if estimate == nil { failure = failure ?? "The check could not start. Try again when other operations finish." }
+        checkTask = Task { @MainActor in
+            defer { checkTask = nil }
+            let checked = await store.scanCleanup(target, onError: { failure = $0 })
+            guard !Task.isCancelled else { return }
+            estimate = checked
+            if checked == nil, failure == nil {
+                failure = "The check could not start. Try again when other operations finish."
+            }
+        }
     }
 
     private func clean() async {

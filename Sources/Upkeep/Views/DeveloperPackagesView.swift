@@ -5,28 +5,62 @@ struct DeveloperPackagesView: View {
     @UpkeepStoreReference private var store
     @UpkeepState private var cleanupResult: PackageCleanupResult?
 
+    private struct Snapshot {
+        let list: InventorySnapshot<DeveloperPackage>
+        let repeatedNames: Set<String>
+    }
+
+    @UpkeepState private var projection = ProjectionCache<Snapshot, ListProjectionKey<DeveloperListFilterKey>>()
+    @UpkeepState private var compactHeader = false
+    @UpkeepState private var cleanupProjection = ListProjectionCache<PackageCleanupTarget, CleanupKey>()
+
+    private struct CleanupKey: Equatable {
+        let generation: UInt64
+        let managers: [DeveloperPackageManager]
+    }
+
     var body: some View {
-        let packages = sortedPackages
-        PackageCleanupContainer(result: $cleanupResult, contentIdentity: packages.map(\.id)) {
+        let snapshot = packageSnapshot
+        let packages = snapshot.list.items
+        let filtered = store.developerManagerFilter != .all
+        PackageCleanupContainer(result: $cleanupResult, contentIdentity: snapshot.list.ids) {
             if packages.isEmpty, store.developerPackages.isEmpty, store.isScanning || store.isDeveloperScanRunning {
                 WorkspaceScanningState(title: "Checking developer packages…",
                                        detail: "Packages appear here when the check finishes.")
                     .upkeepStateTransition()
             } else if packages.isEmpty {
+                let currentHidden = !store.settings.showCurrentDeveloperPackages && !store.developerPackages.isEmpty
                 WorkspaceEmptyState(
-                    "No packages found", systemImage: "checkmark.seal.fill",
-                    description: Text("Installed package managers are checked automatically.")
+                    filtered ? "No matching packages" : currentHidden ? "No outdated packages" : "No packages found",
+                    systemImage: filtered ? "line.3.horizontal.decrease.circle" : "curlybraces.square",
+                    description: Text(filtered ? "Clear the filter to see all managers."
+                        : currentHidden ? "Up-to-date packages are hidden in Settings."
+                        : "Installed package managers are checked automatically.")
                 ).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .upkeepStateTransition()
             } else {
-                packageList(packages)
+                packageList(snapshot)
                     .upkeepStateTransition()
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSummary(title: "Developer Packages",
-                detail: "\(WorkspaceSummary.count(packages.count, "package", "packages")) · \(WorkspaceSummary.count(packages.count { $0.isOutdated && !store.isExcluded($0) }, "update", "updates")) available · \(store.developerManagerFilter.title)",
-                systemImage: "curlybraces.square")
+            let count = WorkspaceSummary.count(packages.count, "package", "packages")
+            let updates = WorkspaceSummary.count(snapshot.list.updateCount, "update", "updates")
+            let manager = store.developerManagerFilter.title
+            let scope = compactHeader ? "\(manager) · \(count)" : "\(manager) · \(count) · \(updates)"
+            WorkspaceSummary(title: filtered && compactHeader ? "Developer" : "Developer Packages",
+                detail: filtered ? scope : "\(count) · \(updates) available",
+                systemImage: "curlybraces.square") {
+                if filtered {
+                    Button("Clear Filter") { store.developerManagerFilter = .all }
+                }
+            }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 495 } action: { compactHeader = $0 }
+        .onChange(of: snapshot.list.ids, initial: true) { _, ids in
+            if store.needsReselection(store.selectedDeveloperPackageID, in: ids), store.selectedDeveloperPackageID != ids.first {
+                store.selectedDeveloperPackageID = ids.first
+            }
         }
         .toolbar { packageToolbar }
     }
@@ -85,17 +119,20 @@ struct DeveloperPackagesView: View {
     }
 
     private var developerCleanupTargets: [PackageCleanupTarget] {
-        store.packageCleanupTargets.filter { $0.kind != .homebrew }
+        let key = CleanupKey(generation: store.library.developerGeneration, managers: store.installedDeveloperManagers)
+        return cleanupProjection.values(for: key) {
+            PackageCleanupTarget.available(homebrewURL: nil, installedManagers: key.managers, packages: store.developerPackages)
+        }
     }
 
-    private func packageList(_ packages: [DeveloperPackage]) -> some View {
-        let repeatedNames = DeveloperPackageRow.repeatedNames(in: packages)
+    private func packageList(_ snapshot: Snapshot) -> some View {
+        let packages = snapshot.list.items
         return List(packages, selection: $store.navigation.selectedDeveloperPackageID) { package in
             DeveloperPackageRow(
                 store: store,
                 package: package,
                 description: store.itemDescription(for: package),
-                isRepeatedName: repeatedNames.contains(package.name),
+                isRepeatedName: snapshot.repeatedNames.contains(package.name),
                 isSelected: package.id == store.selectedDeveloperPackageID,
                 isRefreshing: store.isRefreshing(package),
                 exclusion: store.exclusion(for: package),
@@ -105,23 +142,25 @@ struct DeveloperPackagesView: View {
             .tag(package.id)
         }
         .upkeepContentList()
-        .onAppear { ensurePackageSelection(in: packages) }
-        .onChange(of: packages.map(\.id)) { _, _ in ensurePackageSelection(in: packages) }
-        .task(id: packages.map(\.id)) { await store.loadDescriptions(for: packages) }
+        .task(id: snapshot.list.ids) { await store.loadDescriptions(for: packages) }
     }
 
-    private var sortedPackages: [DeveloperPackage] {
-        store.filteredDeveloperPackages.sorted { left, right in
-            if left.isOutdated != right.isOutdated { return left.isOutdated }
-            let nameOrder = left.name.localizedStandardCompare(right.name)
-            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-            return (left.installationContext ?? left.executablePath).localizedStandardCompare(right.installationContext ?? right.executablePath) == .orderedAscending
+    private var packageSnapshot: Snapshot {
+        let filter = DeveloperListFilterKey(manager: store.developerManagerFilter,
+                                            showCurrent: store.settings.showCurrentDeveloperPackages)
+        let key = ListProjectionKey(generation: store.library.developerGeneration,
+            exclusions: store.settings.exclusionCacheRevision, query: store.searchText, filter: filter)
+        return projection.values(for: key, expiresAt: store.settings.nextExclusionExpiration) {
+            let packages = store.filteredDeveloperPackages.sorted { left, right in
+                if left.isOutdated != right.isOutdated { return left.isOutdated }
+                let nameOrder = left.name.localizedStandardCompare(right.name)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                return (left.installationContext ?? left.executablePath)
+                    .localizedStandardCompare(right.installationContext ?? right.executablePath) == .orderedAscending
+            }
+            return Snapshot(list: InventorySnapshot(packages) { $0.isOutdated && !store.isExcluded($0) },
+                            repeatedNames: DeveloperPackageRow.repeatedNames(in: packages))
         }
-    }
-
-    private func ensurePackageSelection(in packages: [DeveloperPackage]) {
-        guard store.needsReselection(store.selectedDeveloperPackageID, in: packages.map(\.id)) else { return }
-        store.selectedDeveloperPackageID = packages.first?.id
     }
 
     private var isCheckingDeveloperPackages: Bool {

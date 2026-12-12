@@ -3,15 +3,16 @@ import SwiftUI
 
 struct AdoptableView: View {
     @UpkeepStoreReference private var store
+    @UpkeepState private var compactHeader = false
 
     var body: some View {
-        let adoptableApps = sortedAdoptableApps
+        let snapshot = store.adoptionSnapshot
         VStack(spacing: 0) {
-            if adoptableApps.isEmpty, store.isScanning {
+            if snapshot.items.isEmpty, store.isScanning {
                 WorkspaceScanningState(title: "Matching apps with Homebrew…",
                                        detail: "Adoptable apps appear here when the check finishes.")
                     .upkeepStateTransition()
-            } else if adoptableApps.isEmpty {
+            } else if snapshot.items.isEmpty {
                 WorkspaceEmptyState(
                     "No adoptable apps",
                     systemImage: "shippingbox",
@@ -20,52 +21,91 @@ struct AdoptableView: View {
                     .upkeepStateTransition()
             } else {
                 List(selection: selectedAppID) {
-                    ForEach(adoptableApps) { item in
-                    StandardItemRow(isSelected: store.selectedApp?.id == item.app.id) {
-                        AppIcon(url: item.app.url, size: 36)
-                    } content: {
-                        ItemIdentityView(
-                            title: item.app.name,
-                            detail: "Homebrew cask · \(item.caskToken) · May require password",
-                            isRunning: store.isRunning(item.app),
-                            prereleaseChannel: item.prereleaseChannel,
-                            showsIntelWarning: item.app.needsAppleSiliconMigration
-                        )
-                    } accessories: {
-                        VersionTransitionView(current: item.app.installedVersion, latest: item.caskVersion)
-                        Button {
-                            Task { await store.adopt(item) }
-                        } label: {
-                            WorkingActionLabel(
-                                isWorking: store.isWorking(.homebrewAdoption(item.id)),
-                                idleTitle: "Adopt",
-                                workingTitle: "Adopting…",
-                                phase: store.updatePhase(for: .homebrewAdoption(item.id))
-                            )
-                        }
-                        .listRowPrimaryAction()
-                        .disabled(store.isWorking(.homebrewAdoption(item.id)))
+                    ForEach(snapshot.items) { item in
+                        adoptionRow(item)
                     }
-                    .tag(item.app.id)
-                    .contentShape(Rectangle())
-                    .contextMenu {
-                        Button("View Details") { store.selectedApp = item.app }
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.app.url]) }
-                    }
-                    }
-                }.upkeepContentList()
-                    .upkeepStateTransition()
+                }
+                .upkeepContentList()
+                .upkeepStateTransition()
             }
         }
-        .upkeepAnimated(for: adoptableApps.map(\.id))
-        .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSummary(title: "Homebrew Adoption",
-                detail: WorkspaceSummary.count(adoptableApps.count, "app matched to a Homebrew cask", "apps matched to Homebrew casks"),
-                systemImage: "shippingbox")
+        .upkeepAnimated(for: snapshot.ids)
+        .onChange(of: snapshot.ids) { _, ids in
+            if let app = store.selectedApp, !ids.contains(app.id) { store.selectedApp = nil }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                WorkspaceSummary(
+                    title: compactHeader ? "Adoptable" : "Homebrew Adoption",
+                    detail: WorkspaceSummary.count(snapshot.items.count, "matching app", "matching apps"),
+                    systemImage: "shippingbox"
+                )
+                if !snapshot.items.isEmpty {
+                    Label {
+                        Text("Adopt an app to manage it with Homebrew. You may need an administrator password.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "lock.shield").foregroundStyle(Color.accentColor)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, UpkeepLayout.pageInset)
+                    .padding(.vertical, 12)
+                    .background(Color.accentColor.opacity(0.045))
+                    Divider()
+                }
+            }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 375 } action: { compactHeader = $0 }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                ScanToolbarButton()
+            ToolbarItem(placement: .primaryAction) { ScanToolbarButton() }
+        }
+    }
+
+    private func adoptionRow(_ item: AdoptableApp) -> some View {
+        let operation = OperationID.homebrewAdoption(item.id)
+        let busy = store.isWorking(operation)
+        let ignored = store.isHomebrewAdoptionIgnored(item.app)
+        return StandardItemRow(isSelected: store.selectedApp?.id == item.id) {
+            AppIcon(app: item.app, size: 36)
+        } content: {
+            ItemIdentityView(
+                title: item.app.name, detail: item.caskToken,
+                isRunning: store.isRunningForDisplay(item.app),
+                tag: ignored ? "Ignored" : nil,
+                prereleaseChannel: item.prereleaseChannel,
+                showsIntelWarning: item.app.needsAppleSiliconMigration
+            )
+        } accessories: {
+            AdoptionVersions(item: item)
+            if ignored {
+                Button("Restore") { store.restoreHomebrewAdoption(item.app) }
+                    .help("Allow Homebrew adoption for \(item.app.name) again")
+                    .listRowPrimaryAction()
+                    .disabled(busy)
+            } else {
+                Button {
+                    Task { await store.adopt(item) }
+                } label: {
+                    WorkingActionLabel(isWorking: busy, idleTitle: "Adopt…", workingTitle: "Adopting…",
+                                       phase: store.updatePhase(for: operation))
+                }
+                .listRowPrimaryAction()
+                .help("Review adoption of \(item.app.name) with the \(item.caskToken) cask")
+                .disabled(busy)
+            }
+        }
+        .tag(item.id)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("View Details") { store.selectedApp = item.app }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.app.url]) }
+            Divider()
+            if ignored {
+                Button("Restore Homebrew Adoption") { store.restoreHomebrewAdoption(item.app) }.disabled(busy)
+            } else {
+                Button("Ignore Homebrew Adoption") { store.ignoreHomebrewAdoption(item.app) }.disabled(busy)
             }
         }
     }
@@ -73,24 +113,36 @@ struct AdoptableView: View {
     private var selectedAppID: Binding<String?> {
         Binding(
             get: {
-                guard let selected = store.selectedApp,
-                      store.filteredAdoptableApps.contains(where: { $0.app.id == selected.id }) else { return nil }
-                return selected.id
+                guard let app = store.selectedApp else { return nil }
+                return store.adoptableApp(for: app)?.id
             },
             set: { identifier in
-                store.selectedApp = identifier.flatMap { id in
-                    store.app(forID: id).flatMap { store.adoptableApp(for: $0) }?.app
-                }
+                store.selectedApp = identifier.flatMap { store.adoptableApp(forID: $0)?.app }
             }
         )
     }
+}
 
-    private var sortedAdoptableApps: [AdoptableApp] {
-        store.filteredAdoptableApps.sorted { left, right in
-            let leftHasUpdate = store.update(for: left.app) != nil
-            let rightHasUpdate = store.update(for: right.app) != nil
-            if leftHasUpdate != rightHasUpdate { return leftHasUpdate }
-            return left.app.name.localizedStandardCompare(right.app.name) == .orderedAscending
+/// Adoption registers an existing installation. It does not promise a version upgrade.
+struct AdoptionVersions: View {
+    @Environment(\.listColumns) private var columns
+    let item: AdoptableApp
+
+    var body: some View {
+        HStack(spacing: 12) {
+            version("Installed", item.app.installedVersion, width: columns.currentVersion)
+            version("Homebrew", item.caskVersion, width: columns.latestVersion)
         }
+        .accessibilityElement(children: .combine)
+        .help("Installed \(item.app.installedVersion) · Homebrew \(item.caskVersion)")
+    }
+
+    private func version(_ label: String, _ value: String, width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.monospacedDigit()).truncationMode(.middle)
+        }
+        .lineLimit(1)
+        .frame(width: width, alignment: .leading)
     }
 }

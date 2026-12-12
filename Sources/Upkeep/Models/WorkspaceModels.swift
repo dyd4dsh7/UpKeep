@@ -14,7 +14,9 @@ enum HomebrewFilter: String, CaseIterable, Identifiable {
 enum AppListFilter: String, CaseIterable, Identifiable {
     case all = "All Apps"
     case updates = "Updates"
+    case running = "Running"
     case adoptable = "Homebrew Suggestions"
+    case intel = "Intel-only"
     case appStore = "App Store"
     case testFlight = "TestFlight"
     case setapp = "Setapp"

@@ -21,11 +21,11 @@ extension UpkeepStore {
 
     private func operationLabel(for operation: OperationID) -> String {
         switch operation {
-        case let .applicationUpdate(id): updates.first { $0.id == id }?.app.name ?? "Application update"
-        case let .homebrewPackage(id): homebrewPackages.first { $0.id == id }?.displayName ?? "Homebrew update"
-        case let .homebrewAdoption(id): adoptableApps.first { $0.id == id }?.app.name ?? "Homebrew registration"
-        case let .developerPackage(id): developerPackages.first { $0.id == id }?.name ?? "Developer package update"
-        case let .localModel(id): localModels.first { $0.id == id }?.name ?? "Model update"
+        case let .applicationUpdate(id): library.update(for: id)?.app.name ?? "Application update"
+        case let .homebrewPackage(id): homebrewPackage(forID: id)?.displayName ?? "Homebrew update"
+        case let .homebrewAdoption(id): adoptableApp(forID: id)?.app.name ?? "Homebrew registration"
+        case let .developerPackage(id): developerPackage(forID: id)?.name ?? "Developer package update"
+        case let .localModel(id): localModel(forID: id)?.name ?? "Model update"
         default: "Update operation"
         }
     }

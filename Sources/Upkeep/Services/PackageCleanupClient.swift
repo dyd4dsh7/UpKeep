@@ -6,21 +6,25 @@ enum PackageCleanupKind: String, CaseIterable, Sendable {
     case pnpm
     case uv
 
-    var commandDescription: String {
+    var checkArguments: [String] {
         switch self {
-        case .homebrew: "brew cleanup"
-        case .npm: "npm cache verify"
-        case .pnpm: "pnpm store prune"
-        case .uv: "uv cache prune"
+        case .homebrew: ["cleanup", "--dry-run"]
+        case .npm: ["config", "get", "cache"]
+        case .pnpm: ["store", "path"]
+        case .uv: ["cache", "dir"]
         }
     }
+
+    private var command: String { self == .homebrew ? "brew" : rawValue }
+    var checkDescription: String { ([command] + checkArguments).joined(separator: " ") }
+    var commandDescription: String { ([command] + cleanupArguments(for: self)).joined(separator: " ") }
 
     var confirmationMessage: String {
         switch self {
         case .homebrew:
             "Homebrew will remove stale locks, outdated downloads, and old installed formula versions."
         case .npm:
-            "npm will verify its cache and garbage-collect unneeded data. Packages will be downloaded again if needed."
+            "npm will verify cached packages and remove unused data. It can download packages again as needed."
         case .pnpm:
             "pnpm will remove packages that are not referenced by any project. They will be downloaded again if needed."
         case .uv:
@@ -73,6 +77,7 @@ struct PackageCleanupResult: Identifiable, Equatable, Sendable {
         case .reported:
             return "The manager reported \(ByteCountFormatter.string(fromByteCount: bytesFreed, countStyle: .file)) reclaimed."
         case .cacheEstimate:
+            guard bytesFreed > 0 else { return "Cleanup finished. No decrease in cache size was measured. Other cache activity may affect this estimate." }
             return "The cache footprint decreased by approximately \(ByteCountFormatter.string(fromByteCount: bytesFreed, countStyle: .file)). Other cache activity may affect this estimate."
         }
     }
@@ -92,22 +97,33 @@ struct PackageCleanupEstimate: Identifiable, Equatable, Sendable {
     let bytes: Int64
     let basis: PackageCleanupEstimateBasis
 
+    var formattedSize: String {
+        basis == .unavailable ? "Unavailable" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var measurementTitle: String {
+        switch basis {
+        case .reclaimable: "Estimated space to recover"
+        case .cacheFootprintOnly: target.kind == .pnpm ? "Current store size" : "Current cache size"
+        case .unavailable: "Cleanup estimate"
+        }
+    }
+
     var shouldOfferCleanup: Bool {
         basis != .reclaimable || bytes > 0
     }
 
     var confirmationMessage: String {
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         switch basis {
         case .unavailable:
-            return "The cleanup check completed, but the amount \(target.kind.cleanupSubject) can remove is unavailable. Review the cleanup action before continuing."
+            return "The amount of space \(target.title) can recover is unavailable."
         case .reclaimable:
             if bytes == 0 {
                 return "Homebrew's dry run found no files that can currently be removed."
             }
-            return "Estimated cleanup size: \(size)."
+            return "Estimated cleanup size: \(formattedSize)."
         case .cacheFootprintOnly:
-            return "Cleanup estimate unavailable. \(target.kind.cleanupSubject) currently uses \(size), but that is its total footprint—not the amount cleanup will remove."
+            return "Cleanup estimate unavailable. \(formattedSize) is the total size of the \(target.kind.cleanupSubject), not the amount cleanup will remove."
         }
     }
 
@@ -128,31 +144,28 @@ extension PackageCleanupKind {
 }
 
 struct PackageCleanupClient: Sendable {
+    @concurrent
     func scan(_ target: PackageCleanupTarget) async throws -> PackageCleanupEstimate {
-        let executable = URL(fileURLWithPath: target.executablePath)
-        switch target.kind {
-        case .homebrew:
+        try Task.checkCancellation()
+        if target.kind == .homebrew {
             let result = await captureDeveloperCommandAsync(
-                executable,
-                ["cleanup", "--dry-run"],
-                qos: .userInitiated
+                URL(fileURLWithPath: target.executablePath), target.kind.checkArguments, qos: .userInitiated
             )
+            try Task.checkCancellation()
             guard result.status == 0 else { throw scanError(target, result.data) }
-            let output = String(data: result.data, encoding: .utf8) ?? ""
-            return homebrewCleanupEstimate(target: target, output: output)
-        case .npm:
-            return try await directoryEstimate(target, arguments: ["config", "get", "cache"])
-        case .pnpm:
-            return try await directoryEstimate(target, arguments: ["store", "path"])
-        case .uv:
-            return try await directoryEstimate(target, arguments: ["cache", "dir"])
+            return homebrewCleanupEstimate(target: target, output: String(decoding: result.data, as: UTF8.self))
         }
+        let cache = try await cacheDirectory(for: target)
+        return PackageCleanupEstimate(target: target, bytes: try directoryAllocatedSize(at: cache), basis: .cacheFootprintOnly)
     }
 
+    @concurrent
     func cleanup(_ target: PackageCleanupTarget) async throws -> PackageCleanupResult {
         let executable = URL(fileURLWithPath: target.executablePath)
-        let cache = await cacheDirectory(for: target)
+        try Task.checkCancellation()
+        let cache = target.kind == .homebrew ? nil : try? await cacheDirectory(for: target)
         let before = cache.flatMap { try? directoryAllocatedSize(at: $0) }
+        try Task.checkCancellation()
         let result = await captureDeveloperCommandAsync(
             executable,
             cleanupArguments(for: target.kind),
@@ -167,43 +180,25 @@ struct PackageCleanupClient: Sendable {
         }
 
         let output = String(data: result.data, encoding: .utf8) ?? ""
-        let after = cache.flatMap { try? directoryAllocatedSize(at: $0) }
-        return cleanupMeasurement(target: target, reported: cleanupReportedBytes(in: output), before: before, after: after)
+        let reported = cleanupReportedBytes(in: output)
+        let after = reported == nil && before != nil ? cache.flatMap { try? directoryAllocatedSize(at: $0) } : nil
+        return cleanupMeasurement(target: target, reported: reported, before: before, after: after)
     }
 
-    private func cacheDirectory(for target: PackageCleanupTarget) async -> URL? {
-        let arguments: [String]
-        switch target.kind {
-        case .homebrew: return nil
-        case .npm: arguments = ["config", "get", "cache"]
-        case .pnpm: arguments = ["store", "path"]
-        case .uv: arguments = ["cache", "dir"]
-        }
-        let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: target.executablePath), arguments)
-        guard result.status == 0,
-              let path = String(data: result.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
-    }
-
-    private func directoryEstimate(
-        _ target: PackageCleanupTarget,
-        arguments: [String]
-    ) async throws -> PackageCleanupEstimate {
-        let result = await captureDeveloperCommandAsync(
-            URL(fileURLWithPath: target.executablePath),
-            arguments,
-            qos: .userInitiated
+    private func cacheDirectory(for target: PackageCleanupTarget) async throws -> URL {
+        // Warnings on stderr must not become part of the directory name.
+        let result = await captureDeveloperStandardOutput(
+            URL(fileURLWithPath: target.executablePath), target.kind.checkArguments
         )
+        try Task.checkCancellation()
         guard result.status == 0 else { throw scanError(target, result.data) }
-        let path = (String(data: result.data, encoding: .utf8) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { throw CleanupError.failed("\(target.title) did not report its cache location.") }
-        return PackageCleanupEstimate(
-            target: target,
-            bytes: try directoryAllocatedSize(at: URL(fileURLWithPath: path)),
-            basis: .cacheFootprintOnly
-        )
+        guard let path = String(data: result.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              path.hasPrefix("/"), !path.contains(where: \.isNewline), !path.contains("\0") else {
+            throw CleanupError.failed("\(target.title) did not report a valid cache location.")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        guard directory.path != "/" else { throw CleanupError.failed("The cache location points to the entire disk.") }
+        return directory
     }
 
     private func scanError(_ target: PackageCleanupTarget, _ data: Data) -> CleanupError {
@@ -237,20 +232,21 @@ func cleanupArguments(for kind: PackageCleanupKind) -> [String] {
     }
 }
 
+private let cleanupSizePattern = try? NSRegularExpression(
+    pattern: #"([0-9]+(?:\.[0-9]+)?)\s*(bytes?|[kmgt]i?b)\b"#, options: .caseInsensitive
+)
+
 func cleanupReportedBytes(in output: String) -> Int64? {
-    let relevantLines = output.split(separator: "\n").filter { line in
-        let value = line.lowercased()
-        return value.contains("freed") || value.contains("would free") || value.contains("removed") ||
-            value.contains("reclaimed") || value.contains("garbage-collected")
-    }
-    let pattern = #"([0-9]+(?:\.[0-9]+)?)\s*(bytes?|[kmgt]i?b)\b"#
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-    let values = relevantLines.flatMap { line -> [Int64] in
-        let value = String(line)
-        return regex.matches(in: value, range: NSRange(value.startIndex..., in: value)).compactMap { match in
-            guard let numberRange = Range(match.range(at: 1), in: value),
+    guard let regex = cleanupSizePattern else { return nil }
+    var largest: Int64?
+    output.enumerateLines { value, _ in
+        let line = value.lowercased()
+        guard line.contains("freed") || line.contains("would free") || line.contains("removed") ||
+            line.contains("reclaimed") || line.contains("garbage-collected") else { return }
+        regex.enumerateMatches(in: value, range: NSRange(value.startIndex..., in: value)) { match, _, _ in
+            guard let match, let numberRange = Range(match.range(at: 1), in: value),
                   let unitRange = Range(match.range(at: 2), in: value),
-                  let number = Double(value[numberRange]) else { return nil }
+                  let number = Double(value[numberRange]) else { return }
             let unit = value[unitRange].lowercased()
             let multiplier: Double = switch unit {
             case "kb": 1_000
@@ -264,43 +260,11 @@ func cleanupReportedBytes(in output: String) -> Int64? {
             default: 1
             }
             let bytes = number * multiplier
-            guard bytes.isFinite, bytes >= 0, bytes < Double(Int64.max) else { return nil }
-            return Int64(bytes)
+            guard bytes.isFinite, bytes >= 0, bytes < Double(Int64.max) else { return }
+            largest = max(largest ?? 0, Int64(bytes))
         }
     }
-    return values.max()
-}
-
-func directoryAllocatedSize(at directory: URL, fileManager: FileManager = .default) throws -> Int64 {
-    guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
-        throw PackageCleanupClient.CleanupError.failed("The cache directory could not be measured.")
-    }
-    var traversalError: (any Error)?
-    guard let enumerator = fileManager.enumerator(
-        at: directory,
-        includingPropertiesForKeys: [.isRegularFileKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey],
-        options: [.skipsPackageDescendants],
-        errorHandler: { _, error in traversalError = error; return false }
-    ) else { throw PackageCleanupClient.CleanupError.failed("The cache directory could not be measured.") }
-
-    var bytes: Int64 = 0
-    var visited = 0
-    for case let fileURL as URL in enumerator {
-        visited += 1
-        if visited.isMultiple(of: 256) { try Task.checkCancellation() }
-        let values = try fileURL.resourceValues(forKeys: [
-            .isRegularFileKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey
-        ])
-        guard values.isRegularFile == true else { continue }
-        guard let allocated = values.totalFileAllocatedSize ?? values.fileAllocatedSize, allocated >= 0 else {
-            throw PackageCleanupClient.CleanupError.failed("Allocated cache size is unavailable.")
-        }
-        let sum = bytes.addingReportingOverflow(Int64(allocated))
-        guard !sum.overflow else { throw PackageCleanupClient.CleanupError.failed("The cache size exceeds the measurement limit.") }
-        bytes = sum.partialValue
-    }
-    if let traversalError { throw traversalError }
-    return bytes
+    return largest
 }
 
 func cleanupMeasurement(target: PackageCleanupTarget, reported: Int64?, before: Int64?, after: Int64?) -> PackageCleanupResult {

@@ -4,14 +4,12 @@ struct CVECheckerView: View {
     @UpkeepStoreReference private var store
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 27
-    let packages: [DeveloperPackage]
-    let apps: [InstalledApp]
-    let homebrew: [HomebrewPackage]
     @Bindable var state: CVEScanState
     var makeClient: () -> CVEInventoryClient = { CVEInventoryClient() }
     var reviewUpdates: () -> Void
     var showSoftware: (CVEInventoryItem) -> Void
     @UpkeepState private var selectedID: String?
+    @FocusState private var searchFocused: Bool
     @UpkeepState private var showingCoverage = false
     @UpkeepState private var batchReview: CVEBatchReview?
     private struct CVEBatchReview: Identifiable {
@@ -19,66 +17,94 @@ struct CVECheckerView: View {
         let items: [BatchUpdateItem]
     }
 
-    private var search: String { state.searchText }
+    private struct OrderKey: Equatable {
+        let inventory: UInt64?
+        let results: UInt64
+    }
 
-    private var inventory: [CVEInventoryItem] {
-        apps.map(CVEInventoryItem.init) + homebrew.map(CVEInventoryItem.init) + packages.map(CVEInventoryItem.init)
+    private struct FilterKey: Equatable {
+        let order: OrderKey
+        let filter: CVEResultFilter
+        let query: String
     }
+
+    @UpkeepState private var ordered = ListProjectionCache<CVEInventoryItem, OrderKey>()
+    @UpkeepState private var filtered = ListProjectionCache<CVEInventoryItem, FilterKey>()
+    private var search: String { state.searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var inventory: [CVEInventoryItem] { store.cveInventory }
     private var items: [CVEInventoryItem] { state.checkedAt == nil ? inventory : state.inventory }
-    private var resultsByID: [String: CVEInventoryResult] {
-        state.resultsByID
+    private var findings: Int { state.counts.findings }
+    private var checked: Int { state.counts.checked }
+    private var key: FilterKey {
+        let order = OrderKey(inventory: state.checkedAt == nil ? store.cveInventoryGeneration : nil,
+                             results: state.orderGeneration)
+        return FilterKey(order: order, filter: state.filter, query: search)
     }
-    private var findings: Int { state.results.filter { !$0.advisories.isEmpty }.count }
-    private var checked: Int { state.results.filter { $0.supported && $0.failure == nil }.count }
-    private var incomplete: Int { state.results.filter { $0.supported && $0.failure != nil }.count }
-    private var uncovered: Int { items.filter { $0.target == nil }.count }
-    private var displayedInventory: [CVEInventoryItem] {
-        let results = resultsByID
-        return items.filter {
-            state.filter.includes($0, result: results[$0.id]) && (search.isEmpty
-                || "\($0.name) \($0.version) \($0.origin)".localizedCaseInsensitiveContains(search)
-                || results[$0.id]?.advisories.contains { advisory in
-                    (advisory.cveIDs + [advisory.id, advisory.summary ?? ""]).contains {
-                        $0.localizedCaseInsensitiveContains(search)
-                    }
-                } == true)
-        }.sorted {
-            let left = results[$0.id]?.sortPriority ?? ($0.target == nil ? 3 : 2)
-            let right = results[$1.id]?.sortPriority ?? ($1.target == nil ? 3 : 2)
-            if left != right { return left < right }
-            let leftSeverity = results[$0.id]?.advisoryGroups.compactMap(\.severity).map(\.level.rank).max() ?? 0
-            let rightSeverity = results[$1.id]?.advisoryGroups.compactMap(\.severity).map(\.level.rank).max() ?? 0
-            if leftSeverity != rightSeverity { return leftSeverity > rightSeverity }
-            let order = $0.name.localizedStandardCompare($1.name)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+
+    private func displayedInventory(for key: FilterKey) -> [CVEInventoryItem] {
+        filtered.values(for: key) {
+            let results = state.resultsByID
+            let sorted = ordered.values(for: key.order) {
+                items.sorted {
+                    let left = results[$0.id], right = results[$1.id]
+                    let a = left?.sortPriority ?? ($0.target == nil ? 3 : 2)
+                    let b = right?.sortPriority ?? ($1.target == nil ? 3 : 2)
+                    if a != b { return a < b }
+                    let lhs = left?.highestSeverity?.level.rank ?? 0
+                    let rhs = right?.highestSeverity?.level.rank ?? 0
+                    if lhs != rhs { return lhs > rhs }
+                    let order = $0.name.localizedStandardCompare($1.name)
+                    return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+                }
+            }
+            if key.filter == .all && key.query.isEmpty { return sorted }
+            return sorted.filter { item in
+                let result = results[item.id]
+                guard key.filter.includes(item, result: result) else { return false }
+                if key.query.isEmpty || "\(item.name) \(item.version) \(item.origin)".localizedCaseInsensitiveContains(key.query) {
+                    return true
+                }
+                return result?.advisories.contains { record in
+                    record.id.localizedCaseInsensitiveContains(key.query)
+                        || record.aliases?.contains { $0.localizedCaseInsensitiveContains(key.query) } == true
+                        || record.upstream?.contains { $0.localizedCaseInsensitiveContains(key.query) } == true
+                        || record.summary?.localizedCaseInsensitiveContains(key.query) == true
+                } == true
+            }
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            coverageSummary
-            Divider()
-            if state.running { progress.padding(.horizontal, 22).padding(.vertical, 10) }
-            if state.checkedAt != nil, state.inventory != inventory {
-                Label("Inventory changed. Check again to refresh these results.", systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(CVEColors.severity(.medium, in: colorScheme)).padding(.horizontal, 22).padding(.vertical, 8)
-            }
-            GeometryReader { geometry in
-                HSplitView {
-                    softwareList
-                        .frame(minWidth: 250, idealWidth: 300, maxWidth: 340)
-                    selectedDetail
-                        .frame(minWidth: min(300, geometry.size.width * 0.45), maxWidth: .infinity, maxHeight: .infinity)
+        let filterKey = key
+        let displayedInventory = displayedInventory(for: filterKey)
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                header
+                coverageSummary(compact: geometry.size.width < 660)
+                Divider()
+                if state.running { progress.padding(.horizontal, 22).padding(.vertical, 10) }
+                if state.checkedAt != nil, state.inventory != inventory {
+                    Label("Inventory changed. Check again to refresh these results.", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(CVEColors.severity(.medium, in: colorScheme)).padding(.horizontal, 22).padding(.vertical, 8)
+                }
+                if displayedInventory.isEmpty {
+                    emptyState
+                } else {
+                    HSplitView {
+                        softwareList(displayedInventory)
+                            .frame(minWidth: 228, idealWidth: 295, maxWidth: 340)
+                        selectedDetail(displayedInventory)
+                            .frame(minWidth: min(300, geometry.size.width * 0.47), maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
         }
-        .onChange(of: displayedInventory.map(\.id), initial: true) { _, ids in
-            if let requested = state.requestedItemID, ids.contains(requested) {
+        .onChange(of: filterKey, initial: true) { _, _ in
+            if let requested = state.requestedItemID, displayedInventory.contains(where: { $0.id == requested }) {
                 selectedID = requested
                 state.requestedItemID = nil
-            } else if selectedID == nil || !ids.contains(selectedID ?? "") {
-                selectedID = ids.first
+            } else if selectedID == nil || !displayedInventory.contains(where: { $0.id == selectedID }) {
+                selectedID = displayedInventory.first?.id
             }
         }
         .onChange(of: state.requestedItemID) { _, requested in
@@ -97,34 +123,25 @@ struct CVECheckerView: View {
         .sheet(isPresented: $showingCoverage) { coverageSheet }
     }
 
-    private var softwareList: some View {
+    private func softwareList(_ displayedInventory: [CVEInventoryItem]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Software").font(.headline)
-                Text("\(displayedInventory.count)").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-            }.padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 10)
-            searchField.padding(.horizontal, 14).padding(.bottom, 12)
-            if displayedInventory.isEmpty {
-                WorkspaceEmptyState(emptyTitle, systemImage: search.isEmpty ? "shield" : "magnifyingglass",
-                                       description: Text(emptyDescription))
-            } else {
-                List(displayedInventory, selection: $selectedID) { item in
-                    CVEAdvisoryRow(item: item, result: resultsByID[item.id], pendingStatus: pendingStatus(item), isSelected: selectedID == item.id)
-                        .tag(item.id)
-                }
-                .listStyle(.sidebar)
-                .accessibilityLabel("Software checked for vulnerabilities")
-                .contentMargins(.top, 0, for: .scrollContent)
-                .scrollContentBackground(.hidden)
+            WorkspaceSectionLabel(title: state.filter.rawValue, count: displayedInventory.count)
+                .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
+            List(displayedInventory, selection: $selectedID) { item in
+                CVEAdvisoryRow(item: item, result: state.resultsByID[item.id], pendingStatus: pendingStatus(item), isSelected: selectedID == item.id)
+                    .tag(item.id)
             }
+            .listStyle(.sidebar)
+            .accessibilityLabel("Software checked for vulnerabilities")
+            .contentMargins(.top, 0, for: .scrollContent)
+            .scrollContentBackground(.hidden)
         }
         .background(UpkeepPalette.surface(in: colorScheme))
     }
 
-    @ViewBuilder private var selectedDetail: some View {
+    @ViewBuilder private func selectedDetail(_ displayedInventory: [CVEInventoryItem]) -> some View {
         if let item = displayedInventory.first(where: { $0.id == selectedID }) {
-            CVEAdvisoryDetail(item: item, result: resultsByID[item.id], pendingStatus: pendingStatus(item),
+            CVEAdvisoryDetail(item: item, result: state.resultsByID[item.id], pendingStatus: pendingStatus(item),
                               reviewUpdates: reviewUpdates, showSoftware: { showSoftware(item) })
         } else {
             WorkspaceEmptyState("Select software", systemImage: "shield",
@@ -133,15 +150,16 @@ struct CVECheckerView: View {
     }
 
     private var header: some View {
-        ViewThatFits(in: .horizontal) {
+        let actions = securityActions
+        return ViewThatFits(in: .horizontal) {
             HStack(spacing: 16) {
                 securityTitle.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
-                securityActions
+                actions
             }
             VStack(alignment: .leading, spacing: 12) {
                 securityTitle
-                securityActions
+                actions
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -175,7 +193,7 @@ struct CVECheckerView: View {
     }
 
     private var securityActions: some View {
-        let updateCount = store.cveBatchUpdateItems.count
+        let updateCount = state.running || findings == 0 ? 0 : store.cveBatchUpdateCount
         return HStack(spacing: 8) {
             if state.running {
                 Button("Cancel Check") { state.cancel() }
@@ -194,20 +212,28 @@ struct CVECheckerView: View {
             .buttonStyle(.borderedProminent)
             .disabled(state.running || updateCount == 0 || store.isWorking(.unifiedBatch))
             .help("Review affected software with available updates, including findings hidden by search or filters.")
-            .accessibilityLabel("Update all affected software")
+            .accessibilityLabel("Review updates for affected software")
             .accessibilityValue("\(WorkspaceSummary.count(updateCount, "update", "updates")) available")
             .accessibilityHint("Opens a review before making changes, including findings hidden by the current filter.")
         }
         .fixedSize()
     }
 
-    private var coverageSummary: some View {
-        HStack(spacing: 8) {
-            coverageMetric("All Software", value: items.count, filter: .all)
-            coverageMetric("Findings", value: findings, filter: .findings)
-            coverageMetric("Incomplete", value: incomplete, filter: .incomplete)
-            coverageMetric("Not covered", value: uncovered, filter: .notCovered)
-            Spacer(minLength: 0)
+    private func coverageSummary(compact: Bool) -> some View {
+        let uncovered = state.checkedAt == nil ? items.count(where: { $0.target == nil }) : state.uncoveredCount
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                             : AnyLayout(HStackLayout(spacing: 16))
+        return layout {
+            HStack(spacing: 8) {
+                coverageMetric("All Software", value: items.count, filter: .all)
+                coverageMetric("Findings", value: findings, filter: .findings)
+                coverageMetric("Incomplete", value: state.counts.incomplete, filter: .incomplete)
+                coverageMetric("Not covered", value: uncovered, filter: .notCovered)
+            }
+            .fixedSize()
+            searchField
+                .frame(maxWidth: compact ? .infinity : 280)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, UpkeepLayout.pageInset)
         .padding(.bottom, 13)
@@ -241,14 +267,32 @@ struct CVECheckerView: View {
         .upkeepAnimated(for: isSelected, animation: UpkeepMotion.quick)
     }
     private var searchField: some View {
-        TextField("Filter software or CVE…", text: $state.searchText)
-            .textFieldStyle(.roundedBorder).accessibilityLabel("Filter CVE results")
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Filter software or CVE…", text: $state.searchText)
+                .textFieldStyle(.plain).focused($searchFocused)
+                .accessibilityLabel("Filter CVE results")
+            if !state.searchText.isEmpty {
+                Button { state.searchText = ""; searchFocused = true } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain).accessibilityLabel("Clear CVE search").help("Clear search")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.accentColor.opacity(searchFocused ? 0.7 : 0), lineWidth: 1.5)
+                .allowsHitTesting(false)
+        }
     }
     private var progress: some View {
         VStack(alignment: .leading, spacing: 7) {
             ProgressView(value: Double(state.results.count), total: Double(max(state.inventory.count, 1)))
             HStack {
-                if let current = state.inventory.first(where: { $0.id == state.currentItemID }) {
+                if let current = state.currentItem {
                     Text("Checking \(current.name)…").lineLimit(1)
                 }
                 Spacer()
@@ -256,6 +300,17 @@ struct CVECheckerView: View {
             }.font(.caption).foregroundStyle(.secondary)
         }
     }
+    private var emptyState: some View {
+        WorkspaceEmptyState(title: emptyTitle, systemImage: search.isEmpty ? "shield" : "magnifyingglass",
+                            description: Text(emptyDescription)) {
+            if !search.isEmpty {
+                Button("Clear Search") { state.searchText = "" }
+            } else if state.filter != .all, !items.isEmpty {
+                Button("Show All Software") { state.filter = .all }
+            }
+        }
+    }
+
     private var emptyTitle: String {
         if !search.isEmpty { return "No matching software" }
         switch state.filter {
@@ -283,14 +338,22 @@ struct CVECheckerView: View {
     }
     private func pendingStatus(_ item: CVEInventoryItem) -> String {
         if item.target == nil { return "Not covered" }
-        if state.currentItemID == item.id { return "Checking…" }
+        if state.checkingItemIDs.contains(item.id) { return "Checking…" }
         return state.running ? "Waiting" : "Not checked"
     }
+    private var inventorySummary: String {
+        [
+            WorkspaceSummary.count(store.apps.count, "app", "apps"),
+            WorkspaceSummary.count(store.homebrewPackages.count, "Homebrew package", "Homebrew packages"),
+            WorkspaceSummary.count(store.developerPackages.count, "developer package", "developer packages")
+        ].joined(separator: " · ")
+    }
+
     private var coverageSheet: some View {
         VStack(spacing: 0) {
             WorkspaceSummary(
                 title: "Coverage & Privacy",
-                detail: "\(apps.count) apps · \(homebrew.count) Homebrew packages · \(packages.count) developer packages",
+                detail: inventorySummary,
                 systemImage: "checkmark.shield"
             )
             ScrollView {

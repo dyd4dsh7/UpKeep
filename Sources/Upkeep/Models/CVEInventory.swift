@@ -77,13 +77,32 @@ struct CVEInventoryItem: Identifiable, Hashable, Sendable {
     }
 }
 
-struct CVEInventoryResult: Identifiable, Sendable {
+/// The ordered list and ID lookup retain the same immutable result.
+final class CVEInventoryResult: Identifiable, Sendable {
     let item: CVEInventoryItem
     let advisories: [CVEAdvisory]
     let failure: String?
     var id: String { item.id }
     var supported: Bool { item.target != nil }
-    var advisoryGroups: [CVEAdvisoryGroup] { CVEAdvisoryGroup.grouped(advisories) }
+    let advisoryGroups: [CVEAdvisoryGroup]
+    let highestSeverity: CVESeverityRating?
+
+    init(item: CVEInventoryItem, advisories: [CVEAdvisory], failure: String?) {
+        self.item = item
+        self.advisories = advisories
+        self.failure = failure
+        advisoryGroups = CVEAdvisoryGroup.grouped(advisories)
+        highestSeverity = advisories.isEmpty ? nil : CVESeverityRating.highest(advisoryGroups.compactMap(\.severity))
+    }
+
+    init(item: CVEInventoryItem, reusing previous: CVEInventoryResult) {
+        self.item = item
+        advisories = previous.advisories
+        failure = previous.failure
+        advisoryGroups = previous.advisoryGroups
+        highestSeverity = previous.highestSeverity
+    }
+
     var sortPriority: Int {
         if !advisories.isEmpty { return 0 }
         if supported && failure != nil { return 1 }

@@ -38,54 +38,80 @@ enum CVEUpdateAction {
 
 @MainActor extension UpkeepStore {
     func cveUpdateAction(for item: CVEInventoryItem) -> CVEUpdateAction? {
-        guard cveScanState.results.contains(where: {
-            !$0.advisories.isEmpty && $0.item.hasSameCheckIdentity(as: item)
-        }) else { return nil }
-        if let app = apps.first(where: { item.hasSameCheckIdentity(as: CVEInventoryItem($0)) }),
+        guard let result = cveScanState.resultsByID[item.id], !result.advisories.isEmpty,
+              result.item.hasSameCheckIdentity(as: item) else { return nil }
+        return currentOffer(for: item)
+    }
+
+    private func currentOffer(for item: CVEInventoryItem) -> CVEUpdateAction? {
+        if let id = item.id.removingPrefix("app|"), let app = app(forID: id),
+           item.hasSameCheckIdentity(as: CVEInventoryItem(app)),
            let update = visibleUpdate(for: app),
            item.hasSameCheckIdentity(as: CVEInventoryItem(update.app)) {
             return .application(update)
         }
-        if let package = homebrewPackages.first(where: { item.hasSameCheckIdentity(as: CVEInventoryItem($0)) }),
-           package.isOutdated, !isExcluded(package) {
+        if let id = item.id.removingPrefix("brew|"), let package = homebrewPackage(forID: id),
+           package.isOutdated, item.hasSameCheckIdentity(as: CVEInventoryItem(package)), !isExcluded(package) {
             return .homebrew(package)
         }
-        if let package = developerPackages.first(where: { item.hasSameCheckIdentity(as: CVEInventoryItem($0)) }),
-           package.isOutdated, !isExcluded(package) {
+        if let id = item.id.removingPrefix("developer|"), let package = developerPackage(forID: id),
+           package.isOutdated, item.hasSameCheckIdentity(as: CVEInventoryItem(package)), !isExcluded(package) {
             return .developer(package)
         }
         return nil
     }
 
     /// All findings, independent of the checker's current search/filter. One update per installation.
-    var cveBatchUpdateItems: [BatchUpdateItem] {
-        let actions = cveScanState.results.compactMap { cveUpdateAction(for: $0.item) }
-            .filter { !isUpdatingCVESoftware($0) }
-        let representedCasks = Set(actions.compactMap { action -> String? in
-            if case let .application(update) = action { return update.homebrewToken }
-            return nil
-        })
-        var seen: Set<String> = []
-        return actions.compactMap { action -> BatchUpdateItem? in
-            if case let .homebrew(package) = action, package.kind == .cask,
-               representedCasks.contains(package.token) { return nil }
+    private var cveBatchOffers: [String: BatchUpdateItem] {
+        var offers: [String: BatchUpdateItem] = [:]
+        var representedCasks = Set<String>()
+        var caskIDs: [String: String] = [:]
+        for result in cveScanState.results where !result.advisories.isEmpty {
+            guard let action = currentOffer(for: result.item), !isUpdatingCVESoftware(action) else { continue }
             let item = action.batchItem
-            return seen.insert(item.id).inserted ? item : nil
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            let id = item.id
+            guard offers[id] == nil else { continue }
+            offers[id] = item
+            if case let .application(update) = item, let token = update.homebrewToken {
+                representedCasks.insert(token)
+            } else if case let .homebrew(package) = item, package.kind == .cask {
+                caskIDs[package.token] = id
+            }
+        }
+        for token in representedCasks {
+            if let id = caskIDs[token] { offers.removeValue(forKey: id) }
+        }
+        return offers
+    }
+
+    var cveBatchUpdateCount: Int { cveBatchOffers.count }
+
+    var cveBatchUpdateItems: [BatchUpdateItem] {
+        cveBatchOffers.values.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
     }
 
     func performCVEBatchUpdates(_ reviewed: [BatchUpdateItem]) async -> BatchUpdateSummary {
-        let current = Dictionary(uniqueKeysWithValues: cveBatchUpdateItems.map { ($0.id, $0) })
+        // Revalidate current offers just before installation, preserving review order.
+        let current = cveBatchOffers
         var seen: Set<String> = []
-        let unique = reviewed.filter { seen.insert($0.id).inserted }
-        let valid = unique.filter { current[$0.id] == $0 }
-        let changed = unique.filter { current[$0.id] != $0 }.map {
-            BatchUpdateResult(item: $0, outcome: .failed,
-                detail: "This update offer or installed version changed, was excluded, or is already in progress. Refresh and review it again.")
+        var valid: [BatchUpdateItem] = []
+        var changed: [BatchUpdateResult] = []
+        for item in reviewed {
+            let id = item.id
+            guard seen.insert(id).inserted else { continue }
+            if current[id] == item {
+                valid.append(item)
+            } else {
+                changed.append(BatchUpdateResult(item: item, outcome: .failed,
+                    detail: "This update offer or installed version changed, was excluded, or is already in progress. Refresh and review it again."))
+            }
         }
         let summary = await performBatchUpdates(valid)
         refreshCVEsAutomatically()
-        return BatchUpdateSummary(results: summary.results + changed)
+        return changed.isEmpty ? summary : BatchUpdateSummary(results: summary.results + changed)
     }
 
     func isUpdatingCVESoftware(_ action: CVEUpdateAction) -> Bool {

@@ -122,15 +122,20 @@ final class UpkeepStore: ObservableObject {
     private var isRootChangeScheduled = false
     private var didStart = false
     private let startedAt = Date()
-    private var appListProjection = ListProjectionCache<InstalledApp, ListProjectionKey<String>>()
-    private var adoptableListProjection = ListProjectionCache<AdoptableApp, ListProjectionKey<String>>()
-    private var developerListProjection = ListProjectionCache<DeveloperPackage, ListProjectionKey<DeveloperListFilterKey>>()
-    private var homebrewListProjection = ListProjectionCache<HomebrewPackage, ListProjectionKey<HomebrewFilter>>()
-    private var primaryCountProjection: (inventory: UInt64, exclusions: UInt64, expiresAt: Date?, value: Int)?
-    private var applicationCountProjection: (apps: UInt64, homebrew: UInt64, updates: UInt64, counts: [SidebarDestination: Int])?
-    private struct VisibleUpdateCountKey: Equatable { let apps, homebrew, updates, exclusions: UInt64 }
+    private let cveProjection = ListProjectionCache<CVEInventoryItem, UInt64>()
+    private let adoptionProjection = ProjectionCache<InventorySnapshot<AdoptableApp>, VisibleUpdateCountKey>()
+    private let developerListProjection = ListProjectionCache<DeveloperPackage, ListProjectionKey<DeveloperListFilterKey>>()
+    private let homebrewListProjection = ListProjectionCache<HomebrewPackage, ListProjectionKey<HomebrewFilter>>()
+    private struct VisibleInventory {
+        let plan: UpdatePlan
+        // Manual developer updates count towards badges but cannot enter the batch.
+        let developer: [DeveloperPackage]
+        let total: Int
+    }
+    private var visibleProjection: (inventory: UInt64, exclusions: UInt64, expiresAt: Date?, value: VisibleInventory)?
+    private var applicationCountProjection: (generation: UInt64, counts: [SidebarDestination: Int])?
+    private struct VisibleUpdateCountKey: Equatable { let generation, exclusions: UInt64 }
     private var visibleUpdateCountProjection: (key: VisibleUpdateCountKey, expiresAt: Date?, counts: [SidebarDestination: Int])?
-    private var searchProjection: (generation: UInt64, query: String, results: GlobalSearchResults)?
     private var versionCache: [String: [String]] = [:]
     private var versionCacheRequests: [String: UUID] = [:]
     /// Tries automatic updates again after they waited for power or a network.
@@ -191,10 +196,10 @@ final class UpkeepStore: ObservableObject {
         if mutationCoordinator.isBusy(mutationTargets(for: .application(update))) { return true }
         if isWorking(.applicationUpdate(update.id)) { return true }
         guard let token = update.homebrewToken else { return false }
-        if let package = homebrewPackages.first(where: { $0.kind == .cask && $0.token == token }) {
+        if let package = homebrewCask(token: token) {
             return isWorking(.homebrewPackage(package.id))
         }
-        if let item = adoptableApps.first(where: { $0.caskToken == token && $0.app.id == update.app.id }) {
+        if let item = adoptableApp(for: update.app), item.caskToken == token {
             return isWorking(.homebrewAdoption(item.id))
         }
         return false
@@ -207,57 +212,60 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
-    var globalSearchResults: GlobalSearchResults {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cached = searchProjection, cached.generation == library.generation, cached.query == query {
-            return cached.results
+    var globalSearchResults: GlobalSearchResults { GlobalSearch(store: self).results }
+
+    var visibleUpdates: [AvailableUpdate] { visibleInventory.plan.applicationUpdates }
+    var filteredUpdates: [AvailableUpdate] { matching(visibleUpdates, name: { $0.app.name }) }
+    var adoptionSnapshot: InventorySnapshot<AdoptableApp> {
+        let key = VisibleUpdateCountKey(generation: library.adoptableGeneration &+ library.appUpdateGeneration,
+                                        exclusions: settings.exclusionCacheRevision)
+        return adoptionProjection.values(for: key, expiresAt: settings.nextExclusionExpiration) {
+            let updated = Set(adoptableApps.compactMap { visibleUpdate(for: $0.app)?.id })
+            let sorted = adoptableApps.sorted { left, right in
+                let leftUpdated = updated.contains(left.id)
+                if leftUpdated != updated.contains(right.id) { return leftUpdated }
+                return left.app.name.localizedStandardCompare(right.app.name) == .orderedAscending
+            }
+            return InventorySnapshot(sorted) { updated.contains($0.id) }
         }
-        let results = GlobalSearch(store: self).results
-        searchProjection = (library.generation, query, results)
-        return results
     }
 
-    var visibleUpdates: [AvailableUpdate] { updates.filter { !isExcluded($0) } }
-    var filteredUpdates: [AvailableUpdate] { matching(visibleUpdates, name: { $0.app.name }) }
-    var filteredApps: [InstalledApp] {
-        appListProjection.values(for: ListProjectionKey(generation: library.appGeneration, query: searchText, filter: "")) {
-            matching(apps, name: \InstalledApp.name)
-        }
-    }
-    var filteredAdoptableApps: [AdoptableApp] {
-        adoptableListProjection.values(for: ListProjectionKey(generation: library.adoptableGeneration, query: searchText, filter: "")) {
-            matching(adoptableApps, name: { $0.app.name })
-        }
-    }
-    var outdatedPackageCount: Int { homebrewPackages.count { $0.isOutdated && !isExcluded($0) } }
-    var outdatedDeveloperPackageCount: Int { developerPackages.count { $0.isOutdated && !isExcluded($0) } }
-    var outdatedLocalModelCount: Int { localModels.count { $0.isOutdated && !isExcluded($0) } }
-    var totalUpdateCount: Int {
+    var outdatedPackageCount: Int { updatePlan.homebrewUpdates.count }
+    var visibleDeveloperUpdates: [DeveloperPackage] { visibleInventory.developer }
+    var outdatedDeveloperPackageCount: Int { visibleDeveloperUpdates.count }
+    var outdatedLocalModelCount: Int { updatePlan.modelUpdates.count }
+    var totalUpdateCount: Int { visibleInventory.total }
+
+    private var visibleInventory: VisibleInventory {
         // Casks match apps by name, so the app list is an input too.
         let inventory = library.primaryUpdateGeneration &+ library.appGeneration
         let exclusions = settings.exclusionCacheRevision
         let now = Date()
-        if let cached = primaryCountProjection, cached.inventory == inventory,
+        if let cached = visibleProjection, cached.inventory == inventory,
            cached.exclusions == exclusions, cached.expiresAt.map({ now < $0 }) ?? true {
             return cached.value
         }
-        let value = UpdatePlan.primaryUpdateCount(
-            applicationUpdates: visibleUpdates,
-            homebrewUpdates: visibleHomebrewUpdates,
+        let developer = developerPackages.filter { $0.isOutdated && !isExcluded($0) }
+        let plan = UpdatePlan(
+            applicationUpdates: updates.filter { !isExcluded($0) },
+            homebrewUpdates: homebrewPackages.filter { $0.isOutdated && !isExcluded($0) },
             macOSUpdates: macOSUpdates,
-            developerUpdates: developerPackages.filter { $0.isOutdated && !isExcluded($0) },
-            modelUpdates: visibleOutdatedLocalModels
+            developerUpdates: developer.filter(\.canUpdateAutomatically),
+            modelUpdates: localModels.filter { $0.isOutdated && !isExcluded($0) }
         )
-        primaryCountProjection = (inventory, exclusions, settings.nextExclusionExpiration, value)
+        let total = plan.primaryUpdateCount + (developer.count - plan.developerUpdates.count)
+        let value = VisibleInventory(plan: plan, developer: developer, total: total)
+        visibleProjection = (inventory, exclusions, settings.nextExclusionExpiration, value)
         return value
     }
 
     var filteredDeveloperPackages: [DeveloperPackage] {
         let filter = DeveloperListFilterKey(manager: developerManagerFilter, showCurrent: settings.showCurrentDeveloperPackages)
         return developerListProjection.values(for: ListProjectionKey(generation: library.developerGeneration, query: searchText, filter: filter)) {
-            matching(developerPackages.filter {
-                (settings.showCurrentDeveloperPackages || $0.isOutdated) && developerManagerFilter.includes($0.manager)
-            }, name: { $0.name })
+            let scoped = filter.showCurrent && filter.manager == .all ? developerPackages : developerPackages.filter {
+                (filter.showCurrent || $0.isOutdated) && filter.manager.includes($0.manager)
+            }
+            return matching(scoped, name: { $0.name })
         }
     }
 
@@ -290,14 +298,16 @@ final class UpkeepStore: ObservableObject {
         errorMessage = nil
         do {
             let estimate = try await dependencies.packageCleanup.scan(target)
+            guard !Task.isCancelled else { return nil }
             DiagnosticsStore.shared.record(.info, category: .command, "Package cleanup scan completed", metadata: [
                 "Manager": target.title,
-                "Scanned size": ByteCountFormatter.string(fromByteCount: estimate.bytes, countStyle: .file),
+                estimate.measurementTitle: estimate.formattedSize,
                 "Duration": formattedDiagnosticDuration(since: startedAt)
             ])
             refreshDiagnostics()
             return estimate
         } catch {
+            guard !Task.isCancelled else { return nil }
             if let onError { onError(error.localizedDescription) }
             else { errorMessage = error.localizedDescription }
             DiagnosticsStore.shared.record(.error, category: .command, "Package cleanup scan failed", metadata: [
@@ -353,29 +363,10 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
-    var visibleOutdatedLocalModels: [LocalLLMModel] {
-        localModels.filter { $0.isOutdated && !isExcluded($0) }
-    }
-
+    var visibleOutdatedLocalModels: [LocalLLMModel] { updatePlan.modelUpdates }
     var availableBatchUpdateItems: [BatchUpdateItem] { updatePlan.batchItems }
-
     var recommendedBatchUpdateItems: [BatchUpdateItem] { updatePlan.recommendedBatchItems }
-
-    private var visibleHomebrewUpdates: [HomebrewPackage] {
-        homebrewPackages.filter { $0.isOutdated && !isExcluded($0) }
-    }
-
-    var updatePlan: UpdatePlan {
-        UpdatePlan(
-            applicationUpdates: visibleUpdates,
-            homebrewUpdates: visibleHomebrewUpdates,
-            macOSUpdates: macOSUpdates,
-            developerUpdates: developerPackages.filter {
-                $0.isOutdated && $0.canUpdateAutomatically && !isExcluded($0)
-            },
-            modelUpdates: visibleOutdatedLocalModels
-        )
-    }
+    var updatePlan: UpdatePlan { visibleInventory.plan }
 
     var filteredHomebrewPackages: [HomebrewPackage] {
         let key = ListProjectionKey(generation: library.homebrewGeneration,
@@ -387,8 +378,8 @@ final class UpkeepStore: ObservableObject {
             query: searchText, filter: homebrewFilter)
         return homebrewListProjection.values(for: key,
             expiresAt: homebrewFilter == .updates ? settings.nextExclusionExpiration : nil) {
-            let scoped = homebrewPackages.filter { package in
-                switch homebrewFilter {
+            let scoped = key.filter == .all ? homebrewPackages : homebrewPackages.filter { package in
+                switch key.filter {
                 case .all: true
                 case .updates: package.isOutdated && !isExcluded(package)
                 case .requested: !package.isDependency
@@ -412,6 +403,10 @@ final class UpkeepStore: ObservableObject {
     func visibleUpdate(for app: InstalledApp) -> AvailableUpdate? {
         guard let update = library.update(for: app.id), !isExcluded(update) else { return nil }
         return update
+    }
+
+    private func homebrewCask(token: String) -> HomebrewPackage? {
+        homebrewPackage(forID: "\(HomebrewPackageKind.cask.rawValue):\(token)")
     }
 
     func homebrewPackage(forID id: String) -> HomebrewPackage? {
@@ -447,10 +442,8 @@ final class UpkeepStore: ObservableObject {
     /// Counts for every `applicationSourceDestinations` entry, computed in one
     /// pass over `apps` and cached until apps, Homebrew packages or updates change.
     func applicationSourceCounts() -> [SidebarDestination: Int] {
-        let key = (apps: library.appGeneration, homebrew: library.homebrewGeneration,
-                   updates: library.primaryUpdateGeneration)
-        if let cached = applicationCountProjection, cached.apps == key.apps,
-           cached.homebrew == key.homebrew, cached.updates == key.updates {
+        let generation = library.applicationSourceGeneration
+        if let cached = applicationCountProjection, cached.generation == generation {
             return cached.counts
         }
         var counts = Dictionary(uniqueKeysWithValues: Self.applicationSourceDestinations.map { ($0, 0) })
@@ -459,7 +452,7 @@ final class UpkeepStore: ObservableObject {
                 counts[destination, default: 0] += 1
             }
         }
-        applicationCountProjection = (key.apps, key.homebrew, key.updates, counts)
+        applicationCountProjection = (generation, counts)
         return counts
     }
 
@@ -490,23 +483,7 @@ final class UpkeepStore: ObservableObject {
     }
 
     func sources(for app: InstalledApp) -> [UpdateSource] {
-        var detected = Set<UpdateSource>()
-        let update = library.update(for: app.id)
-        if let update {
-            detected.formUnion(update.candidates.map(\.source))
-        }
-        if app.updateManagement == .appStore { detected.insert(.appStore) }
-        if app.updateManagement == .microsoftAutoUpdate, app.usesDeveloperUpdateService { detected.insert(.developer) }
-        if homebrewPackage(for: app) != nil { detected.insert(.homebrew) }
-        if app.updateManagement == .direct {
-            if app.usesDeveloperUpdateService { detected.insert(.developer) }
-            if app.sparkleFeedURL != nil { detected.insert(.sparkle) }
-            if app.githubRepository != nil { detected.insert(.github) }
-        }
-        let preferredOrder: [UpdateSource] = [.appStore, .homebrew, .developer, .sparkle, .github]
-        let ordered = preferredOrder.filter(detected.contains)
-        guard let primary = update?.source else { return ordered }
-        return [primary] + ordered.filter { $0 != primary }
+        library.sourceLookup.sources(for: app)
     }
 
     /// Sidebar badge: pending updates that are not skipped or ignored. Pages
@@ -516,10 +493,10 @@ final class UpkeepStore: ObservableObject {
         switch destination {
         case .updates: totalUpdateCount
         case .allApps: visibleUpdates.count
-        case .adoptable: adoptableApps.count { visibleUpdate(for: $0.app) != nil }
+        case .adoptable: adoptionSnapshot.updateCount
         case .homebrewPackages: outdatedPackageCount
         case .macOSUpdates: macOSUpdates.count { !$0.isFullInstaller }
-        case .history, .cveChecker, .postQuantum: 0
+        case .history, .cveChecker, .postQuantum, .duplicates: 0
         case .developerPackages: outdatedDeveloperPackageCount
         case .localModels: outdatedLocalModelCount
         default: visibleUpdateSourceCounts()[destination]
@@ -530,8 +507,8 @@ final class UpkeepStore: ObservableObject {
     /// Visible (non-excluded) update counts per `applicationSourceDestinations`
     /// entry, computed in one pass and cached until inventory or exclusions change.
     func visibleUpdateSourceCounts() -> [SidebarDestination: Int] {
-        let key = VisibleUpdateCountKey(apps: library.appGeneration, homebrew: library.homebrewGeneration,
-            updates: library.primaryUpdateGeneration, exclusions: settings.exclusionCacheRevision)
+        let key = VisibleUpdateCountKey(generation: library.applicationSourceGeneration,
+                                        exclusions: settings.exclusionCacheRevision)
         let now = Date()
         if let cached = visibleUpdateCountProjection, cached.key == key,
            cached.expiresAt.map({ now < $0 }) ?? true {
@@ -557,9 +534,19 @@ final class UpkeepStore: ObservableObject {
         if ownedRun && didStart { SelfUpdateController.shared.checkAutomatically() }
     }
 
+    var cveInventoryGeneration: UInt64 {
+        library.appGeneration &+ library.homebrewGeneration &+ library.developerGeneration
+    }
+
     var cveInventory: [CVEInventoryItem] {
-        apps.map(CVEInventoryItem.init) + homebrewPackages.map(CVEInventoryItem.init)
-            + developerPackages.map(CVEInventoryItem.init)
+        cveProjection.values(for: cveInventoryGeneration) {
+            var items: [CVEInventoryItem] = []
+            items.reserveCapacity(apps.count + homebrewPackages.count + developerPackages.count)
+            items.append(contentsOf: apps.lazy.map(CVEInventoryItem.init))
+            items.append(contentsOf: homebrewPackages.lazy.map(CVEInventoryItem.init))
+            items.append(contentsOf: developerPackages.lazy.map(CVEInventoryItem.init))
+            return items
+        }
     }
 
     func makeCVEClient() -> CVEInventoryClient {
@@ -689,30 +676,23 @@ final class UpkeepStore: ObservableObject {
                 || report.failedRuntimes.contains(previous.runtime) || owned.contains(previous.runtime)
                 || !runtimes.contains(previous.runtime) { merged[previous.id] = previous }
             localModels = merged.values.sorted(by: ScanResultReconciliation.modelOrder)
-            if needsReselection(selectedLocalModelID, in: localModels.map(\.id)) {
+            if needsModelSelection {
                 selectedLocalModelID = localModels.first?.id
             }
         case let .developerPackages(report, managers):
             if scanState.firstResultSeconds == nil { scanState.firstResultSeconds = Date().timeIntervalSince(started) }
             let checkedManagers = managers.filter { scanState.sourceRevisions["developer|\($0.rawValue)", default: 0] <= revision }
-            let previous = developerPackages.filter { checkedManagers.contains($0.manager) }
-            developerPackages = developerPackages.filter { !checkedManagers.contains($0.manager) }
-                + ScanResultReconciliation.developerPackages(fresh: report.packages.filter { checkedManagers.contains($0.manager) },
-                    previous: previous, failedManagers: report.failedManagers,
-                    failedExecutablePaths: report.failedExecutablePaths)
-            developerPackages.sort(by: ScanResultReconciliation.developerOrder)
-            installedDeveloperManagers = Array(Set(installedDeveloperManagers.filter {
-                !checkedManagers.contains($0) || report.failedManagers.contains($0)
-            }).union(report.installedManagers.filter { checkedManagers.contains($0) })).sorted { $0.rawValue < $1.rawValue }
+            applyDeveloperResults(report, for: checkedManagers)
         case let .macOS(report, includeInstallers, includePrereleases):
             if scanState.firstResultSeconds == nil { scanState.firstResultSeconds = Date().timeIntervalSince(started) }
-            let previous = macOSUpdates
-            let updatesPart = report.updatesSucceeded ? report.updates.filter { !$0.isFullInstaller }
-                : previous.filter { !$0.isFullInstaller }
-            let installersPart = !includeInstallers ? [] : report.installersSucceeded
-                ? report.updates.filter(\.isFullInstaller) : previous.filter(\.isFullInstaller)
-            macOSUpdates = (updatesPart + installersPart).filter { includePrereleases || !$0.isBeta }
-            scanState.macOSStatus = report.updatesSucceeded ? .succeeded : .failed
+            let status: ScanStatus = report.updatesSucceeded ? .succeeded : .failed
+            let next = ScanResultReconciliation.macOS(
+                fresh: report.updates, previous: macOSUpdates, updates: status,
+                installers: includeInstallers ? (report.installersSucceeded ? .succeeded : .failed) : .disabled,
+                includePrereleases: includePrereleases
+            )
+            if macOSUpdates != next { macOSUpdates = next }
+            scanState.macOSStatus = status
         case let .homebrewInventory(packages):
             if scanState.firstResultSeconds == nil { scanState.firstResultSeconds = Date().timeIntervalSince(started) }
             homebrewPackages = preservingOwnedHomebrewPackages(packages, after: revision)
@@ -728,8 +708,9 @@ final class UpkeepStore: ObservableObject {
             if scanState.firstResultSeconds == nil { scanState.firstResultSeconds = Date().timeIntervalSince(started) }
             scanState.progress = ScanProgress(completed: completed, total: total, lastSource: source)
             guard scanState.sourceRevisions["app|\(appID)|\(source.rawValue)", default: 0] <= revision else { return }
-            guard let app = apps.first(where: { $0.id == appID }) else { return }
-            var candidates = updates.first(where: { $0.app.id == appID })?.candidates ?? []
+            guard let app = library.app(forID: appID) else { return }
+            let previous = library.update(for: appID)
+            var candidates = previous?.candidates ?? []
             if warning == nil {
                 candidates.removeAll { $0.source == source }
                 scanState.failedAppSources[appID]?.remove(source)
@@ -738,11 +719,14 @@ final class UpkeepStore: ObservableObject {
             }
             if let update { candidates.append(contentsOf: update.candidates) }
             candidates = candidates.filter { $0.isNewer(than: app) }
-            // Work on a local copy and publish once, only when something changed.
+            // Most sources have no change. Avoid copying and comparing the
+            // entire list for every completed check.
+            let replacement = candidates.isEmpty ? nil : AvailableUpdate(app: app, candidates: candidates)
+            guard replacement != previous else { return }
             var next = updates
-            next.removeAll { $0.app.id == appID }
-            if !candidates.isEmpty { Self.insertSortedByName(AvailableUpdate(app: app, candidates: candidates), into: &next) }
-            if next != updates { updates = next }
+            if previous != nil { next.removeAll { $0.app.id == appID } }
+            if let replacement { Self.insertSortedByName(replacement, into: &next) }
+            updates = next
         }
     }
 
@@ -787,8 +771,11 @@ final class UpkeepStore: ObservableObject {
         }
         let history = await dependencies.history.records()
         let protectedKeys = Set(scanState.sourceRevisions.filter { $0.value > revision }.keys)
-        let protectedUpdates = updates
-        let protectedApps = Dictionary(apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let hasProtectedApps = protectedKeys.contains { $0.hasPrefix("app|") }
+        let protectedUpdates = hasProtectedApps
+            ? Dictionary(updates.map { ($0.app.id, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
+        let protectedApps = hasProtectedApps
+            ? Dictionary(apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
         let protectedFailures = scanState.failedAppSources
         recordScanFreshness(report, settings: scanSettings, protecting: protectedKeys)
         scanState.completedCheckState = UpdateCheckState.completed(report: report, settings: scanSettings)
@@ -799,14 +786,15 @@ final class UpkeepStore: ObservableObject {
             settings.migrateExclusion(from: legacyExclusionKey(for: app), to: exclusionKey(for: app))
         }
         updates = mergedUpdates(from: report)
-        if !protectedKeys.isEmpty {
+        if hasProtectedApps {
             var restored: [AvailableUpdate] = []
-            for app in apps {
+            var restoredApps = apps
+            for (index, app) in apps.enumerated() {
                 let sources = Set(UpdateSource.allCases.filter { protectedKeys.contains("app|\(app.id)|\($0.rawValue)") })
                 let installed = sources.isEmpty ? app : protectedApps[app.id] ?? app
-                if !sources.isEmpty, let index = apps.firstIndex(where: { $0.id == app.id }) { apps[index] = installed }
-                var candidates = updates.first { $0.app.id == app.id }?.candidates.filter { !sources.contains($0.source) } ?? []
-                candidates += protectedUpdates.first { $0.app.id == app.id }?.candidates.filter { sources.contains($0.source) } ?? []
+                if !sources.isEmpty { restoredApps[index] = installed }
+                var candidates = library.update(for: app.id)?.candidates.filter { !sources.contains($0.source) } ?? []
+                candidates += protectedUpdates[app.id]?.candidates.filter { sources.contains($0.source) } ?? []
                 candidates = candidates.filter { $0.isNewer(than: installed) }
                 if !candidates.isEmpty { restored.append(AvailableUpdate(app: installed, candidates: candidates)) }
                 var failures = scanState.failedAppSources[app.id] ?? []
@@ -814,39 +802,48 @@ final class UpkeepStore: ObservableObject {
                 failures.formUnion((protectedFailures[app.id] ?? []).intersection(sources))
                 scanState.failedAppSources[app.id] = failures.isEmpty ? nil : failures
             }
+            apps = restoredApps
             updates = restored.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
         }
-        let protectedHomebrewPackages = homebrewPackages.filter {
-            protectedKeys.contains("homebrew|\($0.kind.rawValue)|\($0.token)")
-        }
+        var nextPackages = homebrewPackages
+        var nextAdoptable = adoptableApps
         switch report.homebrewInventoryStatus {
         case .disabled:
-            homebrewPackages = []
-            adoptableApps = []
+            nextPackages = []
+            nextAdoptable = []
         case .failed:
             break
         case .succeeded:
-            homebrewPackages = report.homebrewPackages
-            if report.homebrewCatalogStatus == .succeeded { adoptableApps = report.adoptableApps }
-            else if report.homebrewCatalogStatus == .disabled { adoptableApps = [] }
+            nextPackages = report.homebrewPackages
+            if report.homebrewCatalogStatus == .succeeded { nextAdoptable = report.adoptableApps }
+            else if report.homebrewCatalogStatus == .disabled { nextAdoptable = [] }
         }
-        for package in protectedHomebrewPackages {
-            homebrewPackages.removeAll { $0.id == package.id }
-            homebrewPackages.append(package)
-        }
-        let registeredCasks = Set(homebrewPackages.filter { $0.kind == .cask }.map(\.token))
-        adoptableApps.removeAll { registeredCasks.contains($0.caskToken) }
-        homebrewPackages.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-        macOSUpdates = ScanResultReconciliation.macOS(report, previous: macOSUpdates)
-        updateHistory = history
+        homebrewPackages = preservingOwnedHomebrewPackages(nextPackages, after: revision)
+        let registeredCasks = Set(homebrewPackages.lazy.filter { $0.kind == .cask }.map(\.token))
+        adoptableApps = nextAdoptable.filter { !registeredCasks.contains($0.caskToken) }
+        let nextSystem = ScanResultReconciliation.macOS(report, previous: macOSUpdates,
+                                                        includePrereleases: scanSettings.includePrereleaseUpdates)
+        if macOSUpdates != nextSystem { macOSUpdates = nextSystem }
+        if updateHistory != history { updateHistory = history }
         let protectedManagers = Set(DeveloperPackageManager.allCases.filter { protectedKeys.contains("developer|\($0.rawValue)") })
-        let ownedPackages = developerPackages.filter { protectedManagers.contains($0.manager) }
-        developerPackages = (ScanResultReconciliation.developer(report, previous: developerPackages).filter { !protectedManagers.contains($0.manager) } + ownedPackages).sorted(by: ScanResultReconciliation.developerOrder)
-        installedDeveloperManagers = Array(Set(report.installedDeveloperManagers.filter { !protectedManagers.contains($0) })
+        var nextDeveloper = ScanResultReconciliation.developer(report, previous: developerPackages)
+        if !protectedManagers.isEmpty {
+            nextDeveloper.removeAll { protectedManagers.contains($0.manager) }
+            nextDeveloper += developerPackages.filter { protectedManagers.contains($0.manager) }
+            nextDeveloper.sort(by: ScanResultReconciliation.developerOrder)
+        }
+        if developerPackages != nextDeveloper { developerPackages = nextDeveloper }
+        let nextManagers = Array(Set(report.installedDeveloperManagers.filter { !protectedManagers.contains($0) })
             .union(installedDeveloperManagers.filter { protectedManagers.contains($0) })).sorted { $0.rawValue < $1.rawValue }
+        if installedDeveloperManagers != nextManagers { installedDeveloperManagers = nextManagers }
         let protectedRuntimes = Set(LocalModelRuntime.allCases.filter { protectedKeys.contains("model.runtime|\($0.rawValue)") })
-        let ownedModels = localModels.filter { protectedRuntimes.contains($0.runtime) }
-        localModels = (ScanResultReconciliation.models(report, previous: localModels).filter { !protectedRuntimes.contains($0.runtime) } + ownedModels).sorted(by: ScanResultReconciliation.modelOrder)
+        var nextModels = ScanResultReconciliation.models(report, previous: localModels)
+        if !protectedRuntimes.isEmpty {
+            nextModels.removeAll { protectedRuntimes.contains($0.runtime) }
+            nextModels += localModels.filter { protectedRuntimes.contains($0.runtime) }
+            nextModels.sort(by: ScanResultReconciliation.modelOrder)
+        }
+        if localModels != nextModels { localModels = nextModels }
         let verifiedApps = report.apps.filter { app in
             guard !UpdateSource.allCases.contains(where: {
                 protectedKeys.contains("app|\(app.id)|\($0.rawValue)")
@@ -867,11 +864,12 @@ final class UpkeepStore: ObservableObject {
             at: report.checkedAt
         )
         // Forget check records for items that are no longer installed.
-        settings.pruneCheckRecords(
-            keepingItemKeys: Set(apps.map(exclusionKey(for:)) + homebrewPackages.map(exclusionKey(for:))
-                + developerPackages.map(exclusionKey(for:)) + localModels.map(exclusionKey(for:))),
-            appIDs: Set(apps.map(\.id))
-        )
+        var itemKeys = Set(apps.lazy.map(exclusionKey(for:)))
+        itemKeys.formUnion(homebrewPackages.lazy.map(exclusionKey(for:)))
+        itemKeys.formUnion(developerPackages.lazy.map(exclusionKey(for:)))
+        itemKeys.formUnion(localModels.lazy.map(exclusionKey(for:)))
+        settings.pruneCheckRecords(keepingItemKeys: itemKeys, appIDs: Set(apps.lazy.map(\.id)),
+                                   report: report, protecting: protectedKeys)
         scanWarnings = reconciledScanWarnings(report.warnings, protectedKeys: protectedKeys)
         if scanState.completedCheckState == .complete,
            (scanState.failedAppSources.values.contains(where: { !$0.isEmpty })
@@ -883,12 +881,16 @@ final class UpkeepStore: ObservableObject {
         }
         lastChecked = report.checkedAt
         settings.lastCompletedScanDate = report.checkedAt
-        if selectedPackageID == nil, !selectionClearedByUninstall { selectedPackageID = filteredHomebrewPackages.first?.id }
-        if needsReselection(selectedDeveloperPackageID, in: developerPackages.map(\.id)) {
-            selectedDeveloperPackageID = developerPackages.first?.id
-            selectedDeveloperVersion = developerPackages.first?.latestVersion ?? ""
+        if selectedPackageID == nil, !selectionClearedByUninstall {
+            let advanced = settings.sidebarViewMode == .advanced
+            selectedPackageID = filteredHomebrewPackages.first { advanced || !$0.isDependency }?.id
         }
-        if needsReselection(selectedLocalModelID, in: localModels.map(\.id)) {
+        if needsDeveloperPackageSelection {
+            let first = filteredDeveloperPackages.first
+            selectedDeveloperPackageID = first?.id
+            selectedDeveloperVersion = first?.latestVersion ?? ""
+        }
+        if needsModelSelection {
             selectedLocalModelID = localModels.first?.id
         }
         refreshDiagnostics()
@@ -899,18 +901,10 @@ final class UpkeepStore: ObservableObject {
     func verifyAppleSiliconMigration(_ app: InstalledApp) async -> AppleSiliconVerification {
         let installed = await dependencies.applicationDiscovery.discover(at: app.url)
         let result = AppleSiliconVerification.result(original: app, installed: installed)
-        guard let installed, result != .differentApp else { return result }
-        if let index = apps.firstIndex(where: { $0.id == app.id }) { apps[index] = installed }
-        if selectedApp?.id == app.id { selectedApp = installed }
-        if let index = updates.firstIndex(where: { $0.app.id == app.id }) {
-            let candidates = updates[index].candidates.filter { $0.isNewer(than: installed) }
-            if candidates.isEmpty { updates.remove(at: index) }
-            else { updates[index] = AvailableUpdate(app: installed, candidates: candidates) }
-        }
-        adoptableApps = adoptableApps.map { item in
-            guard item.app.id == app.id else { return item }
-            return AdoptableApp(app: installed, caskToken: item.caskToken, caskVersion: item.caskVersion)
-        }
+        guard !Task.isCancelled, let installed, installed.id == app.id, result != .differentApp else { return result }
+
+        library.reconcileVerifiedApp(installed)
+        if selectedApp?.id == app.id, selectedApp != installed { selectedApp = installed }
         return result
     }
 
@@ -1073,38 +1067,76 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
+    /// Manual checks bypass the automatic scan's cached Apple listings.
+    func refreshMacOS() async {
+        guard settings.checkMacOS else { return }
+        await scanMacOSSource(settings.sidebarViewMode == .advanced ? .all : .updates)
+    }
+
+    func retryMacOS() async {
+        guard settings.checkMacOS else { return }
+        let retryInstallers = settings.sidebarViewMode == .advanced && scanWarnings.contains {
+            $0.source == .macOS && $0.message.hasPrefix("Full installers:")
+        }
+        let retryUpdates = scanState.macOSStatus == .failed
+        if retryInstallers && retryUpdates { await scanMacOSSource(.all) }
+        else { await scanMacOSSource(retryInstallers ? .installers : .updates) }
+    }
+
     func scanMacOSSource(_ scope: MacOSScanScope) async {
         guard !isScanning, !isWorking(.macOSSourceScan) else { return }
         updateExecutionState.activeOperations.insert(.macOSSourceScan)
         defer { updateExecutionState.activeOperations.remove(.macOSSourceScan) }
-        let key = scope == .updates ? "macos.updates" : "macos.installers"
-        let prefix = scope == .updates ? "Available updates:" : "Full installers:"
         let fullRevision = scanState.latestFullRevision
         let attempt = Date()
-        func recordFailure(_ message: String) {
-            settings.recordSourceAttempt(key, at: attempt, failure: message)
-            scanWarnings.removeAll { $0.source == .macOS && $0.message.hasPrefix(prefix) }
-            scanWarnings.append(ScanWarning(source: .macOS, message: "\(prefix) \(message)"))
-            if scope == .updates { scanState.macOSStatus = .failed }
-        }
+        let report: MacOSUpdateClient.Report
         do {
-            let report = try await dependencies.scanner.macOS(scope: scope)
-            guard scanState.latestFullRevision == fullRevision else { return }
-            let succeeded = scope == .updates ? report.updatesSucceeded : report.installersSucceeded
-            guard succeeded else {
-                recordFailure(report.warnings.isEmpty ? "The source check failed." : report.warnings.joined(separator: "\n"))
-                return
-            }
-            let installers = scope == .installers
-            macOSUpdates = macOSUpdates.filter { $0.isFullInstaller != installers }
-                + report.updates.filter { $0.isFullInstaller == installers && (settings.includePrereleaseUpdates || !$0.isBeta) }
-            settings.recordSourceAttempt(key, at: attempt)
-            scanWarnings.removeAll { $0.source == .macOS && $0.message.hasPrefix(prefix) }
-            if scope == .updates { scanState.macOSStatus = .succeeded }
+            report = try await dependencies.scanner.macOS(scope: scope)
         } catch {
-            guard scanState.latestFullRevision == fullRevision else { return }
-            recordFailure(error.localizedDescription)
+            report = .init(updates: [], currentVersion: "", currentBuild: "", isRunningBeta: false,
+                           updatesSucceeded: false, installersSucceeded: false, warnings: [error.localizedDescription])
         }
+        guard !Task.isCancelled, scanState.latestFullRevision == fullRevision else { return }
+
+        var attempts: [String: String] = [:]
+        var warnings = scanWarnings
+        func record(_ key: String, prefix: String, succeeded: Bool) -> ScanStatus {
+            warnings.removeAll { $0.source == .macOS && $0.message.hasPrefix(prefix) }
+            if succeeded {
+                attempts[key] = ""
+                return .succeeded
+            }
+            let matching = report.warnings.first { $0.hasPrefix(prefix) }
+            let message = matching.map { $0.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces) }
+                ?? report.warnings.first ?? "The source check failed."
+            attempts[key] = message
+            warnings.append(ScanWarning(source: .macOS, message: "\(prefix) \(message)"))
+            return .failed
+        }
+        let updates = scope.checksUpdates
+            ? record("macos.updates", prefix: "Available updates:", succeeded: report.updatesSucceeded) : nil
+        let installers = scope.checksInstallers
+            ? record("macos.installers", prefix: "Full installers:", succeeded: report.installersSucceeded) : nil
+        let advanced = settings.sidebarViewMode == .advanced
+        if !advanced, scope == .updates {
+            // The user may have switched modes since the last full scan.
+            warnings.removeAll { $0.source == .macOS && $0.message.hasPrefix("Full installers:") }
+        }
+        let next = ScanResultReconciliation.macOS(
+            fresh: report.updates, previous: macOSUpdates, updates: updates,
+            installers: !advanced && scope == .updates ? .disabled : installers,
+            includePrereleases: settings.scanSettings.includePrereleaseUpdates
+        )
+        if macOSUpdates != next { macOSUpdates = next }
+        if let updates { scanState.macOSStatus = updates }
+        if warnings != scanWarnings {
+            scanWarnings = warnings
+            if warnings.isEmpty, scanState.completedCheckState != nil,
+               !scanState.failedAppSources.values.contains(where: { !$0.isEmpty }) {
+                scanState.completedCheckState = .complete
+            }
+        }
+        settings.recordSourceAttempts(attempts, at: attempt)
     }
 
     func scanHomebrewCatalog() async {
@@ -1117,7 +1149,9 @@ final class UpkeepStore: ObservableObject {
             do {
                 let catalog = try await self.dependencies.scanner.homebrewCatalog()
                 guard self.scanState.latestFullRevision == fullRevision else { return }
+                let includePrereleases = self.settings.scanSettings.includePrereleaseUpdates
                 self.adoptableApps = HomebrewClient.adoptableApps(from: self.apps, catalog: catalog, excluding: self.homebrewPackages)
+                    .filter { includePrereleases || !VersionComparator.isPrerelease($0.caskVersion) }
                 self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Cask catalog:") }
                 self.settings.recordSourceAttempt("homebrew.catalog", at: attempt)
             } catch {
@@ -1239,7 +1273,9 @@ final class UpkeepStore: ObservableObject {
     func start() async {
         guard !didStart else { return }
         didStart = true
-        await dependencies.history.maintainStorage()
+        // Allow discovery and network checks to start while the history actor
+        // measures retained bundles. History reads and mutations remain serialized.
+        async let maintenance: Void = prepareLocalHistory()
         refreshRunningApplications()
         observeRunningApplications()
         configureSelfUpdate()
@@ -1248,6 +1284,18 @@ final class UpkeepStore: ObservableObject {
         postQuantumState.notifyServerChanges = { [weak self] changes in await self?.notifyServerChanges(changes) }
         postQuantumState.scheduleSavedServerCheck()
         SelfUpdateController.shared.checkAutomatically()
+        await maintenance
+    }
+
+    /// History is local and must also be available when launch checks are off.
+    /// A scan or a completed update may already have published newer records.
+    private func prepareLocalHistory() async {
+        let generation = library.historyGeneration
+        await dependencies.history.maintainStorage()
+        guard generation == library.historyGeneration else { return }
+        let records = await dependencies.history.records()
+        guard generation == library.historyGeneration, records != updateHistory else { return }
+        updateHistory = records
     }
 
     /// One notification for everything a daily saved-server check found.
@@ -1286,6 +1334,34 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
+    /// Publish each changed manager once. Keep other managers in their existing
+    /// order so a small refresh does not re-sort the entire inventory.
+    private func applyDeveloperResults(_ report: DeveloperPackageClient.Report, for managers: Set<DeveloperPackageManager>) {
+        guard !managers.isEmpty else { return }
+        let previous = developerPackages.filter { managers.contains($0.manager) }
+        let replacements = ScanResultReconciliation.developerPackages(
+            fresh: report.packages.filter { managers.contains($0.manager) },
+            previous: previous, failedManagers: report.failedManagers,
+            failedExecutablePaths: report.failedExecutablePaths
+        ).sorted(by: ScanResultReconciliation.developerOrder)
+        if previous != replacements {
+            var merged = developerPackages.filter { !managers.contains($0.manager) }
+            if managers.count == 1, let manager = managers.first {
+                let index = merged.firstIndex { $0.manager.rawValue > manager.rawValue } ?? merged.endIndex
+                merged.insert(contentsOf: replacements, at: index)
+            } else if !replacements.isEmpty {
+                merged.append(contentsOf: replacements)
+                merged.sort(by: ScanResultReconciliation.developerOrder)
+            }
+            developerPackages = merged
+        }
+        var installed = Set(installedDeveloperManagers)
+        installed.subtract(managers.subtracting(report.failedManagers))
+        installed.formUnion(report.installedManagers.filter(managers.contains))
+        let ordered = installed.sorted { $0.rawValue < $1.rawValue }
+        if installedDeveloperManagers != ordered { installedDeveloperManagers = ordered }
+    }
+
     func scanDeveloperPackages(manager: DeveloperPackageManager?) async {
         defer { refreshCVEsAutomatically() }
         let identifier = OperationID.developerScan(manager)
@@ -1311,13 +1387,10 @@ final class UpkeepStore: ObservableObject {
         )
         if let manager {
             guard !report.failedManagers.contains(manager) else { return }
-            developerPackages.removeAll {
-                $0.manager == manager && !report.failedExecutablePaths.contains($0.executablePath)
+            applyDeveloperResults(report, for: managers)
+            if !developerManagerFilter.isAvailable(in: installedDeveloperManagers) {
+                developerManagerFilter = .all
             }
-            developerPackages.append(contentsOf: report.packages)
-            developerPackages = Array(Dictionary(grouping: developerPackages, by: \.id).compactMap { $0.value.first })
-            developerPackages.sort { $0.manager.rawValue == $1.manager.rawValue ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.manager.rawValue < $1.manager.rawValue }
-            if !installedDeveloperManagers.contains(manager), report.installedManagers.contains(manager) { installedDeveloperManagers.append(manager) }
             versionCache = versionCache.filter { !$0.key.hasPrefix("\(manager.rawValue):") }
         } else {
             developerPackages = ScanResultReconciliation.developerPackages(
@@ -1421,9 +1494,9 @@ final class UpkeepStore: ObservableObject {
             return true
         }
         if let token = update.homebrewToken {
-            if let package = homebrewPackages.first(where: { $0.kind == .cask && $0.token == token }) {
+            if let package = homebrewCask(token: token) {
                 return await updatePackageNow(package)
-            } else if let item = adoptableApps.first(where: { $0.caskToken == token && $0.app.id == update.app.id }) {
+            } else if let item = adoptableApp(for: update.app), item.caskToken == token {
                 return await updateAdoptableAppNow(item)
             } else {
                 let operationID = OperationID.applicationUpdate(update.id)
@@ -1850,9 +1923,11 @@ final class UpkeepStore: ObservableObject {
     }
 
     func isRunning(_ app: InstalledApp) -> Bool {
-        if let bundleIdentifier = app.bundleIdentifier,
-           runningBundleIdentifiers.contains(bundleIdentifier) { return true }
-        return runningApplicationPaths.contains(canonicalPath(app.url))
+        updateExecutionState.runningApplications.contains(app)
+    }
+
+    func isRunningForDisplay(_ app: InstalledApp) -> Bool {
+        updateExecutionState.runningApplications.containsForDisplay(app)
     }
 
     func openUpdateManager(for app: InstalledApp) {
@@ -2006,11 +2081,7 @@ final class UpkeepStore: ObservableObject {
             || report.failedExecutablePaths.contains(package.executablePath)
         settings.recordSourceAttempt("developer|\(package.manager.rawValue)", at: Date(),
             failure: report.failedManagers.isEmpty && report.failedExecutablePaths.isEmpty ? nil : "Some packages could not be verified.")
-        let previous = developerPackages.filter { $0.manager == package.manager }
-        developerPackages = developerPackages.filter { $0.manager != package.manager }
-            + ScanResultReconciliation.developerPackages(fresh: report.packages, previous: previous,
-                failedManagers: report.failedManagers, failedExecutablePaths: report.failedExecutablePaths)
-        developerPackages.sort(by: ScanResultReconciliation.developerOrder)
+        applyDeveloperResults(report, for: [package.manager])
         guard !targetFailed, let observed = report.packages.first(where: { $0.id == package.id }) else {
             errorMessage = commandError ?? "The command finished, but \(package.name)'s installed version could not be verified. Refresh its manager before retrying."
             return false
@@ -2114,6 +2185,16 @@ final class UpkeepStore: ObservableObject {
     private func clearSelectionAfterUninstall(_ clear: (UpkeepStore) -> Void) {
         clear(self)
         selectionClearedByUninstall = true
+    }
+
+    private var needsModelSelection: Bool {
+        guard let selectedLocalModelID else { return !selectionClearedByUninstall }
+        return library.localModel(forID: selectedLocalModelID) == nil
+    }
+
+    private var needsDeveloperPackageSelection: Bool {
+        guard let selectedDeveloperPackageID else { return !selectionClearedByUninstall }
+        return library.developerPackage(forID: selectedDeveloperPackageID) == nil
     }
 
     /// A list picks its first item when nothing valid is selected, except right after an uninstall.
@@ -2283,7 +2364,10 @@ final class UpkeepStore: ObservableObject {
     /// Copies Terminal or Finder uses now, from the shell's PATH and the
     /// default app for each bundle identifier.
     func activeDuplicateMemberIDs(_ groups: [DuplicateGroup]) async -> Set<String> {
-        let path = await LoginShellPath.shared.directories()
+        guard !groups.isEmpty, !Task.isCancelled else { return [] }
+        let needsPath = groups.contains { $0.kind != .appCopies }
+        let path = needsPath ? await LoginShellPath.shared.directories() : []
+        guard !Task.isCancelled else { return [] }
         return await Task.detached(priority: .utility) {
             ActiveInstallations.activeIDs(in: groups, path: path)
         }.value
@@ -2301,6 +2385,7 @@ final class UpkeepStore: ObservableObject {
               !homebrewPackages.contains(where: { $0.kind == .formula && $0.token == name }) else { return nil }
         if let known = homebrewFormulaAvailability[name] { return known ? name : nil }
         let exists = await dependencies.homebrew.formulaExists(name)
+        guard !Task.isCancelled else { return nil }
         homebrewFormulaAvailability[name] = exists
         return exists ? name : nil
     }
@@ -2368,8 +2453,11 @@ final class UpkeepStore: ObservableObject {
 
     /// Installed packages that list this one as a dependency.
     func homebrewDependents(of package: HomebrewPackage) -> [HomebrewPackage] {
-        guard package.kind == .formula else { return [] }
-        return homebrewPackages.filter { $0.id != package.id && $0.dependencies.contains(package.token) }
+        guard package.kind == .formula, let root = homebrewPackages.firstIndex(where: { $0.id == package.id }) else { return [] }
+        let index = HomebrewFormulaIndex(homebrewPackages)
+        return homebrewPackages.filter { candidate in
+            candidate.id != package.id && candidate.dependencies.contains { index.resolve($0) == root }
+        }
     }
 
     func uninstallHomebrewPackage(_ package: HomebrewPackage) async {
@@ -2478,7 +2566,7 @@ final class UpkeepStore: ObservableObject {
             existing: scanWarnings, fresh: report.scanWarnings, source: .localModels,
             checkedName: runtime?.rawValue
         )
-        if needsReselection(selectedLocalModelID, in: localModels.map(\.id)) {
+        if needsModelSelection {
             selectedLocalModelID = localModels.first?.id
         }
         return report
@@ -2589,12 +2677,20 @@ final class UpkeepStore: ObservableObject {
     }
 
     func performBatchUpdates(_ items: [BatchUpdateItem]) async -> BatchUpdateSummary {
-        await mutationCoordinator.withAccess(to: Set(items.flatMap { mutationTargets(for: $0) }), otherwise: BatchUpdateSummary(results: items.map { BatchUpdateResult(item: $0, outcome: .failed, detail: "A selected item is already being changed. Wait for that operation to finish, then try again.") })) {
-            await performBatchUpdatesUnlocked(items)
+        // Resolve paths once so progress tracks exactly the targets we locked.
+        let targets = items.map { mutationTargets(for: $0) }
+        let allTargets = targets.reduce(into: Set<MutationTarget>()) { $0.formUnion($1) }
+        return await mutationCoordinator.withAccess(to: allTargets, otherwise: BatchUpdateSummary(results: items.map {
+            BatchUpdateResult(item: $0, outcome: .failed,
+                detail: "A selected item is already being changed. Wait for that operation to finish, then try again.")
+        })) {
+            await performBatchUpdatesUnlocked(items, targets: targets)
         }
     }
 
-    private func performBatchUpdatesUnlocked(_ items: [BatchUpdateItem]) async -> BatchUpdateSummary {
+    private func performBatchUpdatesUnlocked(
+        _ items: [BatchUpdateItem], targets: [Set<MutationTarget>]
+    ) async -> BatchUpdateSummary {
         let batchID = OperationID.unifiedBatch
         guard !items.isEmpty, !isWorking(batchID) else { return BatchUpdateSummary(results: []) }
         updateExecutionState.activeOperations.insert(batchID)
@@ -2606,21 +2702,23 @@ final class UpkeepStore: ObservableObject {
             for item in items { endUpdateActivity(item.updateOperationID) }
         }
 
-        for item in items {
-            beginUpdateActivity(item.updateOperationID, targets: mutationTargets(for: item), phase: .queued)
+        for (item, itemTargets) in zip(items, targets) {
+            beginUpdateActivity(item.updateOperationID, targets: itemTargets, phase: .queued)
         }
         refreshRunningApplications()
-        let runningApps = runningAppsForBatch(items)
-        for item in items {
-            if let app = batchApp(for: item), runningApps.contains(where: { $0.id == app.id }) {
-                setUpdatePhase(.quitting, for: item.updateOperationID)
-            }
+        // Keep the original app identities even if a cask refresh changes its match.
+        var quitting: [Int: InstalledApp.ID] = [:]
+        let runningApps = runningAppsForBatch(items, matching: isRunning) { index, appID in
+            quitting[index] = appID
+            setUpdatePhase(.quitting, for: items[index].updateOperationID)
         }
         if !runningApps.isEmpty { try? await quitRunningApplications(for: runningApps) }
         let closedApps = runningApps.filter { !isRunning($0) }
-        for item in items { setUpdatePhase(.queued, for: item.updateOperationID) }
+        for index in quitting.keys { setUpdatePhase(.queued, for: items[index].updateOperationID) }
 
+        var updatedAppIDs = Set<InstalledApp.ID>()
         var results: [BatchUpdateResult] = []
+        results.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
             // Stop requests take effect only between items, never mid-install.
             if updateExecutionState.isBatchStopRequested {
@@ -2632,19 +2730,22 @@ final class UpkeepStore: ObservableObject {
                 break
             }
             batchUpdateProgress = BatchUpdateProgress(completed: index, total: items.count, itemName: item.name)
+            let result: BatchUpdateResult
             if let app = batchApp(for: item), isRunning(app) {
-                results.append(BatchUpdateResult(
+                result = BatchUpdateResult(
                     item: item,
                     outcome: .failed,
                     detail: "\(app.name) could not be quit. Quit it manually and try again."
-                ))
-                continue
-            }
-            let result = await Self.$batchItemError.withValue(BatchItemError(owner: self)) {
-                await performBatchItem(item)
+                )
+                recordOperationVerification(.unverified, for: item.updateOperationID, commandError: result.detail)
+            } else {
+                result = await Self.$batchItemError.withValue(BatchItemError(owner: self)) {
+                    await performBatchItem(item)
+                }
             }
             results.append(result)
             if result.outcome == .updated {
+                if let appID = quitting[index] { updatedAppIDs.insert(appID) }
                 setUpdatePhase(.queued, for: item.updateOperationID)
             } else {
                 endUpdateActivity(item.updateOperationID)
@@ -2665,12 +2766,8 @@ final class UpkeepStore: ObservableObject {
 
         // Reopen every app the batch quit. Updated apps reopen as before; apps
         // whose update failed or did not start reopen only if still intact.
-        let updatedItemIDs = Set(results.compactMap { $0.outcome == .updated ? $0.item.id : nil })
-        let updatedApps = closedApps.filter { app in
-            items.contains { updatedItemIDs.contains($0.id) && batchApp(for: $0)?.id == app.id }
-        }
-        reopenApplications(updatedApps)
-        await reopenIntactApplications(closedApps.filter { app in !updatedApps.contains { $0.id == app.id } })
+        reopenApplications(closedApps.filter { updatedAppIDs.contains($0.id) })
+        await reopenIntactApplications(closedApps.filter { !updatedAppIDs.contains($0.id) })
         refreshDiagnostics()
         return BatchUpdateSummary(results: results)
     }
@@ -2700,7 +2797,7 @@ final class UpkeepStore: ObservableObject {
                             commandError: errorMessage, operationID: progressID) else {
                             throw BatchUpdateError.verification(errorMessage ?? "Could not verify \(update.app.name).")
                         }
-                        let installedVersion = apps.first { $0.id == update.app.id }?.installedVersion ?? update.availableVersion
+                        let installedVersion = app(forID: update.app.id)?.installedVersion ?? update.availableVersion
                         return BatchUpdateResult(item: item, outcome: .updated,
                             detail: "Updated to \(installedVersion).", warning: errorMessage)
 
@@ -2718,9 +2815,9 @@ final class UpkeepStore: ObservableObject {
                             : "Opened \(update.source.openedPlace). Complete the update there."
                     )
                 }
-                if let package = homebrewPackages.first(where: { $0.kind == .cask && $0.token == token }) {
+                if let package = homebrewCask(token: token) {
                     historyWarning = try await upgradeBatchPackage(package, progressID: progressID)
-                } else if let adoptable = adoptableApps.first(where: { $0.caskToken == token && $0.app.id == update.app.id }) {
+                } else if let adoptable = adoptableApp(for: update.app), adoptable.caskToken == token {
                     guard await updateAdoptableAppUnlocked(adoptable) else {
                         throw BatchUpdateError.verification(errorMessage ?? "Could not verify \(update.app.name).")
                     }
@@ -2770,13 +2867,13 @@ final class UpkeepStore: ObservableObject {
             }
             let installedVersion: String
             if case let .model(model) = item {
-                installedVersion = localModels.first { $0.id == model.id }?.installedRevision ?? item.availableVersion
+                installedVersion = localModel(forID: model.id)?.installedRevision ?? item.availableVersion
             } else if case let .developer(package) = item {
-                installedVersion = developerPackages.first { $0.id == package.id }?.currentVersion ?? item.availableVersion
+                installedVersion = developerPackage(forID: package.id)?.currentVersion ?? item.availableVersion
             } else if case let .homebrew(package) = item {
-                installedVersion = homebrewPackages.first { $0.token == package.token && $0.kind == package.kind }?.installedVersion ?? item.availableVersion
+                installedVersion = homebrewPackage(forID: package.id)?.installedVersion ?? item.availableVersion
             } else if case let .application(update) = item, update.homebrewToken != nil {
-                installedVersion = apps.first { $0.id == update.app.id }?.installedVersion ?? item.availableVersion
+                installedVersion = app(forID: update.app.id)?.installedVersion ?? item.availableVersion
             } else { installedVersion = item.availableVersion }
             return BatchUpdateResult(item: item, outcome: .updated, detail: "Updated to \(installedVersion).", warning: historyWarning)
         } catch {
@@ -2798,10 +2895,18 @@ final class UpkeepStore: ObservableObject {
         updateExecutionState.isBatchStopRequested = true
     }
 
-    func runningAppsForBatch(_ items: [BatchUpdateItem]) -> [InstalledApp] {
-        Dictionary(items.compactMap(batchApp(for:)).filter(isRunning).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            .values
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    func runningAppsForBatch(
+        _ items: some Sequence<BatchUpdateItem>,
+        matching isRunning: (InstalledApp) -> Bool,
+        onRunning: (Int, InstalledApp.ID) -> Void = { _, _ in }
+    ) -> [InstalledApp] {
+        var running: [InstalledApp.ID: InstalledApp] = [:]
+        for (index, item) in items.enumerated() {
+            guard let app = batchApp(for: item), isRunning(app) else { continue }
+            running[app.id] = app
+            onRunning(index, app.id)
+        }
+        return running.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func batchApp(for item: BatchUpdateItem) -> InstalledApp? {
@@ -2831,7 +2936,7 @@ final class UpkeepStore: ObservableObject {
         return exclusion(for: update)
     }
 
-    private func exclusion(for update: AvailableUpdate) -> UpdateExclusion? {
+    func exclusion(for update: AvailableUpdate) -> UpdateExclusion? {
         settings.exclusion(for: exclusionKey(for: update.app)) {
             update.primaryCandidate.matchesExclusionVersion($0)
         }
@@ -2997,7 +3102,7 @@ final class UpkeepStore: ObservableObject {
 
     var selectedDeveloperPackage: DeveloperPackage? {
         guard let id = selectedDeveloperPackageID else { return nil }
-        return developerPackages.first { $0.id == id }
+        return developerPackage(forID: id)
     }
 
     private func notifyIfNeeded(previousCount: Int) {
@@ -3043,11 +3148,12 @@ final class UpkeepStore: ObservableObject {
             refreshDiagnostics()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            let summary = OperationCommandLog.errorSummary(error.localizedDescription)
+            errorMessage = summary
             DiagnosticsStore.shared.record(.error, category: .update, "Update action failed", metadata: metadata.merging([
                 "Item": label,
                 "Duration": formattedDiagnosticDuration(since: startedAt),
-                "Error": error.localizedDescription
+                "Error": summary
             ]) { _, new in new })
             refreshDiagnostics()
             return false
@@ -3055,7 +3161,11 @@ final class UpkeepStore: ObservableObject {
     }
 
     func refreshDiagnostics() {
-        diagnosticEntries = DiagnosticsStore.shared.entries()
+        guard diagnostics.isVisible,
+              let snapshot = DiagnosticsStore.shared.entries(ifChangedSince: diagnostics.displayedRevision) else { return }
+        diagnostics.displayedRevision = snapshot.revision
+        diagnosticEntries = snapshot.entries
+        if diagnostics.lastScan == nil { diagnostics.lastScanOnly = false }
     }
 
     func clearDiagnostics() {
@@ -3291,29 +3401,27 @@ final class UpkeepStore: ObservableObject {
 
     private func refreshRunningApplications() {
         let running = dependencies.applicationLifecycle.runningApplications()
-        if running.identifiers != runningBundleIdentifiers { runningBundleIdentifiers = running.identifiers }
-        if running.paths != runningApplicationPaths { runningApplicationPaths = running.paths }
+        if running != updateExecutionState.runningApplications {
+            updateExecutionState.runningApplications = running
+        }
     }
 
     private func observeRunningApplications() {
         guard runningApplicationObservers.isEmpty else { return }
         let notifications = NSWorkspace.shared.notificationCenter
-        [
-            NSWorkspace.didLaunchApplicationNotification,
-            NSWorkspace.didTerminateApplicationNotification
-        ].forEach { name in
-            notifications.publisher(for: name)
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.refreshRunningApplications() }
-                }
-                .store(in: &runningApplicationObservers)
-        }
+        // A launch may start several helpers. Batch notifications, while keeping
+        // the explicit snapshot immediately before any update or quit.
+        notifications.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .merge(with: notifications.publisher(for: NSWorkspace.didTerminateApplicationNotification))
+            .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in self?.refreshRunningApplications() }
+            .store(in: &runningApplicationObservers)
     }
 
     private func quitRunningApplications(for apps: [InstalledApp]) async throws {
+        // A failed quit can still have closed some of the requested apps.
+        defer { refreshRunningApplications() }
         try await dependencies.applicationLifecycle.quit(apps)
-        refreshRunningApplications()
     }
 
     /// After a failed or skipped update, reopen only bundles that still carry the
@@ -3352,7 +3460,8 @@ final class UpkeepStore: ObservableObject {
     }
 
     private func matching<T>(_ values: [T], name: (T) -> String) -> [T] {
-        searchText.isEmpty ? values : values.filter { name($0).localizedCaseInsensitiveContains(searchText) }
+        let query = searchText
+        return query.isEmpty ? values : values.filter { name($0).localizedCaseInsensitiveContains(query) }
     }
 
     private func enabledUpdateSources(for app: InstalledApp) -> Set<UpdateSource> {
@@ -3470,7 +3579,7 @@ final class UpkeepStore: ObservableObject {
     }
 }
 
-private extension String {
+extension String {
     func removingPrefix(_ prefix: String) -> String? {
         guard hasPrefix(prefix) else { return nil }
         return String(dropFirst(prefix.count))

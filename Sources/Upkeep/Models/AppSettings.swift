@@ -545,6 +545,7 @@ final class AppSettings: ObservableObject {
 
     /// Empty values denote success. Persist once per source group, not once per app.
     func recordSourceAttempts(_ attempts: [String: String], at date: Date) {
+        guard !attempts.isEmpty else { return }
         var freshness = sourceCheckFreshness
         for (key, failure) in attempts {
             freshness[key] = CheckFreshness(lastAttempt: date,
@@ -567,18 +568,46 @@ final class AppSettings: ObservableObject {
     /// Drops check records for items that are no longer installed.
     /// `itemKeys` are exclusion keys of every current item; `appIDs` are the
     /// IDs of installed apps (source records use `app|<id>|<source>`).
-    func pruneCheckRecords(keepingItemKeys itemKeys: Set<String>, appIDs: Set<String>) {
-        let dates = itemLastCheckedDates.filter { itemKeys.contains($0.key) }
-        if dates.count != itemLastCheckedDates.count {
+    func pruneCheckRecords(keepingItemKeys itemKeys: Set<String>, appIDs: Set<String>,
+                           report: ScanReport? = nil, protecting protected: Set<String> = []) {
+        let staleDates = itemLastCheckedDates.keys.filter { !itemKeys.contains($0) }
+        if !staleDates.isEmpty {
+            var dates = itemLastCheckedDates
+            for key in staleDates { dates.removeValue(forKey: key) }
             itemLastCheckedDates = dates
             scheduleCheckPersistence(.itemLastCheckedDates)
         }
-        let freshness = sourceCheckFreshness.filter { key, _ in
-            guard key.hasPrefix("app|"), let separator = key.lastIndex(of: "|"),
-                  separator > key.index(key.startIndex, offsetBy: 3) else { return true }
-            return appIDs.contains(String(key[key.index(key.startIndex, offsetBy: 4)..<separator]))
+
+        // A disabled or incomplete inventory cannot confirm that a package disappeared.
+        let staleChecks = sourceCheckFreshness.keys.filter { key in
+            guard !protected.contains(key) else { return false }
+            switch CheckedSource(key) {
+            case let .app(id, _): return !appIDs.contains(id)
+            case let .homebrew(id, token):
+                guard let report, report.homebrewInventoryStatus == .succeeded,
+                      !itemKeys.contains("homebrew|\(id)") else { return false }
+                // A failed adoption can still be retried from an uninstalled cask.
+                if id.hasPrefix("Cask:") {
+                    guard report.homebrewCatalogStatus == .succeeded, !protected.contains("homebrew.catalog") else { return false }
+                    return !report.adoptableApps.contains { $0.caskToken == token }
+                }
+                return true
+            case let .model(id):
+                guard let report, report.localModelsStatus == .succeeded, report.failedLocalModelRuntimes.isEmpty,
+                      report.failedLocalModelIDs.isEmpty else { return false }
+                return !itemKeys.contains("model|\(id)")
+            case let .developerVersions(id):
+                guard let report, report.failedDeveloperExecutablePaths.isEmpty,
+                      !itemKeys.contains("developer|\(id)"),
+                      let manager = DeveloperPackageManager(rawValue: String(id.prefix { $0 != ":" })) else { return false }
+                return report.installedDeveloperManagers.contains(manager) && !report.failedDeveloperManagers.contains(manager)
+                    && !protected.contains("developer|\(manager.rawValue)")
+            default: return false
+            }
         }
-        if freshness.count != sourceCheckFreshness.count {
+        if !staleChecks.isEmpty {
+            var freshness = sourceCheckFreshness
+            for key in staleChecks { freshness.removeValue(forKey: key) }
             sourceCheckFreshness = freshness
             scheduleCheckPersistence(.sourceCheckFreshness)
         }

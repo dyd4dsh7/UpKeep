@@ -10,8 +10,7 @@ struct CVEStatusBadge: View {
     var body: some View {
         let status = store.cveScanState.listStatus(for: item)
         if status.showsListBadge {
-            let rating = store.cveScanState.result(for: item.id)?.advisoryGroups.compactMap(\.severity)
-            let highest = CVESeverityRating.highest(rating ?? [])
+            let highest = store.cveScanState.result(for: item.id)?.highestSeverity
             let tint = isSelected ? Color.primary : CVEColors.severity(highest?.level, in: colorScheme)
             Button { store.showCVEInfo(for: item) } label: {
                 // In a narrow row show just the shield rather than clipped text.
@@ -51,18 +50,18 @@ struct CVESecuritySummary: View {
     var body: some View {
         let status = store.cveScanState.listStatus(for: item)
         if status.showsListBadge {
-            let groups = store.cveScanState.result(for: item.id)?.advisoryGroups ?? []
+            let highest = store.cveScanState.result(for: item.id)?.highestSeverity
             GroupBox {
                 VStack(alignment: .leading, spacing: 12) {
                     ViewThatFits(in: .horizontal) {
                         HStack {
                             Text(status.title).font(.headline)
                             Spacer(minLength: 12)
-                            CVESeverityLabel(rating: CVESeverityRating.highest(groups.compactMap(\.severity)))
+                            CVESeverityLabel(rating: highest)
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             Text(status.title).font(.headline)
-                            CVESeverityLabel(rating: CVESeverityRating.highest(groups.compactMap(\.severity)))
+                            CVESeverityLabel(rating: highest)
                         }
                     }
                     Text("Review affected versions and fixed releases before choosing an update.")

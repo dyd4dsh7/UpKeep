@@ -34,6 +34,7 @@ struct ListColumnMetrics: Equatable, Sendable {
     /// Action width fits "Open App Store" and "Update & Adopt".
     static let regular = ListColumnMetrics(currentVersion: 88, latestVersion: 104, action: 128)
     static let compact = ListColumnMetrics(currentVersion: 64, latestVersion: 78, action: 120)
+    static let wrapped = ListColumnMetrics(currentVersion: 58, latestVersion: 74, action: 110)
 }
 
 private struct ListColumnMetricsKey: EnvironmentKey {
@@ -99,14 +100,18 @@ struct StandardItemRow<Icon: View, Content: View, Accessories: View>: View {
         return ViewThatFits(in: .horizontal) {
             singleLine(columns: .regular)
             singleLine(columns: .compact)
-            HStack(alignment: .top, spacing: rowSpacing) {
-                rowIcon
-                VStack(alignment: .leading, spacing: 8) {
+            // Let the second line use the icon column too. A narrow inspector
+            // split may still need the action below the version transition.
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: rowSpacing) {
+                    rowIcon
                     content.frame(maxWidth: .infinity, alignment: .leading)
-                    rowAccessories
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .environment(\.listColumns, .compact)
                 }
+                ViewThatFits(in: .horizontal) {
+                    rowAccessories
+                    VStack(alignment: .trailing, spacing: 6) { accessories }
+                }
+                .environment(\.listColumns, .wrapped)
             }
         }
         // Let native Lists measure the wrapped layout's full height after an
@@ -499,6 +504,12 @@ struct UpdateVersionAccessory: View {
     }
 }
 
+extension LocalLLMModel {
+    var formattedSize: String? {
+        sizeBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+    }
+}
+
 struct LocalModelIdentityView: View {
     let model: LocalLLMModel
     var description: String?
@@ -506,7 +517,7 @@ struct LocalModelIdentityView: View {
     var body: some View {
         ItemIdentityView(
             title: model.name,
-            detail: [description, model.runtime.rawValue, model.variant].compactMap { $0 }.joined(separator: " · "),
+            detail: [model.formattedSize ?? "Size unknown", model.runtime.rawValue, model.variant, description].compactMap { $0 }.joined(separator: " · "),
             prereleaseChannel: model.prereleaseChannel
         )
     }
@@ -515,12 +526,20 @@ struct LocalModelIdentityView: View {
 
 struct ListRowPrimaryAction: ViewModifier {
     @Environment(\.listColumns) private var columns
+    @Environment(\.upkeepItemRowSelected) private var isSelected
 
     func body(content: Content) -> some View {
         content
             .buttonStyle(.bordered)
             .controlSize(.regular)
             .fixedSize(horizontal: true, vertical: false)
+            .background {
+                // The native bordered button is translucent. Keep its label readable
+                // on both the focused and inactive system selection colors.
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor))
+                }
+            }
             .frame(minWidth: columns.action, alignment: .trailing)
     }
 }

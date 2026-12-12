@@ -19,8 +19,18 @@ struct UpkeepSidebarView: View {
         .tint(UpkeepPalette.accent(in: scheme))
     }
 
+    private struct Presentation: Equatable {
+        let packages: [SidebarDestination]
+        let mode: SidebarViewMode
+        let density: ListDensity
+        let checkMacOS: Bool
+    }
+
     private var destinations: some View {
-        List(selection: $store.navigation.selection) {
+        let packages = packageDestinations
+        let presentation = Presentation(packages: packages, mode: settings.sidebarViewMode,
+                                        density: settings.listDensity, checkMacOS: settings.checkMacOS)
+        return List(selection: $store.navigation.selection) {
             Section {
                 item(.updates)
             } header: {
@@ -37,9 +47,9 @@ struct UpkeepSidebarView: View {
                 WorkspaceSectionLabel(title: "Library")
             }
 
-            if !packageDestinations.isEmpty {
+            if !packages.isEmpty {
                 Section {
-                    ForEach(packageDestinations, id: \.self) { item($0) }
+                    ForEach(packages, id: \.self) { item($0) }
                 } header: {
                     WorkspaceSectionLabel(title: "Packages")
                 }
@@ -54,21 +64,24 @@ struct UpkeepSidebarView: View {
                 WorkspaceSectionLabel(title: "System")
             }
 
-            if settings.sidebarViewMode == .advanced, !sourceDestinations.isEmpty {
-                Section(isExpanded: $sourcesExpanded) {
-                    ForEach(sourceDestinations, id: \.self) { item($0) }
-                } header: {
-                    WorkspaceSectionLabel(title: "Sources")
+            if settings.sidebarViewMode == .advanced {
+                let sources = sourcesExpanded ? sourceDestinations : []
+                if !sources.isEmpty || (!sourcesExpanded && hasSourceDestinations) {
+                    Section(isExpanded: $sourcesExpanded) {
+                        ForEach(sources, id: \.self) { item($0) }
+                    } header: {
+                        WorkspaceSectionLabel(title: "Sources")
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
         .environment(\.defaultMinListRowHeight, settings.listDensity == .compact ? 24 : 30)
-        .upkeepAnimated(for: sidebarPresentationKey)
-        .onChange(of: sidebarPresentationKey, initial: true) { _, _ in
+        .upkeepAnimated(for: presentation)
+        .onChange(of: presentation, initial: true) { _, _ in
             let selection = store.navigation.selection
             let packagePages: Set<SidebarDestination> = [.homebrewPackages, .developerPackages, .localModels]
-            if (packagePages.contains(selection) && !packageDestinations.contains(selection))
+            if (packagePages.contains(selection) && !packages.contains(selection))
                 || (selection == .macOSUpdates && !settings.checkMacOS)
                 || (selection == .adoptable && (!settings.checkHomebrew || settings.sidebarViewMode == .basic)) {
                 store.navigation.selection = .allApps
@@ -155,25 +168,36 @@ struct UpkeepSidebarView: View {
         }
     }
 
+    // A closed section only needs to know if one row exists. Stop at the
+    // first match instead of counting every source for each scan event.
+    private var hasSourceDestinations: Bool {
+        let destinations = UpkeepStore.applicationSourceDestinations
+        if destinations.contains(store.navigation.selection) { return true }
+        return store.apps.contains { app in
+            destinations.contains { store.application(app, belongsTo: $0) }
+        }
+    }
+
     private var sourceDestinations: [SidebarDestination] {
-        let destinations: [SidebarDestination] = [
-            .appStore, .testFlight, .setapp, .microsoftAutoUpdate, .steam,
-            .otherUpdaters, .homebrewApps, .sparkle, .github, .noSource
-        ]
         // Keep the selected destination visible while a scan replaces its inventory.
         // Visibility follows inventory; the badge shows pending updates.
         let inventory = store.applicationSourceCounts()
-        return destinations.filter { (inventory[$0] ?? 0) > 0 || store.navigation.selection == $0 }
+        let selected = store.navigation.selection
+        return UpkeepStore.applicationSourceDestinations.filter { (inventory[$0] ?? 0) > 0 || selected == $0 }
     }
 
     private var packageDestinations: [SidebarDestination] {
         var destinations: [SidebarDestination] = []
         if settings.checkHomebrew { destinations.append(.homebrewPackages) }
         if settings.sidebarViewMode == .advanced {
-            if store.showsDeveloperInventory {
+            // A requested page may be open before its managers or models arrive.
+            // Reconcile it with the actual inventory once the launch scan finishes.
+            let pending = settings.checkOnLaunch && store.scanState.completedCheckState == nil
+                ? store.navigation.selection : nil
+            if store.showsDeveloperInventory || (pending == .developerPackages && !settings.enabledDeveloperManagers.isEmpty) {
                 destinations.append(.developerPackages)
             }
-            if settings.checkLocalModels, !store.localModels.isEmpty {
+            if settings.checkLocalModels, !store.localModels.isEmpty || pending == .localModels {
                 destinations.append(.localModels)
             }
         }
@@ -186,12 +210,14 @@ struct UpkeepSidebarView: View {
             Text(destination.rawValue)
                 .lineLimit(1)
         } icon: {
-            if let logo = destination.logoName.flatMap({ ThirdPartyLogo.image(named: $0, in: scheme) })
-                ?? ThirdPartyLogo.installedAppIcon(atAnyOf: destination.installedAppPaths) {
+            if let logo = destination.logoName.flatMap({ ThirdPartyLogo.image(named: $0, in: scheme) }) {
                 Image(nsImage: logo)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 16, height: 16)
+                    .frame(width: 18)
+            } else if !destination.installedAppPaths.isEmpty {
+                AppIcon(source: destination, generation: store.library.appGeneration)
                     .frame(width: 18)
             } else {
                 Image(systemName: destination.systemImage)
@@ -205,18 +231,5 @@ struct UpkeepSidebarView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(destination.rawValue)
         .accessibilityValue(count > 0 ? WorkspaceSummary.count(count, "update", "updates") : "No updates")
-    }
-
-    private var sidebarPresentationKey: String {
-        [
-            settings.sidebarViewMode.rawValue,
-            settings.listDensity.rawValue,
-            settings.checkHomebrew.description,
-            settings.checkMacOS.description,
-            settings.checkLocalModels.description,
-            settings.enabledDeveloperManagers.map(\.rawValue).sorted().joined(separator: ","),
-            store.installedDeveloperManagers.map(\.rawValue).sorted().joined(separator: ","),
-            store.localModels.isEmpty.description
-        ].joined(separator: "|")
     }
 }

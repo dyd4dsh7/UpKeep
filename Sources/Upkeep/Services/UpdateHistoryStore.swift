@@ -12,7 +12,7 @@ actor UpdateHistoryStore {
     private let maximumBackupsTotal: Int
     private let maximumBackupBytes: Int64
     private var pendingBackupPaths = Set<String>()
-    private var historyCache: (fingerprint: String, records: [UpdateRecord]?)?
+    private var historyCache: (fingerprint: String, records: [UpdateRecord])?
     private var recoveryCache: [URL: (fingerprint: String, record: UpdateRecord?)] = [:]
 
     init(root: URL? = nil, maximumBackupsPerApp: Int = 3, maximumBackupsTotal: Int = 20,
@@ -28,57 +28,97 @@ actor UpdateHistoryStore {
     }
 
     func records() -> [UpdateRecord] {
-        let values = loadRecords()
-        let recovery = loadRecoveryRecords().filter {
-            !pendingBackupPaths.contains($0.backupPath ?? "")
+        var seen = Set<UUID>()
+        var merged = (loadRecords() ?? []).filter { seen.insert($0.id).inserted }
+        for record in loadRecoveryRecords() where !pendingBackupPaths.contains(record.backupPath ?? "") {
+            if seen.insert(record.id).inserted { merged.append(record) }
         }
-        let merged = Dictionary((values ?? []).map { ($0.id, $0) } + recovery.map { ($0.id, $0) },
-                                uniquingKeysWith: { saved, _ in saved }).values
-        return merged.sorted { $0.date > $1.date }
+        merged.sort { $0.date > $1.date }
+        return merged
     }
 
-    /// Reads never delete backups. Run on startup and after history mutations.
+    /// Reads never delete backups. Run on startup and after committing a backup.
     func maintainStorage() async {
-        guard let values = loadRecords(useCache: false) else { return }
+        // A missing history file cannot establish which existing copies expired.
+        guard fileFingerprint(historyURL) != nil, let values = loadRecords(useCache: false) else { return }
         maintainBackups(referencedBy: values)
     }
 
     func recoveryStorage() async -> RecoveryStorage? {
+        guard !Task.isCancelled, let urls = try? contents(of: backupRoot) else { return nil }
         let recovery = authoritativeRecoveryRecords()
-        let metadataUnavailable = recovery == nil || loadRecords(useCache: false) == nil
-        let protected = pendingBackupPaths.union((recovery ?? []).compactMap(\.backupPath))
-        let urls = (try? FileManager.default.contentsOfDirectory(at: backupRoot, includingPropertiesForKeys: nil)) ?? []
-        return RecoveryStorage(directory: backupRoot, byteLimit: maximumBackupBytes,
-            backups: urls.map { url in
-                RecoveryStorage.Backup(path: url.path, bytes: backupBytes(at: url),
-                    protected: metadataUnavailable || protected.contains(url.standardizedFileURL.path))
-            }.sorted { $0.path < $1.path }, metadataUnavailable: metadataUnavailable)
+        let history = loadRecords()
+        let metadataUnavailable = recovery == nil || history == nil || (!urls.isEmpty && fileFingerprint(historyURL) == nil)
+        let paths = Set(urls.lazy.map { $0.standardizedFileURL.path })
+        var recoveryPaths = Set<String>()
+        var byPath: [String: UpdateRecord] = [:]
+        // Only retain records for bundles present in this snapshot. History can
+        // contain years of expired paths, and is ordered newest first.
+        for record in history ?? [] {
+            if let path = record.backupPath, paths.contains(path), byPath[path] == nil {
+                byPath[path] = record
+            }
+        }
+        for record in recovery ?? [] {
+            guard let path = record.backupPath, let url = managedBackupURL(for: path) else { continue }
+            recoveryPaths.insert(url.path)
+            byPath[url.path] = record
+        }
+        let entries = paths.map { path in
+            let isRecovery = recoveryPaths.remove(path) != nil
+            let pending = pendingBackupPaths.contains(path)
+            let untracked = byPath[path] == nil && !isBackupName(URL(fileURLWithPath: path).lastPathComponent)
+            return RecoveryStorage.Backup(path: path, bytes: nil,
+                protected: metadataUnavailable || isRecovery || pending || untracked,
+                record: byPath[path], pending: pending, isRecovery: isRecovery)
+        }
+        return await Self.measure(entries, directory: backupRoot, limit: maximumBackupBytes,
+            metadataUnavailable: metadataUnavailable, missing: recoveryPaths.count)
     }
 
-    private func backupBytes(at url: URL) -> Int64? {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey,
-                                      .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
-        guard let root = try? url.resourceValues(forKeys: Set(keys)), root.isSymbolicLink == false else { return nil }
+    /// Size reads can walk thousands of files. Keep them off the history actor
+    /// and never reuse these display measurements for retention decisions.
+    @concurrent
+    private static func measure(_ entries: consuming [RecoveryStorage.Backup], directory: URL, limit: Int64,
+                                metadataUnavailable: Bool, missing: Int) async -> RecoveryStorage? {
+        var backups = consume entries
+        for index in backups.indices {
+            guard !Task.isCancelled else { return nil }
+            let url = URL(fileURLWithPath: backups[index].path)
+            backups[index].bytes = backupBytes(at: url)
+            if backups[index].bytes == nil { backups[index].protected = true }
+        }
+        guard !Task.isCancelled else { return nil }
+        return RecoveryStorage(directory: directory, byteLimit: limit, backups: backups,
+            metadataUnavailable: metadataUnavailable, missingRecoveryCount: missing)
+    }
+
+    /// An absent directory is normal before the first update. An inaccessible
+    /// directory or a redirected storage root must never look like an empty one.
+    private func contents(of folder: URL) throws -> [URL] {
+        let manager = FileManager.default
+        do {
+            let attributes = try manager.attributesOfItem(atPath: folder.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil,
+                                                   options: folder == backupRoot ? [.skipsHiddenFiles] : [])
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return []
+        }
+    }
+
+    private static func backupBytes(at url: URL) -> Int64? {
+        guard let root = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey,
+            .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]),
+            root.isSymbolicLink == false else { return nil }
         if root.isRegularFile == true {
             guard let bytes = root.totalFileAllocatedSize ?? root.fileAllocatedSize, bytes >= 0 else { return nil }
             return Int64(bytes)
         }
         guard root.isDirectory == true else { return nil }
-        var failed = false
-        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys,
-            errorHandler: { _, _ in failed = true; return true }) else { return nil }
-        var total: Int64 = 0
-        for case let file as URL in enumerator {
-            guard let values = try? file.resourceValues(forKeys: Set(keys)) else { failed = true; continue }
-            if values.isRegularFile == true {
-                guard let bytes = values.totalFileAllocatedSize ?? values.fileAllocatedSize else { failed = true; continue }
-                guard bytes >= 0 else { failed = true; continue }
-                let addition = total.addingReportingOverflow(Int64(bytes))
-                guard !addition.overflow else { failed = true; continue }
-                total = addition.partialValue
-            }
-        }
-        return failed ? nil : total
+        return try? directoryAllocatedSize(at: url)
     }
 
     func prepareAppBackup(app: InstalledApp, toVersion: String, kind: UpdateRecordKind) throws -> UpdateRecord {
@@ -144,13 +184,15 @@ actor UpdateHistoryStore {
         values.insert(record, at: 0)
         let data = try JSONEncoder().encode(values)
         try data.write(to: historyURL, options: .atomic)
-        historyCache = nil
+        historyCache = fileFingerprint(historyURL).map { ($0, values) }
         try? FileManager.default.removeItem(at: recoveryURL(for: record))
         if let backupPath = record.backupPath,
            let backupURL = managedBackupURL(for: backupPath) {
             pendingBackupPaths.remove(backupURL.standardizedFileURL.path)
+            // History-only writes (formulae, packages and macOS plans) do
+            // not change the retained bundles. Avoid walking them per entry.
+            maintainBackups(referencedBy: values)
         }
-        maintainBackups(referencedBy: values)
     }
 
     func discardBackup(for record: UpdateRecord) {
@@ -209,12 +251,17 @@ actor UpdateHistoryStore {
     }
 
     private func loadRecords(useCache: Bool = true) -> [UpdateRecord]? {
-        guard FileManager.default.fileExists(atPath: historyURL.path) else { return [] }
         let fingerprint = fileFingerprint(historyURL)
         if useCache, let fingerprint, let cache = historyCache, cache.fingerprint == fingerprint { return cache.records }
-        let records = (try? Data(contentsOf: historyURL)).flatMap { try? JSONDecoder().decode([UpdateRecord].self, from: $0) }
-        if let fingerprint { historyCache = (fingerprint, records) }
-        return records
+        do {
+            let records = try JSONDecoder().decode([UpdateRecord].self, from: Data(contentsOf: historyURL))
+            if let fingerprint { historyCache = (fingerprint, records) }
+            return records
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return []
+        } catch {
+            return nil
+        }
     }
 
     private func recoveryURL(for record: UpdateRecord) -> URL {
@@ -252,18 +299,26 @@ actor UpdateHistoryStore {
 
     private func maintainBackups(referencedBy records: [UpdateRecord]) {
         guard let recovery = authoritativeRecoveryRecords() else { return }
+        guard let storedBackups = try? contents(of: backupRoot), !storedBackups.isEmpty else { return }
+        // Recovery metadata may outlive its bundle. Only a successful directory
+        // listing can establish absence. Never treat a failed size read as zero.
+        let storedPaths = Set(storedBackups.map { $0.standardizedFileURL.path })
         // Cache only for this synchronous maintenance pass, including unavailable
         // readings. Later passes must measure again rather than reuse stale sizes.
         var measuredSizes: [String: Int64?] = [:]
         func measuredBytes(_ url: URL) -> Int64? {
             let path = url.standardizedFileURL.path
             if let cached = measuredSizes[path] { return cached }
-            let bytes = backupBytes(at: url)
+            let bytes = Self.backupBytes(at: url)
             measuredSizes.updateValue(bytes, forKey: path)
             return bytes
         }
         var keptPaths = pendingBackupPaths
-        keptPaths.formUnion(recovery.compactMap(\.backupPath))
+        for record in recovery {
+            guard let path = record.backupPath, let url = managedBackupURL(for: path),
+                  url.deletingLastPathComponent().path == backupRoot.standardizedFileURL.path else { return }
+            if storedPaths.contains(url.path) { keptPaths.insert(url.path) }
+        }
         var keptPerApp: [String: Int] = [:]
         var keptTotal = 0
         var protectedSizes: [Int64] = []
@@ -273,15 +328,19 @@ actor UpdateHistoryStore {
         }
         var keptBytes = RecoveryStorage.boundedSum(protectedSizes)
 
-        for (index, record) in records.sorted(by: { $0.date > $1.date }).enumerated() {
-            guard keptTotal < maximumBackupsTotal,
-                  let originalPath = record.originalAppPath,
-                  keptPerApp[originalPath, default: 0] < maximumBackupsPerApp,
-                  let backupPath = record.backupPath,
-                  let backupURL = managedBackupURL(for: backupPath),
-                  FileManager.default.fileExists(atPath: backupURL.path)
-            else { continue }
-            let path = backupURL.standardizedFileURL.path
+        // Only existing restore points compete for space. A newer entry
+        // without a backup must not displace the most recent usable copy.
+        let candidates = records.compactMap { record -> (date: Date, original: String, backup: URL)? in
+            guard let original = record.originalAppPath, let path = record.backupPath,
+                  let url = managedBackupURL(for: path), storedPaths.contains(url.path) else { return nil }
+            return (record.date, original, url)
+        }.sorted { $0.date > $1.date }
+        let recordedPaths = Set(candidates.lazy.map { $0.backup.path })
+        for (_, originalPath, backupURL) in candidates {
+            guard !Task.isCancelled else { return }
+            guard keptTotal < maximumBackupsTotal else { break }
+            guard keptPerApp[originalPath, default: 0] < maximumBackupsPerApp else { continue }
+            let path = backupURL.path
             // Unknown sizes are retained rather than deleted based on an estimate.
             // Interrupted-update recovery records are always protected, even over budget.
             if !keptPaths.contains(path), let bytes = measuredBytes(backupURL) {
@@ -289,36 +348,39 @@ actor UpdateHistoryStore {
                 // when it fits the budget on its own, even if protected recovery
                 // backups already use that budget.
                 let fitsRemaining = bytes <= maximumBackupBytes - min(keptBytes, maximumBackupBytes)
-                guard fitsRemaining || (index == 0 && bytes <= maximumBackupBytes) else { continue }
-                keptBytes += bytes
+                guard fitsRemaining || (keptTotal == 0 && bytes <= maximumBackupBytes) else { continue }
+                keptBytes = RecoveryStorage.boundedSum([keptBytes, bytes])
             }
-            keptPaths.insert(backupURL.standardizedFileURL.path)
+            keptPaths.insert(path)
             keptPerApp[originalPath, default: 0] += 1
             keptTotal += 1
         }
 
-        guard let storedBackups = try? FileManager.default.contentsOfDirectory(
-            at: backupRoot,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return }
         for backup in storedBackups where !keptPaths.contains(backup.standardizedFileURL.path) {
+            // Ignore unrelated items someone placed in this folder.
+            guard recordedPaths.contains(backup.standardizedFileURL.path) || isBackupName(backup.lastPathComponent) else { continue }
             // Count limits must not override protection for an unreadable size.
-            guard measuredBytes(backup) != nil else { continue }
+            guard !Task.isCancelled else { return }
+            guard measuredBytes(backup) != nil, !Task.isCancelled else { continue }
             try? FileManager.default.removeItem(at: backup)
         }
     }
 
+    /// Unrecorded copies from an interrupted backup still carry Upkeep's UUID prefix.
+    private func isBackupName(_ name: String) -> Bool {
+        guard name.lowercased().hasSuffix(".app"), name.dropFirst(36).first == "-" else { return false }
+        return UUID(uuidString: String(name.prefix(36))) != nil
+    }
+
     /// Pruning must not rely on cached or partially decoded recovery metadata.
     private func authoritativeRecoveryRecords() -> [UpdateRecord]? {
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: recoveryRoot.path) else { return [] }
-        guard let urls = try? manager.contentsOfDirectory(at: recoveryRoot, includingPropertiesForKeys: nil) else { return nil }
+        guard let urls = try? contents(of: recoveryRoot) else { return nil }
         var records: [UpdateRecord] = []
         for url in urls {
             guard let data = try? Data(contentsOf: url),
                   let record = try? JSONDecoder().decode(UpdateRecord.self, from: data),
-                  let path = record.backupPath, managedBackupURL(for: path) != nil else { return nil }
+                  let path = record.backupPath, let backup = managedBackupURL(for: path),
+                  backup.deletingLastPathComponent().path == backupRoot.standardizedFileURL.path else { return nil }
             records.append(record)
         }
         return records

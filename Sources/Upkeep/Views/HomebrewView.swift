@@ -6,10 +6,21 @@ struct HomebrewView: View {
     @UpkeepState private var cleanupResult: PackageCleanupResult?
     @UpkeepState private var packagePendingUninstall: HomebrewPackage?
 
+    private struct Options: Equatable {
+        let filter: HomebrewFilter
+        let order: HomebrewSortOrder
+        let ascending: Bool
+        let advanced: Bool
+    }
+
+    @UpkeepState private var projection = ProjectionCache<InventorySnapshot<HomebrewPackage>, ListProjectionKey<Options>>()
+
     var body: some View {
-        let packages = sortedPackages
-        PackageCleanupContainer(result: $cleanupResult, contentIdentity: packages.map(\.id)) {
-            if HomebrewClient.brewURL == nil {
+        let snapshot = packageSnapshot
+        let packages = snapshot.items
+        let brewURL = HomebrewClient.brewURL
+        PackageCleanupContainer(result: $cleanupResult, contentIdentity: snapshot.ids) {
+            if brewURL == nil {
                 WorkspaceEmptyState(title: "Homebrew not installed", systemImage: "terminal",
                                     description: Text("Install Homebrew to manage packages here.")) {
                     if let url = URL(string: "https://brew.sh") {
@@ -23,10 +34,12 @@ struct HomebrewView: View {
                                        detail: "Installed packages appear here when the check finishes.")
                     .upkeepStateTransition()
             } else if packages.isEmpty {
-                WorkspaceEmptyState("No packages to show", systemImage: "shippingbox",
-                    description: Text(store.homebrewPackages.isEmpty
-                        ? "Check for updates to refresh your Homebrew inventory."
-                        : "Try another filter to see your installed packages."))
+                let filtered = store.homebrewFilter != .all
+                WorkspaceEmptyState(filtered ? "No matching packages" : "No packages to show",
+                    systemImage: "shippingbox",
+                    description: Text(filtered ? "Clear the filter to see all packages."
+                        : store.homebrewPackages.isEmpty ? "Check for updates to refresh your Homebrew inventory."
+                        : "Switch to Advanced view to see dependencies."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 packageList(packages)
@@ -34,18 +47,33 @@ struct HomebrewView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
+            let count = WorkspaceSummary.count(packages.count, "package", "packages")
+            let updates = WorkspaceSummary.count(snapshot.updateCount, "update", "updates")
             WorkspaceSummary(title: "Homebrew",
-                detail: "\(WorkspaceSummary.count(packages.count, "package", "packages")) · \(WorkspaceSummary.count(packages.count { $0.isOutdated && !store.isExcluded($0) }, "update", "updates")) available",
-                systemImage: "shippingbox")
+                detail: store.homebrewFilter == .all ? "\(count) · \(updates)"
+                    : "\(store.homebrewFilter.rawValue) · \(count)",
+                systemImage: "shippingbox") {
+                if store.homebrewFilter != .all {
+                    Button("Clear Filter") { store.homebrewFilter = .all }
+                } else if snapshot.updateCount > 0 {
+                    Button("Show Updates") { store.homebrewFilter = .updates }
+                }
+            }
         }
-        .toolbar { packageToolbar }
+        .onChange(of: settings.sidebarViewMode, initial: true) { _, _ in normalizeBasicFilter() }
+        .onChange(of: snapshot.ids, initial: true) { _, ids in
+            if store.needsReselection(store.selectedPackageID, in: ids), store.selectedPackageID != ids.first {
+                store.selectedPackageID = ids.first
+            }
+        }
+        .toolbar { packageToolbar(brewURL: brewURL) }
         .homebrewUninstallConfirmation($packagePendingUninstall)
     }
 
-    @ToolbarContentBuilder private var packageToolbar: some ToolbarContent {
+    @ToolbarContentBuilder private func packageToolbar(brewURL: URL?) -> some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             PackageCleanupMenu(
-                targets: store.packageCleanupTargets.filter { $0.kind == .homebrew },
+                targets: brewURL.map { [PackageCleanupTarget(kind: .homebrew, executablePath: $0.path)] } ?? [],
                 result: $cleanupResult
             )
         }
@@ -134,37 +162,34 @@ struct HomebrewView: View {
             .tag(package.id)
         }
         .upkeepContentList()
-        .onAppear { normalizeBasicFilter(); ensurePackageSelection(in: packages) }
-        .onChange(of: packages.map(\.id)) { _, _ in ensurePackageSelection(in: packages) }
-        .onChange(of: settings.sidebarViewMode) { _, _ in
-            normalizeBasicFilter()
-            ensurePackageSelection(in: packages)
-        }
     }
 
-    private var sortedPackages: [HomebrewPackage] {
-        visiblePackages.sorted { left, right in
-            let comparison: ComparisonResult
-            switch store.homebrewSortOrder {
-            case .recommended:
-                if left.isOutdated != right.isOutdated { return left.isOutdated }
-                comparison = left.displayName.localizedStandardCompare(right.displayName)
-            case .name:
-                comparison = left.displayName.localizedStandardCompare(right.displayName)
-            case .installedVersion:
-                comparison = VersionComparator.compare(left.installedVersion, right.installedVersion)
-            case .availableVersion:
-                comparison = VersionComparator.compare(left.currentVersion, right.currentVersion)
-            case .kind:
-                comparison = left.kind.rawValue.localizedStandardCompare(right.kind.rawValue)
+    private var packageSnapshot: InventorySnapshot<HomebrewPackage> {
+        let options = Options(filter: store.homebrewFilter, order: store.homebrewSortOrder,
+                              ascending: store.homebrewSortAscending, advanced: settings.sidebarViewMode == .advanced)
+        let key = ListProjectionKey(generation: store.library.applicationSourceGeneration,
+            exclusions: settings.exclusionCacheRevision, query: store.searchText, filter: options)
+        return projection.values(for: key, expiresAt: settings.nextExclusionExpiration) {
+            let packages = store.filteredHomebrewPackages
+            var visible = options.advanced ? packages : packages.filter { !$0.isDependency }
+            visible.sort { left, right in
+                let comparison: ComparisonResult
+                switch options.order {
+                case .recommended:
+                    if left.isOutdated != right.isOutdated { return left.isOutdated }
+                    comparison = left.displayName.localizedStandardCompare(right.displayName)
+                case .name:
+                    comparison = left.displayName.localizedStandardCompare(right.displayName)
+                case .installedVersion:
+                    comparison = VersionComparator.compare(left.installedVersion, right.installedVersion)
+                case .availableVersion:
+                    comparison = VersionComparator.compare(left.currentVersion, right.currentVersion)
+                case .kind:
+                    comparison = left.kind.rawValue.localizedStandardCompare(right.kind.rawValue)
+                }
+                return options.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
             }
-            return store.homebrewSortAscending ? comparison == .orderedAscending : comparison == .orderedDescending
-        }
-    }
-
-    private var visiblePackages: [HomebrewPackage] {
-        store.filteredHomebrewPackages.filter {
-            settings.sidebarViewMode == .advanced || !$0.isDependency
+            return InventorySnapshot(visible) { $0.isOutdated && !store.isExcluded($0) }
         }
     }
 
@@ -178,11 +203,6 @@ struct HomebrewView: View {
         if settings.sidebarViewMode == .basic, store.homebrewFilter.requiresAdvancedView {
             store.homebrewFilter = .all
         }
-    }
-
-    private func ensurePackageSelection(in packages: [HomebrewPackage]) {
-        guard store.needsReselection(store.selectedPackageID, in: packages.map(\.id)) else { return }
-        store.selectedPackageID = packages.first?.id
     }
 }
 
@@ -304,7 +324,6 @@ private struct PackageRow: View, Equatable {
 struct PackageDetail: View {
     @UpkeepStoreReference private var store
     @EnvironmentObject private var settings: AppSettings
-    @StateObject private var inspection = AppSecurityInspectionModel()
     @UpkeepState private var packagePendingUninstall: HomebrewPackage?
     @State private var releaseNotes = LoadedReleaseNotes()
     let package: HomebrewPackage?
@@ -315,6 +334,7 @@ struct PackageDetail: View {
 
     var body: some View {
         if let package {
+            let installedApp = store.homebrewPackageApp(for: package)
             InfoPanel {
                     InfoPanelHeader(
                         title: package.displayName,
@@ -323,8 +343,8 @@ struct PackageDetail: View {
                                                 lastChecked: store.lastChecked(for: package))
                     ) {
                         // A cask shows the app it installs; formulae show Homebrew.
-                        if let app = store.homebrewPackageApp(for: package) {
-                            AppIcon(url: app.url, size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
+                        if let app = installedApp {
+                            AppIcon(app: app, size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
                         } else {
                             PackageSourceIcon(name: "homebrew", size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
                         }
@@ -345,15 +365,16 @@ struct PackageDetail: View {
                     }
                 } content: {
                     CVESecuritySummary(item: CVEInventoryItem(package))
-                    if package.isOutdated { updateCard(package) }
+                    if package.isOutdated {
+                        updateCard(package)
+                        HomebrewImpactView(library: store.library, package: package)
+                            .id(package.id)
+                    }
                     if let notes = releaseNotes.notes(for: releaseNotesKey(package)) {
                         PackageReleaseNotesSection(notes: notes)
                     }
                     detailCard(package)
                     uninstallButton(package)
-                    if package.isOutdated {
-                        HomebrewImpactView(library: store.library, package: package, inventory: store.homebrewPackages)
-                    }
                     if settings.sidebarViewMode == .advanced {
                         DisclosureGroup("Version options") {
                             versionSupport(package).padding(.top, 8)
@@ -366,19 +387,14 @@ struct PackageDetail: View {
                             }
                         }
                     }
-                    if store.homebrewPackageApp(for: package) != nil {
-                        AppPermissionsSection(report: inspection.report)
-                        AppSecuritySection(report: inspection.report)
+                    if let app = installedApp {
+                        AppInspectionSections(app: app, includeSize: false) { _ in EmptyView() }
+                            .id(app)
                     } else {
                         PackageSecurityExplanation(manager: "Homebrew")
                     }
                 }
             .homebrewUninstallConfirmation($packagePendingUninstall)
-            .task(id: package.id) {
-                if let app = store.homebrewPackageApp(for: package) {
-                    await inspection.load(app)
-                }
-            }
             .task(id: releaseNotesKey(package)) {
                 let key = releaseNotesKey(package)
                 let notes = await store.releaseNotes(for: package)

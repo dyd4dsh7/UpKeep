@@ -4,18 +4,41 @@ struct RecoveryStorage: Sendable {
     let directory: URL
     let byteLimit: Int64
     let backups: [Backup]
-    var metadataUnavailable = false
+    let metadataUnavailable: Bool
+    let missingRecoveryCount: Int
+    let measuredBytes: Int64
+    let protectedBytes: Int64
+    let unknownSizes: Bool
+    let protectedCount: Int
 
     struct Backup: Identifiable, Sendable {
         let path: String
-        let bytes: Int64?
-        let protected: Bool
+        var bytes: Int64?
+        var protected: Bool
+        var record: UpdateRecord? = nil
+        var pending = false
+        var isRecovery = false
         var id: String { path }
     }
 
-    var measuredBytes: Int64 { Self.boundedSum(backups.compactMap(\.bytes)) }
-    var unknownSizes: Bool { backups.contains { $0.bytes == nil || $0.bytes! < 0 } || Self.exactSum(backups.compactMap(\.bytes)) == nil }
-    var protectedBytes: Int64 { Self.boundedSum(backups.filter(\.protected).compactMap(\.bytes)) }
+    init(directory: URL, byteLimit: Int64, backups: [Backup], metadataUnavailable: Bool = false,
+         missingRecoveryCount: Int = 0) {
+        self.directory = directory
+        self.byteLimit = max(0, byteLimit)
+        self.metadataUnavailable = metadataUnavailable
+        self.missingRecoveryCount = missingRecoveryCount
+        self.backups = backups.sorted {
+            if $0.bytes != $1.bytes { return ($0.bytes ?? -1) > ($1.bytes ?? -1) }
+            return $0.path < $1.path
+        }
+        let measurements = backups.compactMap(\.bytes)
+        let total = Self.exactSum(measurements)
+        measuredBytes = total ?? Int64.max
+        unknownSizes = measurements.count != backups.count || total == nil
+        protectedBytes = Self.boundedSum(backups.lazy.filter(\.protected).compactMap(\.bytes))
+        protectedCount = backups.count(where: \.protected)
+    }
+
     static func exactSum(_ sizes: [Int64]) -> Int64? {
         var total: Int64 = 0
         for size in sizes {

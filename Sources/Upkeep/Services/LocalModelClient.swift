@@ -77,6 +77,10 @@ struct LocalModelClient: Sendable {
             guard let path = model.executablePath else { throw ModelError.runtimeUnavailable("The Hugging Face CLI (hf)") }
             // Refresh only the files already cached, at the repository's main revision.
             let files = huggingFaceCachedFiles(repository: model.updateReference)
+            // With no file arguments, hf downloads the entire repository.
+            guard !files.isEmpty, !files.contains(where: { $0.hasPrefix("-") }) else {
+                throw ModelError.failed("Could not identify cached files for \(model.name). Upkeep stopped to avoid downloading the entire repository.")
+            }
             try await run(URL(fileURLWithPath: path), ["download", model.updateReference] + files)
         }
     }
@@ -134,26 +138,19 @@ struct LocalModelClient: Sendable {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/huggingface-cli").path
         ])
         let entries = huggingFaceCacheEntries(roots: huggingFaceCacheRoots())
-        let results = await withTaskGroup(of: (LocalLLMModel, Bool).self) { group in
-            for entry in entries {
-                group.addTask {
-                    let latest = await huggingFaceMainRevision(entry.repository)
-                    return (LocalLLMModel(
-                        id: "huggingface:\(entry.repository)", name: entry.repository, variant: nil,
-                        runtime: .huggingFace, installedRevision: String(entry.revision.prefix(7)),
-                        latestRevision: String((latest ?? entry.revision).prefix(7)),
-                        sizeBytes: entry.sizeBytes, modifiedAt: entry.modifiedAt,
-                        homepage: URL(string: "https://huggingface.co/\(entry.repository)"),
-                        executablePath: executable, updateReference: entry.repository,
-                        isOutdated: latest.map { $0 != entry.revision } ?? false
-                    ), latest == nil)
-                }
-            }
-            var models: [(LocalLLMModel, Bool)] = []
-            for await model in group { models.append(model) }
-            return models
+        let results = await scanConcurrently(entries) { entry in
+            let latest = await huggingFaceMainRevision(entry.repository)
+            return (LocalLLMModel(
+                id: "huggingface:\(entry.repository)", name: entry.repository, variant: nil,
+                runtime: .huggingFace, installedRevision: String(entry.revision.prefix(7)),
+                latestRevision: String((latest ?? entry.revision).prefix(7)),
+                sizeBytes: entry.sizeBytes, modifiedAt: entry.modifiedAt,
+                homepage: URL(string: "https://huggingface.co/\(entry.repository)"),
+                executablePath: executable, updateReference: entry.repository,
+                isOutdated: latest.map { $0 != entry.revision } ?? false
+            ), latest == nil)
         }
-        let failedIDs = results.filter { $0.1 }.map { $0.0.id }
+        let failedIDs = results.compactMap { $0.1 ? $0.0.id : nil }
         return ModelRuntimeScanResult(
             runtime: .huggingFace,
             models: results.map { $0.0 },
@@ -180,26 +177,19 @@ struct LocalModelClient: Sendable {
                 )
             }
         }
-        let results = await withTaskGroup(of: (LocalLLMModel, Bool).self) { group in
-            for row in rows {
-                group.addTask {
-                    let remote = await ollamaManifest(for: row.name)
-                    let latest = remote?.digest ?? row.digest
-                    let outdated = remote.map { !digest($0.digest, matches: row.digest) } ?? false
-                    return (LocalLLMModel(
-                        id: "ollama:\(row.name)", name: row.name, variant: ollamaTag(row.name),
-                        runtime: .ollama, installedRevision: shortDigest(row.digest),
-                        latestRevision: shortDigest(latest), sizeBytes: row.sizeBytes,
-                        modifiedAt: row.modifiedAt, homepage: ollamaHomepage(row.name),
-                        executablePath: executable, updateReference: row.name, isOutdated: outdated
-                    ), remote == nil)
-                }
-            }
-            var models: [(LocalLLMModel, Bool)] = []
-            for await model in group { models.append(model) }
-            return models
+        let results = await scanConcurrently(rows) { row in
+            let remote = await ollamaManifest(for: row.name)
+            let latest = remote?.digest ?? row.digest
+            let outdated = remote.map { !digest($0.digest, matches: row.digest) } ?? false
+            return (LocalLLMModel(
+                id: "ollama:\(row.name)", name: row.name, variant: ollamaTag(row.name),
+                runtime: .ollama, installedRevision: shortDigest(row.digest),
+                latestRevision: shortDigest(latest), sizeBytes: row.sizeBytes,
+                modifiedAt: row.modifiedAt, homepage: ollamaHomepage(row.name),
+                executablePath: executable, updateReference: row.name, isOutdated: outdated
+            ), remote == nil)
         }
-        let failedIDs = results.filter { $0.1 }.map { $0.0.id }
+        let failedIDs = results.compactMap { $0.1 ? $0.0.id : nil }
         return ModelRuntimeScanResult(
             runtime: .ollama,
             models: results.map { $0.0 },
@@ -209,59 +199,64 @@ struct LocalModelClient: Sendable {
         )
     }
 
+    private struct ModelFile: Sendable {
+        let path: String
+        let size: Int64?
+        let modified: Date?
+    }
+
+    private func lmStudioFiles() -> [String: [ModelFile]] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        var repositories: [String: [ModelFile]] = [:]
+        var seenRelativePaths = Set<String>()
+        for root in lmStudioModelRoots() {
+            guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { continue }
+            let prefixLength = root.path.count + 1
+            for case let file as URL in files {
+                guard ["gguf", "safetensors", "bin"].contains(file.pathExtension.lowercased()),
+                      !file.lastPathComponent.hasPrefix(".") else { continue }
+                let relative = String(file.path.dropFirst(prefixLength))
+                let parts = relative.split(separator: "/", maxSplits: 2)
+                guard parts.count == 3 else { continue }
+                let values = try? file.resourceValues(forKeys: keys)
+                // Configured storage takes precedence over duplicate files in legacy folders.
+                guard values?.isDirectory != true, seenRelativePaths.insert(relative).inserted else { continue }
+                let repository = "\(parts[0])/\(parts[1])"
+                repositories[repository, default: []].append(ModelFile(path: String(parts[2]),
+                    size: values?.fileSize.map(Int64.init), modified: values?.contentModificationDate))
+            }
+        }
+        return repositories
+    }
+
     private func scanLMStudio() async -> ModelRuntimeScanResult {
         let executable = executable(named: "lms", extra: [
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lmstudio/bin/lms").path
         ])
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        let roots = lmStudioModelRoots()
-        var seenRelativePaths = Set<String>()
-        let files = roots.flatMap { root -> [(root: URL, file: URL)] in
-            guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { return [] }
-            return enumerator.compactMap { $0 as? URL }.filter {
-                let ext = $0.pathExtension.lowercased()
-                return ["gguf", "safetensors", "bin"].contains(ext) && !$0.lastPathComponent.hasPrefix(".")
-            }.filter {
-                // Configured storage takes precedence over legacy folders. Model IDs
-                // describe the repository/file, so do not emit that ID twice.
-                seenRelativePaths.insert(String($0.path.dropFirst(root.path.count + 1))).inserted
-            }.map { (root, $0) }
-        }
-        let results = await withTaskGroup(of: (LocalLLMModel, Bool)?.self) { group in
-            for entry in files {
-                group.addTask {
-                    let root = entry.root, file = entry.file
-                    let relative = file.path.replacingOccurrences(of: root.path + "/", with: "")
-                    let parts = relative.split(separator: "/").map(String.init)
-                    guard parts.count >= 3 else { return nil }
-                    let publisher = parts[0], repository = parts[1]
-                    let repositoryID = "\(publisher)/\(repository)"
-                    let values = try? file.resourceValues(forKeys: Set(keys))
-                    let modified = values?.contentModificationDate
-                    let remoteModified = await huggingFaceFileModifiedAt(repositoryID, filename: file.lastPathComponent)
-                    let isOutdated = remoteModified.map { remote in
-                        guard let modified else { return false }
-                        return remote.timeIntervalSince(modified) > 300
-                    } ?? false
-                    let variant = file.deletingPathExtension().lastPathComponent
-                    let quantization = lmStudioQuantization(variant)
-                    return (LocalLLMModel(
-                        id: "lmstudio:\(relative)", name: repositoryID, variant: variant,
-                        runtime: .lmStudio, installedRevision: revisionDate(modified),
-                        latestRevision: revisionDate(remoteModified ?? modified),
-                        sizeBytes: values?.fileSize.map(Int64.init), modifiedAt: modified,
-                        homepage: URL(string: "https://huggingface.co/\(repositoryID)"),
-                        executablePath: executable,
-                        updateReference: quantization.map { "\(repositoryID)@\($0)" } ?? repositoryID,
-                        isOutdated: isOutdated
-                    ), remoteModified == nil)
-                }
+        let repositories = lmStudioFiles()
+        // The remote tree covers every variant, including files in subfolders.
+        let batches = await scanConcurrently(repositories) { repository, files in
+            let dates = await huggingFaceFileDates(repository, paths: files.map(\.path))
+            return files.map { file in
+                let remote = dates[file.path]
+                let outdated = remote.flatMap { date in file.modified.map { date.timeIntervalSince($0) > 300 } } ?? false
+                let filename = (file.path as NSString).lastPathComponent
+                let variant = (filename as NSString).deletingPathExtension
+                let quantization = lmStudioQuantization(variant)
+                return (LocalLLMModel(
+                    id: "lmstudio:\(repository)/\(file.path)", name: repository, variant: variant,
+                    runtime: .lmStudio, installedRevision: revisionDate(file.modified),
+                    latestRevision: revisionDate(remote ?? file.modified),
+                    sizeBytes: file.size, modifiedAt: file.modified,
+                    homepage: URL(string: "https://huggingface.co/\(repository)"),
+                    executablePath: executable,
+                    updateReference: quantization.map { "\(repository)@\($0)" } ?? repository,
+                    isOutdated: outdated
+                ), remote == nil)
             }
-            var models: [(LocalLLMModel, Bool)] = []
-            for await model in group { if let model { models.append(model) } }
-            return models
         }
-        let failedIDs = results.filter { $0.1 }.map { $0.0.id }
+        let results = batches.joined()
+        let failedIDs = results.compactMap { $0.1 ? $0.0.id : nil }
         return ModelRuntimeScanResult(
             runtime: .lmStudio,
             models: results.map { $0.0 },
@@ -372,22 +367,33 @@ func huggingFaceCachedFiles(repository: String, roots: [URL] = huggingFaceCacheR
         guard let revision = (try? String(contentsOf: folder.appendingPathComponent("refs/main"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
         let snapshot = folder.appendingPathComponent("snapshots/\(revision)", isDirectory: true).standardizedFileURL
-        guard let enumerator = FileManager.default.enumerator(at: snapshot, includingPropertiesForKeys: nil) else { continue }
-        return enumerator.compactMap { $0 as? URL }
-            .filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true }
-            .map { String($0.standardizedFileURL.path.dropFirst(snapshot.path.count + 1)) }
-            .sorted()
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey]
+        guard let files = FileManager.default.enumerator(at: snapshot, includingPropertiesForKeys: Array(keys)) else { continue }
+        var paths: [String] = []
+        let prefixLength = snapshot.path.count + 1
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: keys),
+                  values.isSymbolicLink == true || values.isRegularFile == true else { continue }
+            paths.append(String(file.path.dropFirst(prefixLength)))
+        }
+        return paths.sorted()
     }
     return []
 }
 
 private func directorySize(_ url: URL) -> Int64? {
     let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
-    guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else { return nil }
-    return enumerator.compactMap { $0 as? URL }.reduce(into: Int64(0)) { total, file in
-        guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { return }
-        total += Int64(values.fileSize ?? 0)
+    var complete = true
+    guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
+        errorHandler: { _, _ in complete = false; return false }) else { return nil }
+    var total: Int64 = 0
+    for case let file as URL in files {
+        guard let values = try? file.resourceValues(forKeys: keys) else { return nil }
+        guard values.isRegularFile == true else { continue }
+        guard let size = values.fileSize, size >= 0, total <= Int64.max - Int64(size) else { return nil }
+        total += Int64(size)
     }
+    return complete ? total : nil
 }
 
 private func huggingFaceMainRevision(_ repository: String) async -> String? {
@@ -425,6 +431,15 @@ private struct OllamaManifest: Sendable { let digest: String }
 private struct OllamaDiskManifest: Decodable {
     let layers: [Layer]
     struct Layer: Decodable { let size: Int64? }
+
+    var sizeBytes: Int64? {
+        var total: Int64 = 0
+        for layer in layers {
+            guard let size = layer.size, size >= 0, total <= Int64.max - size else { return nil }
+            total += size
+        }
+        return total
+    }
 }
 
 func ollamaRowsFromDisk(modelRoots: [URL]) -> [OllamaRow] {
@@ -447,7 +462,7 @@ func ollamaRowsFromDisk(modelRoots: [URL]) -> [OllamaRow] {
             let name = "\(repository):\(tag)"
             let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let manifest = try? JSONDecoder().decode(OllamaDiskManifest.self, from: data)
-            let size = manifest?.layers.compactMap(\.size).reduce(0, +)
+            let size = manifest?.sizeBytes
             let row = OllamaRow(
                 name: name,
                 digest: "sha256:\(hash)",
@@ -567,26 +582,44 @@ func byteCount(_ value: String, unit: String) -> Int64? {
     return Int64(bytes)
 }
 
-private func huggingFaceFileModifiedAt(_ repository: String, filename: String) async -> Date? {
+private func huggingFaceFileDates(_ repository: String, paths: [String]) async -> [String: Date] {
     guard let encoded = repository.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-          var components = URLComponents(string: "https://huggingface.co/api/models/\(encoded)/tree/main") else { return nil }
+          var components = URLComponents(string: "https://huggingface.co/api/models/\(encoded)/tree/main") else { return [:] }
     components.queryItems = [
         URLQueryItem(name: "recursive", value: "true"),
         URLQueryItem(name: "expand", value: "true"),
         URLQueryItem(name: "limit", value: "1000")
     ]
-    guard let url = components.url else { return nil }
+    guard let url = components.url else { return [:] }
     var request = URLRequest(url: url)
     request.timeoutInterval = 20
     request.setValue("Upkeep/0.9", forHTTPHeaderField: "User-Agent")
     guard let (data, response) = try? await PublisherHTTPClient.data(for: request),
           200..<300 ~= response.statusCode,
-          let entries = try? JSONDecoder().decode([HuggingFaceTreeEntry].self, from: data),
-          let value = entries.first(where: { URL(fileURLWithPath: $0.path).lastPathComponent == filename })?.lastCommit?.date
-    else { return nil }
+          let entries = try? JSONDecoder().decode([HuggingFaceTreeEntry].self, from: data)
+    else { return [:] }
     let fractional = ISO8601DateFormatter()
     fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    let standard = ISO8601DateFormatter()
+    var dates: [String: String] = [:]
+    let wanted = Set(paths.map { ($0 as NSString).lastPathComponent })
+    var byName: [String: String] = [:]
+    var ambiguous = Set<String>()
+    for entry in entries {
+        let name = (entry.path as NSString).lastPathComponent
+        guard wanted.contains(name) else { continue }
+        if byName.updateValue(entry.path, forKey: name) != nil { ambiguous.insert(name) }
+        dates[entry.path] = entry.lastCommit?.date
+    }
+    var result: [String: Date] = [:]
+    for path in paths {
+        // LM Studio can flatten nested paths. Only fall back to an unambiguous filename.
+        let name = (path as NSString).lastPathComponent
+        let fallback = ambiguous.contains(name) ? nil : byName[name]
+        guard let value = dates[path] ?? fallback.flatMap({ dates[$0] }) else { continue }
+        result[path] = fractional.date(from: value) ?? standard.date(from: value)
+    }
+    return result
 }
 
 private struct HuggingFaceTreeEntry: Decodable {
@@ -600,11 +633,13 @@ private func revisionDate(_ value: Date?) -> String {
     return value.formatted(date: .abbreviated, time: .omitted)
 }
 
+private let quantizationPatterns = [#"(?i)(Q\d(?:_[A-Z0-9]+)+)"#, #"(?i)(BF16|F16|F32|FP16|FP32|INT8)"#]
+    .compactMap { try? NSRegularExpression(pattern: $0) }
+
 private func lmStudioQuantization(_ filename: String) -> String? {
-    let patterns = [#"(?i)(Q\d(?:_[A-Z0-9]+)+)"#, #"(?i)(BF16|F16|F32|FP16|FP32|INT8)"#]
-    for pattern in patterns {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
+    let searchRange = NSRange(filename.startIndex..., in: filename)
+    for regex in quantizationPatterns {
+        guard let match = regex.firstMatch(in: filename, range: searchRange),
               let range = Range(match.range(at: 1), in: filename) else { continue }
         return String(filename[range]).uppercased()
     }
@@ -618,13 +653,13 @@ private func executable(named name: String, extra: [String]) -> String? {
 
 private func capture(_ executable: URL, _ arguments: [String]) async -> (data: Data, status: Int32) {
     do {
-        let result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments))
+        let result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments), mergeStandardError: true)
         return (result.output, result.status)
     } catch { return (Data(error.localizedDescription.utf8), -1) }
 }
 
 private func run(_ executable: URL, _ arguments: [String]) async throws {
-    let result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments))
+    let result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments), mergeStandardError: true)
     guard result.status == 0 else { throw LocalModelClient.ModelError.failed(String(decoding: result.output, as: UTF8.self)) }
 }
 

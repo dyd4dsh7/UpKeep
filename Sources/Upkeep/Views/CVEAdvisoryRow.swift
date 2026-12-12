@@ -7,7 +7,7 @@ struct CVEAdvisoryRow: View {
     var isSelected = false
 
     private var groups: [CVEAdvisoryGroup] { result?.advisoryGroups ?? [] }
-    private var rating: CVESeverityRating? { CVESeverityRating.highest(groups.compactMap(\.severity)) }
+    private var rating: CVESeverityRating? { result?.highestSeverity }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -53,9 +53,8 @@ struct CVESoftwareIcon: View {
 
     var body: some View {
         Group {
-            if let app = store.apps.first(where: { "app|\($0.id)" == item.id }),
-               FileManager.default.fileExists(atPath: app.url.path) {
-                AppIcon(url: app.url, size: size)
+            if let id = item.id.removingPrefix("app|"), let app = store.app(forID: id) {
+                AppIcon(app: app, size: size)
             } else if case let .developer(package)? = item.target {
                 PackageManagerIcon(manager: package.manager, size: size)
             } else if item.id.hasPrefix("brew|") {
@@ -108,9 +107,9 @@ struct CVEAdvisoryDetail: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 14) {
-                    CVESoftwareIcon(item: item, size: 48)
+                    CVESoftwareIcon(item: item, size: 40)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(item.name).font(.title2.weight(.semibold)).textSelection(.enabled)
                             .accessibilityAddTraits(.isHeader)
@@ -158,7 +157,7 @@ struct CVEAdvisoryDetail: View {
                 Divider()
                 Text(item.coverage).font(.caption).foregroundStyle(.secondary)
             }
-            .padding(24)
+            .padding(18)
             .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }

@@ -5,29 +5,20 @@ struct DiagnosticsSettingsView: View {
     @UpkeepState private var confirmingClear = false
 
     var body: some View {
+        let entries = store.diagnosticEntries
+        let range = store.diagnostics.lastScanOnly ? store.diagnostics.lastScan?.range : nil
         let snapshot = DiagnosticSnapshot(
-            entries: store.diagnosticEntries,
+            entries: range.map { entries[$0] } ?? entries[...],
             searchText: store.diagnosticsSearchText,
             levelFilter: store.diagnosticsLevelFilter,
             categoryFilter: store.diagnosticsCategoryFilter
         )
         VStack(spacing: 0) {
-            summary(snapshot)
+            summary
             filters(snapshot)
             Divider()
             if snapshot.entries.isEmpty {
-                WorkspaceEmptyState(
-                    title: store.diagnosticEntries.isEmpty ? "No diagnostics yet" : "No matching entries",
-                    systemImage: "stethoscope",
-                    description: Text(store.diagnosticEntries.isEmpty
-                        ? "Run an update check to record activity here."
-                        : "Change your search or filters to see more entries.")
-                ) {
-                    if hasFilters {
-                        Button("Reset Filters", action: resetFilters)
-                            .buttonStyle(.bordered)
-                    }
-                }
+                emptyState
             } else {
                 List {
                     ForEach(snapshot.days, id: \.day) { group in
@@ -50,13 +41,21 @@ struct DiagnosticsSettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Reload", systemImage: "arrow.clockwise") { store.refreshDiagnostics() }
-                Button("Export…", systemImage: "square.and.arrow.up") { store.exportDiagnostics() }
+                Button(hasFilters ? "Export All…" : "Export…", systemImage: "square.and.arrow.up") { store.exportDiagnostics() }
                     .disabled(store.diagnosticEntries.isEmpty)
-                Button("Clear…", role: .destructive) { confirmingClear = true }
+                Button(hasFilters ? "Clear All…" : "Clear…", role: .destructive) { confirmingClear = true }
                     .disabled(store.diagnosticEntries.isEmpty)
             }
         }
-        .onAppear { store.refreshDiagnostics() }
+        .onAppear {
+            store.diagnostics.isVisible = true
+            store.refreshDiagnostics()
+        }
+        .onDisappear {
+            store.diagnostics.isVisible = false
+            store.diagnostics.displayedRevision = nil
+            store.diagnosticEntries = []
+        }
         .confirmationDialog("Clear the diagnostics log?", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("Clear Log", role: .destructive) { store.clearDiagnostics() }
             Button("Cancel", role: .cancel) {}
@@ -65,62 +64,92 @@ struct DiagnosticsSettingsView: View {
         }
     }
 
-    private func summary(_ snapshot: DiagnosticSnapshot) -> some View {
-        HStack(spacing: 10) {
-            metric("Log entries", store.diagnosticEntries.count.formatted(), systemImage: "list.bullet.rectangle", tint: .secondary)
-            metric("Warnings in last scan", snapshot.warningCount.formatted(), systemImage: "exclamationmark.triangle.fill",
-                   tint: snapshot.warningCount > 0 ? .orange : .secondary)
-            metric("Errors in last scan", snapshot.errorCount.formatted(), systemImage: "xmark.octagon.fill",
-                   tint: snapshot.errorCount > 0 ? .red : .secondary)
-            metric("Last scan took", snapshot.latestScanDuration, systemImage: "stopwatch", tint: .secondary)
+    @ViewBuilder private var emptyState: some View {
+        if store.diagnosticEntries.isEmpty {
+            WorkspaceEmptyState("No diagnostics yet", systemImage: "stethoscope",
+                                description: Text("Run an update check to record activity here."))
+        } else if store.diagnostics.lastScanOnly, let scan = store.diagnostics.lastScan,
+                  (store.diagnosticsLevelFilter == .error && scan.errors == 0)
+                    || (store.diagnosticsLevelFilter == .warning && scan.warnings == 0) {
+            WorkspaceEmptyState(title: store.diagnosticsLevelFilter == .error
+                                ? "No errors in the last scan" : "No warnings in the last scan",
+                                systemImage: "checkmark.circle", description: nil) {
+                Button("Show Last Scan") { showScan(.all) }
+            }
+        } else {
+            WorkspaceEmptyState("No matching entries", systemImage: "magnifyingglass",
+                                description: Text("Change your search or filters to see more entries."))
+        }
+    }
+
+    private var summary: some View {
+        let scan = store.diagnostics.lastScan
+        let scoped = store.diagnostics.lastScanOnly
+        let level = store.diagnosticsLevelFilter
+        return HStack(spacing: 10) {
+            metric("All entries", store.diagnosticEntries.count.formatted(), systemImage: "list.bullet.rectangle",
+                   selected: !hasFilters, help: "Show the entire log", action: resetFilters)
+            metric("Last scan", diagnosticDisplayValue(scan?.duration ?? "—", key: "Duration"),
+                   systemImage: "stopwatch", selected: scoped && (level == .all || level == .info),
+                   help: "Show entries from the last completed scan") { showScan(.all) }
+                .disabled(scan == nil)
+            metric("Scan warnings", scan?.warnings.formatted() ?? "—", systemImage: "exclamationmark.triangle.fill",
+                   tint: (scan?.warnings ?? 0) > 0 ? .orange : .secondary, selected: scoped && level == .warning,
+                   help: "Show warnings from the last completed scan") { showScan(.warning) }
+                .disabled(scan == nil)
+            metric("Scan errors", scan?.errors.formatted() ?? "—", systemImage: "xmark.octagon.fill",
+                   tint: (scan?.errors ?? 0) > 0 ? .red : .secondary, selected: scoped && level == .error,
+                   help: "Show errors from the last completed scan") { showScan(.error) }
+                .disabled(scan == nil)
         }
         .padding(.horizontal, UpkeepLayout.pageInset)
         .padding(.top, 16)
     }
 
-    private func metric(_ title: String, _ value: String, systemImage: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(title)
-            } icon: {
-                Image(systemName: systemImage).foregroundStyle(tint)
+    private func metric(_ title: String, _ value: String, systemImage: String, tint: Color = .secondary,
+                        selected: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label {
+                    Text(title)
+                } icon: {
+                    Image(systemName: systemImage).foregroundStyle(tint)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                HStack {
+                    Text(value)
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(tint == .secondary ? Color.primary : tint)
+                    Spacer(minLength: 2)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(selected ? Color.accentColor : .secondary.opacity(0.6))
+                }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            Text(value)
-                .font(.title3.weight(.semibold).monospacedDigit())
-                .foregroundStyle(tint == .secondary ? Color.primary : tint)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.accentColor.opacity(selected ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .upkeepSurface(radius: 10)
+            .overlay {
+                if selected { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(0.6)) }
+            }
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .upkeepSurface(radius: 10)
-        .accessibilityElement(children: .ignore)
+        .buttonStyle(.plain)
+        .help(help)
         .accessibilityLabel(title)
         .accessibilityValue(value)
+        .accessibilityHint(help)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func filters(_ snapshot: DiagnosticSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search messages and details", text: $store.diagnostics.diagnosticsSearchText)
-                        .textFieldStyle(.plain)
-                    if !store.diagnosticsSearchText.isEmpty {
-                        Button {
-                            store.diagnosticsSearchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear search")
-                    }
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+                SettingsSearchField(prompt: "Search log", text: $store.diagnostics.diagnosticsSearchText,
+                                    searchDescription: "Search messages, categories and details")
                 Picker("Level", selection: $store.diagnostics.diagnosticsLevelFilter) {
                     ForEach(DiagnosticLevelFilter.allCases) {
                         Text($0 == .all ? "All" : $0.title).tag($0)
@@ -141,6 +170,24 @@ struct DiagnosticsSettingsView: View {
             }
             if hasFilters {
                 HStack {
+                    if store.diagnostics.lastScanOnly {
+                        Button {
+                            store.diagnostics.lastScanOnly = false
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("Last scan only")
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .foregroundStyle(Color.accentColor)
+                            .background(Color.accentColor.opacity(0.1), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Include entries outside the last scan")
+                        .accessibilityLabel("Remove last scan filter")
+                    }
                     Text(WorkspaceSummary.count(snapshot.entries.count, "match", "matches"))
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
@@ -153,12 +200,22 @@ struct DiagnosticsSettingsView: View {
     }
 
     private var hasFilters: Bool {
-        !store.diagnosticsSearchText.isEmpty || store.diagnosticsLevelFilter != .all || store.diagnosticsCategoryFilter != nil
+        store.diagnostics.lastScanOnly || !store.diagnosticsSearchText.isEmpty
+            || store.diagnosticsLevelFilter != .all || store.diagnosticsCategoryFilter != nil
     }
 
     private func resetFilters() {
+        setFilters(lastScanOnly: false, level: .all)
+    }
+
+    private func showScan(_ level: DiagnosticLevelFilter) {
+        setFilters(lastScanOnly: true, level: level)
+    }
+
+    private func setFilters(lastScanOnly: Bool, level: DiagnosticLevelFilter) {
+        store.diagnostics.lastScanOnly = lastScanOnly
         store.diagnosticsSearchText = ""
-        store.diagnosticsLevelFilter = .all
+        store.diagnosticsLevelFilter = level
         store.diagnosticsCategoryFilter = nil
     }
 }
@@ -167,69 +224,58 @@ private struct DiagnosticSnapshot {
     struct Day {
         let day: Date
         let title: String
-        let entries: [DiagnosticEntry]
+        let entries: ArraySlice<DiagnosticEntry>
     }
 
-    let entries: [DiagnosticEntry]
-    /// Entries grouped by calendar day, newest first, as the log is ordered.
+    let entries: ArraySlice<DiagnosticEntry>
+    /// Filtering preserves the newest-first order. Share contiguous ranges
+    /// instead of copying the growing list for every entry on a busy day.
     var days: [Day] {
         let calendar = Calendar.current
         var result: [Day] = []
-        for entry in entries {
-            let day = calendar.startOfDay(for: entry.date)
-            if let last = result.last, last.day == day {
-                result[result.count - 1] = Day(day: day, title: last.title, entries: last.entries + [entry])
-            } else {
-                let title = calendar.isDateInToday(day) ? "Today"
-                    : calendar.isDateInYesterday(day) ? "Yesterday"
-                    : day.formatted(.dateTime.weekday(.wide).day().month(.wide))
-                result.append(Day(day: day, title: title, entries: [entry]))
-            }
+        var start = entries.startIndex
+        while start < entries.endIndex {
+            let day = calendar.startOfDay(for: entries[start].date)
+            var end = start + 1
+            while end < entries.endIndex && entries[end].date >= day { end += 1 }
+            let title = calendar.isDateInToday(day) ? "Today"
+                : calendar.isDateInYesterday(day) ? "Yesterday"
+                : day.formatted(.dateTime.weekday(.wide).day().month(.wide))
+            result.append(Day(day: day, title: title, entries: entries[start..<end]))
+            start = end
         }
         return result
     }
-    let warningCount: Int
-    let errorCount: Int
-    let latestScanDuration: String
 
     init(
-        entries: [DiagnosticEntry],
+        entries: ArraySlice<DiagnosticEntry>,
         searchText: String,
         levelFilter: DiagnosticLevelFilter,
         categoryFilter: DiagnosticCategory?
     ) {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.entries = entries.filter { entry in
-            let matchesLevel = levelFilter.level.map { entry.level == $0 } ?? true
+        let phrase = query.contains(" ")
+        let level = levelFilter.level
+        let unfiltered = query.isEmpty && level == nil && categoryFilter == nil
+        self.entries = unfiltered ? entries : entries.filter { entry in
+            let matchesLevel = level.map { entry.level == $0 } ?? true
             let matchesCategory = categoryFilter.map { entry.category == $0 } ?? true
             guard matchesLevel && matchesCategory else { return false }
             guard !query.isEmpty else { return true }
+            // Avoid assembling a temporary string per row for a single search term.
+            // Phrases can span fields, so retain the original joined search for them.
+            if !phrase {
+                return entry.message.localizedCaseInsensitiveContains(query)
+                    || entry.category.rawValue.localizedCaseInsensitiveContains(query)
+                    || entry.metadata.contains { key, value in
+                        key.localizedCaseInsensitiveContains(query) || value.localizedCaseInsensitiveContains(query)
+                    }
+            }
             let searchable = ([entry.message, entry.category.rawValue]
                 + entry.metadata.flatMap { [$0.key, $0.value] })
                 .joined(separator: " ")
             return searchable.localizedCaseInsensitiveContains(query)
-        }
-
-        let completionIndex = entries.firstIndex(where: {
-            $0.category == .scan && $0.message == "Update scan completed"
-        })
-        let latestScanEntries: ArraySlice<DiagnosticEntry>
-        if let completionIndex {
-            let remaining = entries[completionIndex...]
-            if let startIndex = remaining.firstIndex(where: {
-                $0.category == .scan && $0.message == "Update scan started"
-            }) {
-                latestScanEntries = entries[completionIndex...startIndex]
-            } else {
-                latestScanEntries = remaining
-            }
-        } else {
-            latestScanEntries = entries[...]
-        }
-        warningCount = latestScanEntries.count { $0.level == .warning }
-        errorCount = latestScanEntries.count { $0.level == .error }
-        let duration = completionIndex.flatMap { entries[$0].metadata["Duration"] } ?? "—"
-        latestScanDuration = diagnosticDisplayValue(duration, key: "Duration")
+        }[...]
     }
 }
 

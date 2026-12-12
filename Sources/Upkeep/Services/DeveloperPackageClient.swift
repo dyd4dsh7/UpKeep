@@ -37,18 +37,26 @@ struct DeveloperPackageClient: Sendable {
         managerProgress: DeveloperScanProgressReporter?
     ) async -> Report {
         var tools: [(DeveloperPackageManager, String)] = []
-        let defaultNode = nvmDefaultExecutable(named: "node")
+        let nodeTools: [DeveloperPackageManager] = [.npm, .pnpm, .yarn].filter(enabledManagers.contains)
+        let nvmBins = enabledManagers.contains(.node) || !nodeTools.isEmpty ? nvmBinDirectories() : []
+        let nodes = executablePaths(named: "node", in: nvmBins)
+        let defaultNode = nvmDefaultExecutable(candidates: nodes)
         if enabledManagers.contains(.node) {
-            tools.append(contentsOf: nvmExecutables(named: "node").map { (.node, $0) })
-            if nvmExecutables(named: "node").isEmpty, let node = executable(named: "node", extra: []) {
+            tools.append(contentsOf: nodes.map { (.node, $0) })
+            if nodes.isEmpty, let node = executable(named: "node", extra: []) {
                 tools.append((.node, node))
             }
         }
         appendDetected(.bun, named: "bun", extra: [homePath(".bun/bin/bun")], enabledManagers: enabledManagers, to: &tools)
         appendDetected(.deno, named: "deno", extra: [homePath(".deno/bin/deno")], enabledManagers: enabledManagers, to: &tools)
-        appendAllDetected(.npm, named: "npm", extra: nodeToolExecutables(named: "npm", defaultNode: defaultNode), enabledManagers: enabledManagers, to: &tools)
-        appendAllDetected(.pnpm, named: "pnpm", extra: nodeToolExecutables(named: "pnpm", defaultNode: defaultNode), enabledManagers: enabledManagers, to: &tools)
-        appendAllDetected(.yarn, named: "yarn", extra: nodeToolExecutables(named: "yarn", defaultNode: defaultNode), enabledManagers: enabledManagers, to: &tools)
+        if !nodeTools.isEmpty {
+            let fnmBins = fnmBinDirectories()
+            for manager in nodeTools {
+                let name = manager.assetName
+                let candidates = nodeToolExecutables(named: name, defaultNode: defaultNode, nvmBins: nvmBins, fnmBins: fnmBins)
+                tools.append(contentsOf: executableCandidates(named: name, extra: candidates).map { (manager, $0) })
+            }
+        }
         if enabledManagers.contains(.vsCode) {
             tools.append(contentsOf: editorCLIs().map { (.vsCode, $0) })
         }
@@ -95,17 +103,15 @@ struct DeveloperPackageClient: Sendable {
         tools = tools.filter { seenTargets.insert("\($0.0.rawValue):\($0.1)").inserted }
 
         let targets = Dictionary(grouping: tools, by: { $0.0 })
+        // Managers with no executable still clear stale inventory, in one publication.
+        let absent = enabledManagers.subtracting(targets.keys)
+        if !absent.isEmpty, let managerProgress { await managerProgress(.empty, absent) }
         let reports = await withTaskGroup(of: (DeveloperPackageManager, Report).self) { group in
-            for manager in enabledManagers {
-                let paths = targets[manager]?.map { $0.1 } ?? []
+            for (manager, entries) in targets {
+                let paths = entries.map { $0.1 }
                 group.addTask {
-                    let results = await withTaskGroup(of: ManagerScanResult.self) { workers in
-                        for path in paths {
-                            workers.addTask { await scanDeveloperTarget(manager: manager, path: path, defaultNode: defaultNode) }
-                        }
-                        var values: [ManagerScanResult] = []
-                        for await result in workers { values.append(result) }
-                        return values
+                    let results = await scanConcurrently(paths) { path in
+                        await scanDeveloperTarget(manager: manager, path: path, defaultNode: defaultNode)
                     }
                     return (manager, await managerReport(results: results, manager: manager, includePrereleases: includePrereleases))
                 }
@@ -125,29 +131,23 @@ struct DeveloperPackageClient: Sendable {
         for report in reports {
             for (warning, managers) in report.warningManagers { warningManagers[warning, default: []].formUnion(managers) }
         }
-        return Report(packages: reports.flatMap(\.packages).sorted {
-            if $0.manager != $1.manager { return $0.manager.rawValue < $1.manager.rawValue }
-            let order = $0.name.localizedStandardCompare($1.name)
-            if order != .orderedSame { return order == .orderedAscending }
-            return ($0.installationContext ?? $0.executablePath).localizedStandardCompare($1.installationContext ?? $1.executablePath) == .orderedAscending
-        }, installedManagers: Array(Set(reports.flatMap(\.installedManagers))).sorted { $0.rawValue < $1.rawValue },
-        warnings: reports.flatMap(\.warnings), failedManagers: Set(reports.flatMap { $0.failedManagers }),
-        failedExecutablePaths: Set(reports.flatMap { $0.failedExecutablePaths }), warningManagers: warningManagers)
+        return Report(
+            packages: reports.flatMap(\.packages).sorted(by: ScanResultReconciliation.developerOrder),
+            installedManagers: Array(Set(reports.flatMap(\.installedManagers))).sorted { $0.rawValue < $1.rawValue },
+            warnings: reports.flatMap(\.warnings), failedManagers: Set(reports.flatMap { $0.failedManagers }),
+            failedExecutablePaths: Set(reports.flatMap { $0.failedExecutablePaths }), warningManagers: warningManagers
+        )
     }
 
     private func managerReport(results: [ManagerScanResult], manager: DeveloperPackageManager,
                                includePrereleases: Bool) async -> Report {
         var packagesByID: [String: DeveloperPackage] = [:]
-        for package in results.flatMap(\.packages) { packagesByID[package.id] = package }
-        let stablePackages = packagesByID.values.sorted {
-                if $0.manager != $1.manager { return $0.manager.rawValue < $1.manager.rawValue }
-                let nameOrder = $0.name.localizedStandardCompare($1.name)
-                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-                return ($0.installationContext ?? $0.executablePath).localizedStandardCompare($1.installationContext ?? $1.executablePath) == .orderedAscending
+        for result in results {
+            for package in result.packages { packagesByID[package.id] = package }
         }
         let packages = includePrereleases
-            ? await includingPrereleaseUpdates(in: stablePackages)
-            : stablePackages
+            ? await includingPrereleaseUpdates(in: Array(packagesByID.values))
+            : packagesByID.values.sorted(by: ScanResultReconciliation.developerOrder)
         var warningManagers: [String: Set<DeveloperPackageManager>] = [:]
         for result in results {
             if let warning = result.warning { warningManagers[warning, default: []].insert(result.manager) }
@@ -173,29 +173,17 @@ struct DeveloperPackageClient: Sendable {
         let grouped = Dictionary(grouping: packages.filter { !passthroughManagers.contains($0.manager) }) {
             "\($0.manager.rawValue):\($0.registryIdentifier ?? $0.name)"
         }
-        let enrichedGroups = await withTaskGroup(of: [DeveloperPackage].self) { group in
-            for values in grouped.values {
-                group.addTask {
-                    guard let representative = values.first else { return [] }
-                    let versions = await availableVersions(for: representative, includePrereleases: true)
-                    return values.map { package in
-                        let latest = versions.first(where: {
-                            VersionComparator.isNewer($0, than: package.currentVersion)
-                        }) ?? package.latestVersion
-                        return package.replacingLatestVersion(with: latest)
-                    }
-                }
+        let enrichedGroups = await scanConcurrently(grouped.values) { values -> [DeveloperPackage] in
+            guard let representative = values.first else { return [] }
+            let versions = await availableVersions(for: representative, includePrereleases: true)
+            return values.map { package in
+                let latest = versions.first(where: {
+                    VersionComparator.isNewer($0, than: package.currentVersion)
+                }) ?? package.latestVersion
+                return package.replacingLatestVersion(with: latest)
             }
-            var output: [DeveloperPackage] = []
-            for await values in group { output.append(contentsOf: values) }
-            return output
         }
-        return (passthrough + enrichedGroups).sorted {
-            if $0.manager != $1.manager { return $0.manager.rawValue < $1.manager.rawValue }
-            let nameOrder = $0.name.localizedStandardCompare($1.name)
-            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-            return ($0.installationContext ?? $0.executablePath).localizedStandardCompare($1.installationContext ?? $1.executablePath) == .orderedAscending
-        }
+        return (passthrough + enrichedGroups.joined()).sorted(by: ScanResultReconciliation.developerOrder)
     }
 
     func availableVersions(for package: DeveloperPackage, includePrereleases: Bool) async -> [String] {
@@ -377,7 +365,7 @@ struct DeveloperPackageClient: Sendable {
             nvmDirectory: nvmDirectory,
             currentVersion: currentVersion,
             targetVersion: targetVersion,
-            isDefault: nvmDefaultExecutable(named: "node") == executablePath
+            isDefault: nvmDefaultExecutable(candidates: nvmExecutables(named: "node")) == executablePath
         )
         let result = await captureDeveloperCommandAsync(
             URL(fileURLWithPath: "/bin/zsh"),
@@ -409,6 +397,24 @@ func selectableDeveloperPackageVersions(
         allowed.append(package.latestVersion)
     }
     return VersionComparator.sortedNewestFirst(Set(allowed))
+}
+
+/// Apply back pressure before creating a task, allocating its command or
+/// entering the shared network/process queues. Results arrive in completion order.
+func scanConcurrently<Inputs: Collection, Output: Sendable>(
+    _ inputs: Inputs, check: @escaping @Sendable (Inputs.Element) async -> Output
+) async -> [Output] where Inputs.Element: Sendable {
+    if inputs.count == 1, let input = inputs.first { return [await check(input)] }
+    return await withTaskGroup(of: Output.self) { group in
+        var results: [Output] = []
+        results.reserveCapacity(inputs.count)
+        for (index, input) in inputs.enumerated() {
+            if index >= 4, let result = await group.next() { results.append(result) }
+            group.addTask { await check(input) }
+        }
+        for await result in group { results.append(result) }
+        return results
+    }
 }
 
 struct ManagerScanResult: Sendable {
@@ -555,7 +561,8 @@ func scanNPM(_ path: String) async -> ManagerScanResult {
         inventory: { await captureDeveloperCommandAsync(executable, ["ls", "-g", "--depth=0", "--json"]) },
         outdated: { await captureDeveloperCommandAsync(executable, ["outdated", "-g", "--json"]) },
         isCacheable: { inventory, outdated in
-            (try? JSONDecoder().decode(NPMList.self, from: inventory.data).dependencies) != nil
+            (outdated.status == 0 || outdated.status == 1)
+                && (try? JSONDecoder().decode(NPMList.self, from: inventory.data).dependencies) != nil
                 && (try? JSONDecoder().decode([String: NPMOutdated].self, from: outdated.data)) != nil
         }
     )
@@ -567,11 +574,12 @@ func scanNPM(_ path: String) async -> ManagerScanResult {
     if let current = installed["npm"]?.version, let latest = latestNPM, latest != current {
         latestNPM = await newestNPMSupportingNode(nextTo: path, current: current, latest: latest)
     }
+    let context = nvmInstallationContext(for: path)
     let packages = installed.map { name, entry in
         DeveloperPackage(
             name: name, currentVersion: entry.version,
             latestVersion: (name == "npm" ? latestNPM : outdated?[name]?.latest) ?? entry.version,
-            manager: .npm, executablePath: path, installationContext: nvmInstallationContext(for: path)
+            manager: .npm, executablePath: path, installationContext: context
         )
     }
     return ManagerScanResult(
@@ -590,11 +598,12 @@ func scanPNPM(_ path: String) async -> ManagerScanResult {
         URL(fileURLWithPath: path), ["outdated", "-g", "--format", "json"]
     )
     let (installedResult, outdatedResult) = await (installedCommand, outdatedCommand)
-    guard let installed = parsePNPMInstalledPackages(installedResult.data) else {
+    guard let roots = pnpmRoots(installedResult.data) else {
         return failedManagerScan(.pnpm, command: "inventory", result: installedResult)
     }
     let outdated = try? JSONDecoder().decode([String: NPMOutdated].self, from: outdatedResult.data)
-    let context = parsePNPMGlobalDirectory(installedResult.data).map { pnpmGlobalContext($0) }
+    let installed = pnpmInstalledPackages(roots)
+    let context = roots.lazy.compactMap(\.path).first.map { pnpmGlobalContext($0) }
         ?? nvmInstallationContext(for: path)
     let packages = installed.map { name, version in
         DeveloperPackage(
@@ -622,7 +631,8 @@ func scanPython(_ path: String) async -> ManagerScanResult {
                 ["-m", "pip", "list", "--outdated", "--format=json", "--disable-pip-version-check"])
         },
         isCacheable: { inventory, outdated in
-            (try? JSONDecoder().decode([PipInstalled].self, from: inventory.data)) != nil
+            outdated.status == 0
+                && (try? JSONDecoder().decode([PipInstalled].self, from: inventory.data)) != nil
                 && (try? JSONDecoder().decode([PipOutdated].self, from: outdated.data)) != nil
         }
     )
@@ -670,19 +680,12 @@ func scanCargo(_ path: String) async -> ManagerScanResult {
         let prefix = line[..<colon].split(separator: " "); guard prefix.count >= 2 else { return nil }
         return (String(prefix[0]), String(prefix[1]).trimmingCharacters(in: CharacterSet(charactersIn: "v")))
     }
-    let results = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (name, current) in installed {
-            group.addTask {
-                guard let url = URL(string: "https://crates.io/api/v1/crates/\(name)"),
-                      let data = await registryData(from: url),
-                      let response = try? JSONDecoder().decode(CrateResponse.self, from: data)
-                else { return (DeveloperPackage(name: name, currentVersion: current, latestVersion: current, manager: .cargo, executablePath: path), true) }
-                return (DeveloperPackage(name: name, currentVersion: current, latestVersion: response.crate.maxVersion, manager: .cargo, executablePath: path), false)
-            }
-        }
-        var values: [(DeveloperPackage, Bool)] = []
-        for await value in group { values.append(value) }
-        return values
+    let results = await scanConcurrently(installed) { name, current in
+        guard let url = URL(string: "https://crates.io/api/v1/crates/\(name)"),
+              let data = await registryData(from: url),
+              let response = try? JSONDecoder().decode(CrateResponse.self, from: data)
+        else { return (DeveloperPackage(name: name, currentVersion: current, latestVersion: current, manager: .cargo, executablePath: path), true) }
+        return (DeveloperPackage(name: name, currentVersion: current, latestVersion: response.crate.maxVersion, manager: .cargo, executablePath: path), false)
     }
     let failureCount = results.count { $0.1 }
     return ManagerScanResult(
@@ -704,27 +707,20 @@ func scanVSCodeExtensions(_ path: String) async -> ManagerScanResult {
     // One gallery query covers every extension; per-extension requests
     // remain the fallback for anything the batch does not return.
     let batched = await visualStudioMarketplaceVersions(extensionIDs: installed.map(\.0), gallery: gallery)
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (identifier, version) in installed {
-            group.addTask {
-                let batchVersions = batched[identifier.lowercased()] ?? []
-                let versions = batchVersions.isEmpty
-                    ? await visualStudioMarketplaceVersions(extensionID: identifier, gallery: gallery)
-                    : batchVersions
-                return (DeveloperPackage(
-                    name: identifier,
-                    currentVersion: version,
-                    latestVersion: latestStableVersion(in: versions) ?? version,
-                    manager: .vsCode,
-                    executablePath: path,
-                    registryIdentifier: identifier,
-                    installationContext: context
-                ), versions.isEmpty)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(installed) { identifier, version in
+        let batchVersions = batched[identifier.lowercased()] ?? []
+        let versions = batchVersions.isEmpty
+            ? await visualStudioMarketplaceVersions(extensionID: identifier, gallery: gallery)
+            : batchVersions
+        return (DeveloperPackage(
+            name: identifier,
+            currentVersion: version,
+            latestVersion: latestStableVersion(in: versions) ?? version,
+            manager: .vsCode,
+            executablePath: path,
+            registryIdentifier: identifier,
+            installationContext: context
+        ), versions.isEmpty)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(
@@ -759,27 +755,20 @@ func scanUVManagedPythons(
     let newestPatches = installedByRuntime.values.compactMap { patches in
         patches.max { VersionComparator.isNewer($1.version, than: $0.version) }
     }
-    let values = await withTaskGroup(of: DeveloperPackage.self) { group in
-        for runtime in newestPatches {
-            group.addTask {
-                let result = await captureDeveloperCommandAsync(
-                    URL(fileURLWithPath: path), ["python", "list", runtime.minor, "--managed-python"]
-                )
-                let latest = DeveloperInventoryParsers.parseUVPythonList(result.data, matchingMinor: runtime.minor).first ?? runtime.version
-                return DeveloperPackage(
-                    name: "\(runtime.implementation) Python \(runtime.minor)",
-                    currentVersion: runtime.version,
-                    latestVersion: latest,
-                    manager: .uv,
-                    executablePath: path,
-                    registryIdentifier: "python:\(runtime.minor)",
-                    installationContext: "uv-managed runtime"
-                )
-            }
-        }
-        var output: [DeveloperPackage] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(newestPatches) { runtime in
+        let result = await captureDeveloperCommandAsync(
+            URL(fileURLWithPath: path), ["python", "list", runtime.minor, "--managed-python"]
+        )
+        let latest = DeveloperInventoryParsers.parseUVPythonList(result.data, matchingMinor: runtime.minor).first ?? runtime.version
+        return DeveloperPackage(
+            name: "\(runtime.implementation) Python \(runtime.minor)",
+            currentVersion: runtime.version,
+            latestVersion: latest,
+            manager: .uv,
+            executablePath: path,
+            registryIdentifier: "python:\(runtime.minor)",
+            installationContext: "uv-managed runtime"
+        )
     }
     return ManagerScanResult(manager: .uv, packages: values, warning: nil)
 }
@@ -804,19 +793,12 @@ private func scanPyPIToolInventory(
     manager: DeveloperPackageManager,
     executablePath: String
 ) async -> ManagerScanResult {
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (name, version) in installed {
-            group.addTask {
-                let latest = await latestPyPIVersion(package: name)
-                return (DeveloperPackage(
-                    name: name, currentVersion: version, latestVersion: latest ?? version,
-                    manager: manager, executablePath: executablePath, registryIdentifier: name
-                ), latest == nil)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(installed) { name, version in
+        let latest = await latestPyPIVersion(package: name)
+        return (DeveloperPackage(
+            name: name, currentVersion: version, latestVersion: latest ?? version,
+            manager: manager, executablePath: executablePath, registryIdentifier: name
+        ), latest == nil)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(
@@ -929,22 +911,9 @@ func scanDockerImages(_ path: String, registry: DockerImageRegistry = DockerImag
             return official.contains(String(row.reference.repository.dropFirst("library/".count)))
         }
     }
-    let checked = await withTaskGroup(of: (DockerImageRow, Result<DockerRegistryState, Error>).self) { group in
-        var results: [(DockerImageRow, Result<DockerRegistryState, Error>)] = []
-        var iterator = rows.makeIterator()
-        func enqueue() {
-            guard let row = iterator.next() else { return }
-            group.addTask {
-                do { return (row, .success(try await registry.state(of: row.reference, localDigest: row.digest))) }
-                catch { return (row, .failure(error)) }
-            }
-        }
-        for _ in 0..<4 { enqueue() }
-        for await result in group {
-            results.append(result)
-            enqueue()
-        }
-        return results
+    let checked = await scanConcurrently(rows) { row -> (DockerImageRow, Result<DockerRegistryState, Error>) in
+        do { return (row, .success(try await registry.state(of: row.reference, localDigest: row.digest))) }
+        catch { return (row, .failure(error)) }
     }
     var packages: [DeveloperPackage] = []
     var failures: [String] = []
@@ -983,34 +952,21 @@ func scanGoTools(_ path: String) async -> ManagerScanResult {
     let lines = String(data: environment.data, encoding: .utf8)?.split(separator: "\n").map(String.init) ?? []
     let binDirectory = lines.first?.isEmpty == false ? lines[0] : "\(lines.dropFirst().first ?? homePath("go"))/bin"
     let urls = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: binDirectory), includingPropertiesForKeys: nil)) ?? []
-    let installed = await withTaskGroup(of: GoInstalledTool?.self) { group in
-        for url in urls where FileManager.default.isExecutableFile(atPath: url.path) {
-            group.addTask {
-                let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["version", "-m", url.path])
-                return DeveloperInventoryParsers.parseGoBuildInfo(result.data)
-            }
-        }
-        var output: [GoInstalledTool] = []
-        for await value in group { if let value { output.append(value) } }
-        return output
-    }
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for tool in installed {
-            group.addTask {
-                let versions = await goModuleVersions(module: tool.module)
-                return (DeveloperPackage(
-                    name: tool.command,
-                    currentVersion: tool.version,
-                    latestVersion: latestStableVersion(in: versions) ?? tool.version,
-                    manager: .go,
-                    executablePath: path,
-                    registryIdentifier: tool.module
-                ), versions.isEmpty)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let executables = urls.filter { FileManager.default.isExecutableFile(atPath: $0.path) }
+    let installed = await scanConcurrently(executables) { url in
+        let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["version", "-m", url.path])
+        return DeveloperInventoryParsers.parseGoBuildInfo(result.data)
+    }.compactMap { $0 }
+    let values = await scanConcurrently(installed) { tool in
+        let versions = await goModuleVersions(module: tool.module)
+        return (DeveloperPackage(
+            name: tool.command,
+            currentVersion: tool.version,
+            latestVersion: latestStableVersion(in: versions) ?? tool.version,
+            manager: .go,
+            executablePath: path,
+            registryIdentifier: tool.module
+        ), versions.isEmpty)
     }
     var packages = values.map(\.0)
     if let currentRuntime = DeveloperInventoryParsers.parseGoRuntimeVersion(versionResult.data) {
@@ -1044,19 +1000,12 @@ func scanDotnetTools(_ path: String) async -> ManagerScanResult {
     let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["tool", "list", "--global"])
     guard result.status == 0 else { return failedManagerScan(.dotnet, command: "global tool inventory", result: result) }
     let installed = DeveloperInventoryParsers.parseDotnetToolList(result.data)
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (identifier, version) in installed {
-            group.addTask {
-                let versions = await nugetPackageVersions(identifier)
-                return (DeveloperPackage(
-                    name: identifier, currentVersion: version, latestVersion: latestStableVersion(in: versions) ?? version,
-                    manager: .dotnet, executablePath: path, registryIdentifier: identifier
-                ), versions.isEmpty)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(installed) { identifier, version in
+        let versions = await nugetPackageVersions(identifier)
+        return (DeveloperPackage(
+            name: identifier, currentVersion: version, latestVersion: latestStableVersion(in: versions) ?? version,
+            manager: .dotnet, executablePath: path, registryIdentifier: identifier
+        ), versions.isEmpty)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(manager: .dotnet, packages: values.map(\.0), warning: failures == 0 ? nil : ".NET: NuGet checks failed for \(failures) tool\(failures == 1 ? "" : "s").")
@@ -1162,22 +1111,15 @@ func scanASDF(_ path: String) async -> ManagerScanResult {
     let configURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tool-versions")
     let configData = (try? Data(contentsOf: configURL)) ?? Data()
     let installed = DeveloperInventoryParsers.parseASDFCurrent(configData)
-    let values = await withTaskGroup(of: DeveloperPackage.self) { group in
-        for (name, version) in installed {
-            group.addTask {
-                let latestResult = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["latest", name])
-                let latest = String(data: latestResult.data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return DeveloperPackage(
-                    name: name, currentVersion: version,
-                    latestVersion: latest?.isEmpty == false ? latest! : version,
-                    manager: .asdf, executablePath: path, registryIdentifier: name
-                )
-            }
-        }
-        var output: [DeveloperPackage] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(installed) { name, version in
+        let latestResult = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["latest", name])
+        let latest = String(data: latestResult.data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return DeveloperPackage(
+            name: name, currentVersion: version,
+            latestVersion: latest?.isEmpty == false ? latest! : version,
+            manager: .asdf, executablePath: path, registryIdentifier: name
+        )
     }
     return ManagerScanResult(manager: .asdf, packages: values, warning: nil)
 }
@@ -1187,23 +1129,16 @@ func scanVolta(_ path: String) async -> ManagerScanResult {
     guard result.status == 0 else { return failedManagerScan(.volta, command: "tool inventory", result: result) }
     let installed = DeveloperInventoryParsers.parseVoltaList(result.data)
     let nodeReleases = installed.keys.contains("node") ? await nodeReleaseVersions() : []
-    let packages = await withTaskGroup(of: DeveloperPackage.self) { group in
-        for (name, version) in installed {
-            group.addTask {
-                let latest: String
-                if name == "node" {
-                    latest = latestNodeRelease(in: nodeReleases, installed: version, preferLatestMajor: true) ?? version
-                }
-                else { latest = await npmRegistryLatestVersion(package: name) ?? version }
-                return DeveloperPackage(
-                    name: name, currentVersion: version, latestVersion: latest,
-                    manager: .volta, executablePath: path, registryIdentifier: name
-                )
-            }
+    let packages = await scanConcurrently(installed) { name, version in
+        let latest: String
+        if name == "node" {
+            latest = latestNodeRelease(in: nodeReleases, installed: version, preferLatestMajor: true) ?? version
         }
-        var output: [DeveloperPackage] = []
-        for await value in group { output.append(value) }
-        return output
+        else { latest = await npmRegistryLatestVersion(package: name) ?? version }
+        return DeveloperPackage(
+            name: name, currentVersion: version, latestVersion: latest,
+            manager: .volta, executablePath: path, registryIdentifier: name
+        )
     }
     return ManagerScanResult(manager: .volta, packages: packages, warning: nil)
 }
@@ -1249,29 +1184,18 @@ private func homePath(_ relativePath: String) -> String {
 private func appendDetected(
     _ manager: DeveloperPackageManager,
     named name: String,
-    extra: [String],
+    extra: @autoclosure () -> [String],
     enabledManagers: Set<DeveloperPackageManager>,
     to tools: inout [(DeveloperPackageManager, String)]
 ) {
-    guard enabledManagers.contains(manager), let path = executable(named: name, extra: extra) else { return }
+    guard enabledManagers.contains(manager), let path = executable(named: name, extra: extra()) else { return }
     tools.append((manager, path))
-}
-
-private func appendAllDetected(
-    _ manager: DeveloperPackageManager,
-    named name: String,
-    extra: [String],
-    enabledManagers: Set<DeveloperPackageManager>,
-    to tools: inout [(DeveloperPackageManager, String)]
-) {
-    guard enabledManagers.contains(manager) else { return }
-    for path in executableCandidates(named: name, extra: extra) { tools.append((manager, path)) }
 }
 
 private func executableCandidates(named name: String, extra: [String]) -> [String] {
     var seen = Set<String>()
     return (extra + ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"])
-        .filter { FileManager.default.isExecutableFile(atPath: $0) && seen.insert($0).inserted }
+        .filter { seen.insert($0).inserted && FileManager.default.isExecutableFile(atPath: $0) }
 }
 
 /// VS Code and its forks, with each app's bundled CLI. Names and CLI paths
@@ -1294,7 +1218,7 @@ private func editorCLIs() -> [String] {
         return ["/Applications/\(relative)", homePath("Applications/\(relative)")]
     }
     var seen = Set<String>()
-    return candidates.filter { FileManager.default.isExecutableFile(atPath: $0) && seen.insert($0).inserted }
+    return candidates.filter { seen.insert($0).inserted && FileManager.default.isExecutableFile(atPath: $0) }
 }
 
 func editorName(for path: String) -> String {
@@ -1373,21 +1297,14 @@ private func packagesFromNPMRegistry(
     executablePath: String,
     context: String?
 ) async -> ManagerScanResult {
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (name, versionRange) in installed {
-            group.addTask {
-                let version = versionRange.trimmingCharacters(in: CharacterSet(charactersIn: "^~>=< "))
-                let latest = await npmRegistryLatestVersion(package: name)
-                return (DeveloperPackage(
-                    name: name, currentVersion: version, latestVersion: latest ?? version,
-                    manager: manager, executablePath: executablePath,
-                    registryIdentifier: name, installationContext: context
-                ), latest == nil)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(installed) { name, versionRange in
+        let version = versionRange.trimmingCharacters(in: CharacterSet(charactersIn: "^~>=< "))
+        let latest = await npmRegistryLatestVersion(package: name)
+        return (DeveloperPackage(
+            name: name, currentVersion: version, latestVersion: latest ?? version,
+            manager: manager, executablePath: executablePath,
+            registryIdentifier: name, installationContext: context
+        ), latest == nil)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(
@@ -1455,18 +1372,26 @@ private func executable(named name: String, extra: [String]) -> String? {
         .first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-func nvmExecutables(named name: String,
-                    root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".nvm/versions/node", isDirectory: true)) -> [String] {
+private func nvmBinDirectories(
+    root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+) -> [URL] {
     let versions = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                                                 options: .skipsHiddenFiles)) ?? []
     return versions.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
-        .map { $0.appendingPathComponent("bin/\(name)").path }
-        .filter { FileManager.default.isExecutableFile(atPath: $0) }
+        .map { $0.appendingPathComponent("bin", isDirectory: true) }
 }
 
-private func nvmDefaultExecutable(named name: String) -> String? {
+private func executablePaths(named name: String, in bins: [URL]) -> [String] {
+    bins.map { $0.appendingPathComponent(name).path }.filter { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+func nvmExecutables(named name: String,
+                    root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".nvm/versions/node", isDirectory: true)) -> [String] {
+    executablePaths(named: name, in: nvmBinDirectories(root: root))
+}
+
+private func nvmDefaultExecutable(candidates: [String]) -> String? {
     let home = FileManager.default.homeDirectoryForCurrentUser
-    let candidates = nvmExecutables(named: name)
     guard !candidates.isEmpty else { return nil }
     let aliasURL = home.appendingPathComponent(".nvm/alias/default")
     guard let alias = try? String(contentsOf: aliasURL, encoding: .utf8)
@@ -1475,29 +1400,28 @@ private func nvmDefaultExecutable(named name: String) -> String? {
     return preferredNVMExecutable(candidates: candidates, alias: alias) ?? candidates.first
 }
 
-private func nodeToolExecutables(named name: String, defaultNode: String?) -> [String] {
+private func nodeToolExecutables(named name: String, defaultNode: String?, nvmBins: [URL], fnmBins: [URL]) -> [String] {
     var candidates: [String] = []
     if let defaultNode {
         candidates.append(URL(fileURLWithPath: defaultNode).deletingLastPathComponent().appendingPathComponent(name).path)
     }
-    candidates.append(contentsOf: nvmExecutables(named: name))
+    candidates.append(contentsOf: nvmBins.map { $0.appendingPathComponent(name).path })
     candidates.append(homePath(".volta/bin/\(name)"))
     candidates.append(homePath(".asdf/shims/\(name)"))
     candidates.append(homePath(".local/share/mise/shims/\(name)"))
-    candidates.append(contentsOf: fnmExecutables(named: name))
-    var seen = Set<String>()
-    return candidates.filter { seen.insert($0).inserted }
+    candidates.append(contentsOf: fnmBins.map { $0.appendingPathComponent(name).path })
+    return candidates
 }
 
-private func fnmExecutables(named name: String) -> [String] {
+private func fnmBinDirectories() -> [URL] {
     let roots = [
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/fnm/node-versions"),
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/fnm/node-versions")
     ]
-    return roots.flatMap { root -> [String] in
+    return roots.flatMap { root -> [URL] in
         let versions = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        return versions.map { $0.appendingPathComponent("installation/bin/\(name)").path }
-    }.filter { FileManager.default.isExecutableFile(atPath: $0) }
+        return versions.map { $0.appendingPathComponent("installation/bin", isDirectory: true) }
+    }
 }
 
 func preferredNVMExecutable(candidates: [String], alias: String) -> String? {
@@ -1561,7 +1485,8 @@ func captureDeveloperCommand(
     let environment = developerCommandEnvironment(for: executable, base: baseEnvironment)
     do {
         let result = try CommandRunner.capture(executable, arguments, environment: environment,
-            directory: developerCommandWorkingDirectory(base: environment), timeout: CommandRunner.deadline(for: arguments))
+            directory: developerCommandWorkingDirectory(base: environment), timeout: CommandRunner.deadline(for: arguments),
+            mergeStandardError: true)
         return (result.output, result.status)
     } catch { return (Data(error.localizedDescription.utf8), -1) }
 }
@@ -1592,7 +1517,8 @@ func captureDeveloperCommandAsync(
     let environment = developerCommandEnvironment(for: executable, base: baseEnvironment)
     do {
         let result = try await CommandRunner.run(executable, arguments, environment: environment,
-            directory: developerCommandWorkingDirectory(base: environment), timeout: CommandRunner.deadline(for: arguments, purpose: purpose))
+            directory: developerCommandWorkingDirectory(base: environment), timeout: CommandRunner.deadline(for: arguments, purpose: purpose),
+            mergeStandardError: true)
         return (result.output, result.status)
     } catch { return (Data(error.localizedDescription.utf8), -1) }
 }
@@ -1715,9 +1641,7 @@ private struct ComposerOutdated: Decodable {
 /// pnpm keeps global packages in one folder whichever Node.js runs pnpm, so
 /// the same packages are found through every nvm Node.js version's pnpm.
 func parsePNPMGlobalDirectory(_ data: Data) -> String? {
-    let decoder = JSONDecoder()
-    let roots = (try? decoder.decode([PNPMRoot].self, from: data)) ?? (try? decoder.decode(PNPMRoot.self, from: data)).map { [$0] }
-    return roots?.compactMap(\.path).first
+    pnpmRoots(data)?.lazy.compactMap(\.path).first
 }
 
 /// "pnpm global · ~/Library/pnpm" for ~/Library/pnpm/global/v11. Packages
@@ -1731,16 +1655,17 @@ func pnpmGlobalContext(_ directory: String, home: String = NSHomeDirectory()) ->
 }
 
 func parsePNPMInstalledPackages(_ data: Data) -> [String: String]? {
+    pnpmRoots(data).map(pnpmInstalledPackages)
+}
+
+private func pnpmRoots(_ data: Data) -> [PNPMRoot]? {
     let decoder = JSONDecoder()
-    let roots: [PNPMRoot]
-    if let values = try? decoder.decode([PNPMRoot].self, from: data) {
-        roots = values
-    } else if let value = try? decoder.decode(PNPMRoot.self, from: data) {
-        roots = [value]
-    } else {
-        return nil
-    }
-    return roots.reduce(into: [String: String]()) { values, root in
+    return (try? decoder.decode([PNPMRoot].self, from: data))
+        ?? (try? decoder.decode(PNPMRoot.self, from: data)).map { [$0] }
+}
+
+private func pnpmInstalledPackages(_ roots: [PNPMRoot]) -> [String: String] {
+    roots.reduce(into: [String: String]()) { values, root in
         for (name, package) in root.dependencies ?? [:] where values[name] == nil {
             values[name] = package.version
         }

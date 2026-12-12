@@ -27,7 +27,9 @@ Actions workflows, so nothing runs on GitHub when a tag is pushed.
    app and review update/restore behaviour on temporary fixtures and a test Mac.
 4. Build the signed, notarized archive with `./scripts/release.sh` (below). It
    writes `outputs/Upkeep.zip`, `outputs/Upkeep.zip.sha256`, and debug symbols in
-   `outputs/Upkeep.app.dSYM` (keep these for crash reports; do not ship them).
+   `outputs/Upkeep.app.dSYM.zip`. Keep the symbols privately with the matching
+   release. Extract the ZIP before symbolication and use `dwarfdump --uuid` to
+   match the extracted dSYM to the binary in the crash report.
    Packaging runs `./scripts/validate-release.sh` on the stapled app before it
    writes the archive; you can rerun it on an extracted copy.
    Without Developer ID credentials, `./scripts/package-app.sh local-release`

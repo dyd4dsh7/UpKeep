@@ -159,12 +159,30 @@ families. Homebrew and developer packages also show **What's New**: the GitHub
 release notes for the version being offered, found through the package's
 registry metadata or homepage.
 
+### Reviewing an update
+
+Open **Operations** in the toolbar to see running updates and up to 100 recent
+operations from this session. **Command log** opens the captured output when
+available. Use **⌘F** to search it, **⌘G** for the next match and **⇧⌘G** for
+the previous one. Choose **Operations** to return to the list.
+
+Each log holds up to 32 KiB. Long output can be shortened before it reaches that
+limit. Check the installed and requested versions on the operation card to see
+whether the update reached its target.
+
 ### Backups and recovery
 
 Before a supported app update, Upkeep backs up the app and adds a History entry
-that can restore it. It keeps the 3 newest backups per app and 20 overall, and
-deletes a new backup if its update fails. For formulae and macOS, History explains
-the Time Machine, versioned-formula, or macOS Recovery route instead.
+that can restore it. Choose **Can Restore** in History to see available app backups
+and uninstalled items you can put back from the Trash. For formulae and macOS,
+History explains the Time Machine, versioned-formula, or macOS Recovery route.
+
+**Recovery Storage** shows backup sizes, largest first. Use **Protected** to see
+copies excluded from automatic cleanup. Refreshing this view only reads storage.
+Upkeep checks retention at launch and after saving an app backup. It normally
+keeps up to 3 backups per app and 20 overall, with a 5 GiB storage target.
+Copies needed for pending or interrupted updates can take storage above that
+target. If a backup cannot be measured, Upkeep keeps it.
 
 History also records uninstalls. Anything Upkeep moved to the Trash has a **Put
 Back** button that returns it, and any app data removed with it, to where it was.
@@ -410,11 +428,15 @@ libraries are not checked.
 
 ### Apple Silicon migration
 
-Intel-only apps are flagged on Apple Silicon Macs. **Move to Apple Silicon** points
-you to the app's update manager, Homebrew cask, or developer releases; Upkeep does
-not assume a native build exists or replace the app itself. **Verify Installed
-App** then confirms ARM support, including Universal builds. Only the main
-executable is checked, not every helper.
+In **Applications**, open the filter menu and choose **Intel-only**. This lists
+apps with a confirmed Intel-only executable and excludes unknown architectures.
+On an Apple Silicon Mac, select an app and choose **Move to Apple Silicon** to
+find its update manager, Homebrew cask or developer releases.
+
+If a native edition is available, install it at the same location yourself.
+Choose **Verify Installed App** to check the main executable for ARM support,
+including Universal builds, even when the version stays the same. Upkeep skips
+helper executables. The result stays visible when the app leaves the filtered list.
 
 ### Local AI models
 

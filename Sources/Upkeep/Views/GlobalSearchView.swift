@@ -10,26 +10,37 @@ struct GlobalSearchView: View {
     @UpkeepState private var scope = SearchScope.all
     @UpkeepState private var usesCompactHeader = false
 
+    @UpkeepState private var response: GlobalSearch.Response?
+
     var body: some View {
-        let allResults = store.globalSearchResults
-        let results = allResults.inScope(scope)
+        let request = GlobalSearch.Request(store: store)
+        let current = response?.request == request
+        let results = response?.results.inScope(scope)
         VStack(spacing: 0) {
-            WorkspaceSummary(title: "Search Results",
-                             detail: searchSummary(results.count),
-                             systemImage: "magnifyingglass") {
-                scopePicker(allResults)
-            }
-            if results.isEmpty {
-                emptyState
+            if let allResults = response?.results, let results {
+                searchHeader(allResults, count: results.count)
+                if results.isEmpty {
+                    emptyState(allResults)
+                } else {
+                    resultList(results)
+                }
             } else {
-                resultList(results)
+                ProgressView("Searching…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        // Keep the layout steady while typing, but never activate an old match.
+        .disabled(!current)
+        .task(id: request) {
+            guard !Task.isCancelled, request == GlobalSearch.Request(store: store) else { return }
+            guard let next = await GlobalSearch(store: store).load(reusing: response),
+                  !Task.isCancelled, next.request == GlobalSearch.Request(store: store) else { return }
+            response = next
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 440 } action: {
             usesCompactHeader = $0
         }
-        .onChange(of: query) { _, _ in resetSelection() }
-        .onChange(of: scope) { _, _ in resetSelection() }
+        .onChange(of: request.query) { _, _ in resetSelection() }
         .onChange(of: inspectorIsOpen) { wasOpen, isOpen in
             guard wasOpen, !isOpen else { return }
             switch selection {
@@ -37,13 +48,13 @@ struct GlobalSearchView: View {
             default: selection = nil
             }
         }
-        .onChange(of: selection.map(results.contains) ?? true) { _, stillVisible in
+        .onChange(of: selection.map { results?.contains($0) ?? true } ?? true) { _, stillVisible in
             if !stillVisible { resetSelection() }
         }
-        .onChange(of: store.navigation.requestedSearchResult, initial: true) { _, requested in
-            guard let requested else { return }
+        .onChange(of: current ? store.navigation.requestedSearchResult : nil, initial: true) { _, requested in
+            guard let requested, let response else { return }
             store.navigation.requestedSearchResult = nil
-            if allResults.contains(requested) {
+            if response.results.contains(requested) {
                 scope = .all
                 selection = requested
                 activate(requested)
@@ -51,13 +62,46 @@ struct GlobalSearchView: View {
         }
     }
 
-    private var query: String {
-        store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func searchHeader(_ results: GlobalSearchResults, count: Int) -> some View {
+        let summary = searchSummary(count, allResults: results)
+        let sources = SearchScope.allCases.filter { $0 == .all || $0 == scope || results.count(in: $0) > 0 }
+        return ViewThatFits(in: .horizontal) {
+            if sources.count > 2 {
+                WorkspaceSummary(title: "Search Results", detail: summary, systemImage: "magnifyingglass") {
+                    HStack(spacing: 8) {
+                        Picker("Search sources", selection: scopeBinding) {
+                            ForEach(sources) { source in
+                                Text("\(source.shortTitle) \(results.count(in: source).formatted())").tag(source)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .tint(.blue)
+                        scopePicker(results, iconOnly: true)
+                    }
+                }
+            }
+            WorkspaceSummary(title: "Search Results", detail: summary, systemImage: "magnifyingglass") {
+                scopePicker(results, iconOnly: usesCompactHeader)
+            }
+        }
     }
 
-    private func searchSummary(_ count: Int) -> String {
+    private var scopeBinding: Binding<SearchScope> {
+        Binding(get: { scope }, set: { newValue in
+            guard newValue != scope else { return }
+            resetSelection()
+            scope = newValue
+        })
+    }
+
+    private func searchSummary(_ count: Int, allResults: GlobalSearchResults) -> String {
         let summary = WorkspaceSummary.count(count, "match", "matches")
         if usesCompactHeader, scope != .all { return "\(scope.rawValue) · \(summary)" }
+        if scope == .all, allResults.sourceCount > 1 {
+            return "\(summary) across \(allResults.sourceCount) sources"
+        }
         return summary
     }
 
@@ -65,35 +109,41 @@ struct GlobalSearchView: View {
         store.selectedApp != nil || store.updateInspectorSelection != nil
     }
 
-    private var emptyState: some View {
-        WorkspaceEmptyState(title: "No matches", systemImage: "magnifyingglass",
-                            description: Text(scope == .all ? "Try a name, source, or version." : "Try another source to look for more matches.")) {
-            if scope == .all {
+    private func emptyState(_ allResults: GlobalSearchResults) -> some View {
+        let count = WorkspaceSummary.count(allResults.count, "match", "matches")
+        let sources = SearchScope.allCases.filter { $0 != .all && allResults.count(in: $0) > 0 }
+        let location = sources.count == 1 ? sources[0].rawValue : "\(sources.count) other sources"
+        return WorkspaceEmptyState(
+            title: allResults.isEmpty ? "No matches" : "No matches in \(scope.rawValue)",
+            systemImage: "magnifyingglass",
+            description: Text(allResults.isEmpty ? "Try a name, source, or version." : "\(count) in \(location).")
+        ) {
+            if allResults.isEmpty {
                 Button("Clear Search") { store.searchText = "" }
                     .buttonStyle(.bordered)
             } else {
-                Button("Show All Sources") { scope = .all }
+                Button("Show All Sources") { scopeBinding.wrappedValue = .all }
                     .buttonStyle(.bordered)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func scopePicker(_ results: GlobalSearchResults) -> some View {
+    private func scopePicker(_ results: GlobalSearchResults, iconOnly: Bool) -> some View {
         Menu {
             ForEach(SearchScope.allCases) { option in
                 Button {
-                    scope = option
+                    scopeBinding.wrappedValue = option
                 } label: {
                     MenuSelectionLabel(
-                        title: "\(option.rawValue) (\(results.inScope(option).count.formatted()))",
+                        title: "\(option.rawValue) (\(results.count(in: option).formatted()))",
                         isSelected: option == scope
                     )
                 }
             }
         } label: {
             Label(scope.rawValue, systemImage: "line.3.horizontal.decrease")
-                .labelStyle(SearchScopeLabelStyle(compact: usesCompactHeader))
+                .labelStyle(SearchScopeLabelStyle(compact: iconOnly))
         }
         .help("Filter search results by source")
         .accessibilityLabel("Search sources")
@@ -134,12 +184,12 @@ struct GlobalSearchView: View {
     private func resultSection<Item: Identifiable, Row: View>(
         _ scope: SearchScope,
         items: [Item],
-        key: (Item.ID) -> SearchResultSelection,
+        key: @escaping (Item.ID) -> SearchResultSelection,
         @ViewBuilder row: @escaping (Item) -> Row
     ) -> some View {
         if !items.isEmpty {
             Section {
-                ForEach(items.map { SearchRow(item: $0, id: key($0.id)) }) { result in
+                ForEach(items.lazy.map { SearchRow(item: $0, id: key($0.id)) }) { result in
                     row(result.item).tag(result.id)
                 }
             } header: {
@@ -155,30 +205,39 @@ struct GlobalSearchView: View {
     }
 
     private func appRow(_ app: InstalledApp) -> some View {
-        StandardItemRow(isSelected: selection == .application(app.id)) {
-            AppIcon(url: app.url, size: 36)
+        let update = store.update(for: app)
+        let prerelease = app.prereleaseChannel
+        return StandardItemRow(isSelected: selection == .application(app.id)) {
+            AppIcon(app: app, size: 36)
         } content: {
             ItemIdentityView(
                 title: app.name,
                 detail: appSourceSummary(app),
-                isRunning: store.isRunning(app),
-                prereleaseChannel: app.prereleaseChannel,
-                prereleaseIsInstalled: app.prereleaseChannel != nil,
+                isRunning: store.isRunningForDisplay(app),
+                prereleaseChannel: update?.prereleaseChannel ?? prerelease,
+                prereleaseIsInstalled: update?.prereleaseIsInstalled ?? (prerelease != nil),
                 showsIntelWarning: app.needsAppleSiliconMigration,
                 cveItem: CVEInventoryItem(app)
             )
         } accessories: {
-            InstalledVersionView(version: app.installedVersion)
+            UpdateVersionAccessory(
+                currentVersion: app.installedVersion,
+                availableVersion: update?.displayAvailableVersion ?? app.installedVersion,
+                showsUpdate: update != nil,
+                exclusion: update.flatMap { store.exclusion(for: $0) } ?? store.ignoredExclusion(for: app)
+            )
         }
     }
 
     private func adoptableRow(_ item: AdoptableApp) -> some View {
         StandardItemRow(isSelected: selection == .adoptable(item.id)) {
-            AppIcon(url: item.app.url, size: 36)
+            AppIcon(app: item.app, size: 36)
         } content: {
-            ItemIdentityView(title: item.app.name, detail: "Adoptable · Homebrew \(item.caskToken)", showsIntelWarning: item.app.needsAppleSiliconMigration)
+            ItemIdentityView(title: item.app.name, detail: item.caskToken,
+                             tag: store.isHomebrewAdoptionIgnored(item.app) ? "Ignored" : nil,
+                             showsIntelWarning: item.app.needsAppleSiliconMigration)
         } accessories: {
-            VersionTransitionView(current: item.app.installedVersion, latest: item.caskVersion)
+            AdoptionVersions(item: item)
         }
     }
 
@@ -192,7 +251,10 @@ struct GlobalSearchView: View {
                 cveItem: CVEInventoryItem(package)
             )
         } accessories: {
-            VersionTransitionView(current: package.installedVersion, latest: package.isOutdated ? package.currentVersion : nil)
+            UpdateVersionAccessory(
+                currentVersion: package.installedVersion, availableVersion: package.currentVersion,
+                showsUpdate: package.isOutdated, exclusion: store.exclusion(for: package)
+            )
         }
     }
 
@@ -202,7 +264,10 @@ struct GlobalSearchView: View {
         } content: {
             ItemIdentityView(title: package.name, detail: package.manager.rawValue, cveItem: CVEInventoryItem(package))
         } accessories: {
-            VersionTransitionView(current: package.currentVersion, latest: package.isOutdated ? package.latestVersion : nil)
+            UpdateVersionAccessory(
+                currentVersion: package.currentVersion, availableVersion: package.latestVersion,
+                showsUpdate: package.isOutdated, exclusion: store.exclusion(for: package)
+            )
         }
     }
 
@@ -215,38 +280,37 @@ struct GlobalSearchView: View {
                 detail: model.variant.map { "\(model.runtime.rawValue) · \($0)" } ?? model.runtime.rawValue
             )
         } accessories: {
-            VersionTransitionView(current: model.installedRevision, latest: model.isOutdated ? model.latestRevision : nil)
+            UpdateVersionAccessory(
+                currentVersion: model.installedRevision, availableVersion: model.latestRevision,
+                showsUpdate: model.isOutdated, exclusion: store.exclusion(for: model)
+            )
         }
     }
 
     private func macOSRow(_ update: MacOSUpdate) -> some View {
-        StandardItemRow(isSelected: selection == .macOS(update.id)) {
-            Image(systemName: update.isFullInstaller ? "internaldrive" : "apple.logo")
-                .font(.title2).foregroundStyle(update.isBeta ? .purple : .blue)
-        } content: {
-            ItemIdentityView(
-                title: update.title,
-                detail: update.isFullInstaller ? "Full macOS installer" : "macOS system update",
-                prereleaseChannel: update.prereleaseChannel
-            )
-        } accessories: {
-            InstalledVersionView(version: update.version, alignsWithTransitions: false)
-            Button("Show Update") { store.revealInventoryResult(.macOS(update.id)) }
-                .listRowPrimaryAction()
-                .help("Show this item in the macOS workspace")
-        }
+        MacOSUpdateRow(update: update, isSelected: selection == .macOS(update.id), isSearchResult: true)
     }
 
     private func historyRow(_ record: UpdateRecord) -> some View {
-        StandardItemRow(isSelected: selection == .history(record.id)) {
-            WorkspaceGlyph(systemImage: record.kind.systemImage, size: 34)
+        let timestamp = record.date.formatted(date: .abbreviated, time: .shortened)
+        let action = record.isUninstall ? "Uninstalled" : record.kind.rawValue
+        let date = record.date.formatted(date: .abbreviated, time: .omitted)
+        return StandardItemRow(isSelected: selection == .history(record.id)) {
+            WorkspaceGlyph(systemImage: record.isUninstall ? "trash" : record.kind.systemImage, size: 34,
+                           color: selection == .history(record.id) ? .primary : nil)
         } content: {
-            ItemIdentityView(
-                title: record.name,
-                detail: "\(record.kind.rawValue) · \(record.date.formatted(date: .abbreviated, time: .shortened))"
-            )
+            VStack(alignment: .leading, spacing: 4) {
+                Text(record.name).font(.body.weight(.semibold)).lineLimit(1).help(record.name)
+                ViewThatFits(in: .horizontal) {
+                    Text("\(action) · \(timestamp)")
+                    Text("\(action) · \(date)")
+                    Text(record.isUninstall ? action : date)
+                }
+                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                .help("\(action) · \(timestamp)")
+            }
         } accessories: {
-            VersionTransitionView(current: record.fromVersionLabel, latest: record.toVersionLabel)
+            HistoryVersion(record: record)
             Button("Show Record") { store.revealInventoryResult(.history(record.id)) }
                 .listRowPrimaryAction()
         }
@@ -298,6 +362,21 @@ private struct SearchScopeLabelStyle: LabelStyle {
         HStack(spacing: 5) {
             configuration.icon
             if !compact { configuration.title }
+        }
+    }
+}
+
+private extension SearchScope {
+    var shortTitle: String {
+        switch self {
+        case .all: "All"
+        case .apps: "Apps"
+        case .adoptable: "Adoption"
+        case .homebrew: "Homebrew"
+        case .developer: "Developer"
+        case .models: "Models"
+        case .macOS: "macOS"
+        case .history: "History"
         }
     }
 }

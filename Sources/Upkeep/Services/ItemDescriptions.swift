@@ -423,7 +423,7 @@ actor ItemDescriptionClient: ItemDescribing {
     private let caskCatalog: @Sendable () async throws -> [CatalogCask]
     private let appStoreLookup: @Sendable ([String]) async throws -> [String: AppStoreClient.LookupResult]
     private let fetch: @Sendable (URLRequest) async -> FetchOutcome
-    private var caskDescriptions: [String: String]?
+    private var caskDescriptions: (index: [String: String], expires: ContinuousClock.Instant)?
 
     enum FetchOutcome: Sendable {
         case data(Data)
@@ -473,7 +473,7 @@ actor ItemDescriptionClient: ItemDescribing {
 
     private func describeApps(_ apps: [AppDescriptionInput]) async -> [String: ItemDescriptionLookup] {
         var results: [String: ItemDescriptionLookup] = [:]
-        let storeIDs = apps.filter(\.isAppStore).compactMap(\.bundleIdentifier)
+        let storeIDs = Array(Set(apps.lazy.filter(\.isAppStore).compactMap(\.bundleIdentifier)))
         var storeListings: [String: AppStoreClient.LookupResult] = [:]
         var storeFailed = false
         for start in stride(from: 0, to: storeIDs.count, by: AppStoreClient.lookupBatchSize) {
@@ -481,15 +481,28 @@ actor ItemDescriptionClient: ItemDescribing {
             do { storeListings.merge(try await appStoreLookup(chunk)) { first, _ in first } }
             catch { storeFailed = true }
         }
-        let casks = await caskDescriptionIndex()
-        let steam = await steamDescriptions(apps.compactMap(\.steamAppID))
+        var unresolved: [AppDescriptionInput] = []
         for app in apps {
             if let bundleID = app.bundleIdentifier,
                let text = ItemDescriptions.clean(storeListings[AppStoreClient.lookupKey(bundleID)]?.description, name: app.name) {
                 results[app.key] = .found(text)
-            } else if let id = app.steamAppID, let text = steam[id] {
-                results[app.key] = .found(text)
-            } else if let text = casks?[catalogKey(app.name)] {
+            } else {
+                unresolved.append(app)
+            }
+        }
+        guard !unresolved.isEmpty else { return results }
+        let steam = await steamDescriptions(unresolved.compactMap(\.steamAppID))
+        unresolved.removeAll { app in
+            guard let id = app.steamAppID, let text = steam[id] else { return false }
+            results[app.key] = .found(text)
+            return true
+        }
+        // Avoid loading the whole Homebrew catalog for a batch already
+        // described by its own stores.
+        guard !unresolved.isEmpty else { return results }
+        let casks = await caskDescriptionIndex()
+        for app in unresolved {
+            if let text = ItemDescriptions.clean(casks?[CatalogCask.matchKey(app.name)]) {
                 results[app.key] = .found(text)
             } else if let text = ItemDescriptions.categoryDescription(Bundle(url: app.url)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String) {
                 results[app.key] = .found(text)
@@ -524,27 +537,22 @@ actor ItemDescriptionClient: ItemDescribing {
     }
 
     private func caskDescriptionIndex() async -> [String: String]? {
-        if let caskDescriptions { return caskDescriptions }
+        if let caskDescriptions, caskDescriptions.expires > .now { return caskDescriptions.index }
         guard let catalog = try? await caskCatalog() else { return nil }
-        let index = Self.caskDescriptionIndex(catalog)
-        caskDescriptions = index
-        return index
-    }
-
-    /// Matches apps to casks the same way Adoptable does: by cask name, app
-    /// bundle name and token, keeping the first match.
-    static func caskDescriptionIndex(_ catalog: [CatalogCask]) -> [String: String] {
+        // Another batch may have built the index while this actor was waiting.
+        if let caskDescriptions, caskDescriptions.expires > .now { return caskDescriptions.index }
         var index: [String: String] = [:]
+        index.reserveCapacity(catalog.count)
         for cask in catalog {
-            guard let text = ItemDescriptions.clean(cask.desc) else { continue }
-            let names = cask.name + cask.artifactAppNames.map {
-                URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-            } + [cask.token]
-            for name in names {
-                let key = catalogKey(name)
+            // Share the catalogue's original strings. Only format descriptions
+            // that match an installed app, never every entry in the directory.
+            guard let text = cask.desc, !text.isEmpty else { continue }
+            cask.forEachAlias { name in
+                let key = CatalogCask.matchKey(name)
                 if !key.isEmpty, index[key] == nil { index[key] = text }
             }
         }
+        caskDescriptions = (index, .now + .seconds(6 * 60 * 60))
         return index
     }
 
@@ -707,8 +715,6 @@ actor ItemDescriptionClient: ItemDescribing {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
     }
 }
-
-private func catalogKey(_ value: String) -> String { value.lowercased().filter(\.isLetter) }
 
 // MARK: - Cache
 

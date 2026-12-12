@@ -280,25 +280,18 @@ func sdkmanUpdate(current: String, default latest: String) -> String {
 
 func scanSDKMAN(_ initScript: String) async -> ManagerScanResult {
     let root = URL(fileURLWithPath: initScript).deletingLastPathComponent().deletingLastPathComponent()
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (candidate, version) in sdkmanCurrentVersions(root: root) {
-            group.addTask {
-                // The broker answers with the default version as plain text; `sdk upgrade` uses the same call.
-                var latest: String?
-                if let url = URL(string: "https://api.sdkman.io/2/candidates/default/\(candidate)"),
-                   let data = await publicData(url),
-                   let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !text.isEmpty, !text.contains(where: \.isWhitespace) {
-                    latest = text
-                }
-                return (DeveloperPackage(name: candidate, currentVersion: version,
-                    latestVersion: latest.map { sdkmanUpdate(current: version, default: $0) } ?? version,
-                    manager: .sdkman, executablePath: initScript, registryIdentifier: candidate), latest == nil)
-            }
+    let values = await scanConcurrently(sdkmanCurrentVersions(root: root)) { candidate, version in
+        // The broker answers with the default version as plain text; `sdk upgrade` uses the same call.
+        var latest: String?
+        if let url = URL(string: "https://api.sdkman.io/2/candidates/default/\(candidate)"),
+           let data = await publicData(url),
+           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty, !text.contains(where: \.isWhitespace) {
+            latest = text
         }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+        return (DeveloperPackage(name: candidate, currentVersion: version,
+            latestVersion: latest.map { sdkmanUpdate(current: version, default: $0) } ?? version,
+            manager: .sdkman, executablePath: initScript, registryIdentifier: candidate), latest == nil)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(manager: .sdkman, packages: values.map(\.0),

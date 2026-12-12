@@ -26,31 +26,43 @@ struct PendingUpdateSummary: Identifiable, Hashable, Sendable {
 extension UpkeepStore {
     /// Every update counted by `totalUpdateCount`, in Updates-page section order.
     var pendingUpdateSummaries: [PendingUpdateSummary] {
+        pendingUpdateSummaries(limit: totalUpdateCount)
+    }
+
+    /// The menu has room for only a few entries. Stop before building later sections.
+    func pendingUpdateSummaries(limit: Int) -> [PendingUpdateSummary] {
+        guard limit > 0 else { return [] }
         let plan = updatePlan
-        func byName(_ left: PendingUpdateSummary, _ right: PendingUpdateSummary) -> Bool {
-            left.name.localizedStandardCompare(right.name) == .orderedAscending
+        var result: [PendingUpdateSummary] = []
+        result.reserveCapacity(min(limit, totalUpdateCount))
+
+        func appendSection(_ items: @autoclosure () -> [PendingUpdateSummary]) {
+            guard result.count < limit else { return }
+            let sorted = items().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            result.append(contentsOf: sorted.prefix(limit - result.count))
         }
-        let applications = plan.applicationUpdates.map {
+        appendSection(plan.applicationUpdates.map {
             PendingUpdateSummary(target: .application($0.app.id), name: $0.app.name,
                 currentVersion: $0.app.installedVersion, availableVersion: $0.displayAvailableVersion)
-        }.sorted(by: byName)
-        let homebrew = plan.unrepresentedHomebrewUpdates.map {
+        })
+        appendSection(plan.unrepresentedHomebrewUpdates.map {
             PendingUpdateSummary(target: .homebrew($0.id), name: $0.displayName,
                 currentVersion: $0.installedVersion, availableVersion: $0.currentVersion)
-        }.sorted(by: byName)
-        let system = macOSUpdates.filter { !$0.isFullInstaller }.map {
-            PendingUpdateSummary(target: .macOS($0.id), name: $0.title, currentVersion: nil, availableVersion: $0.version)
-        }.sorted(by: byName)
-        // Matches the count: includes developer updates that open their manager.
-        let developer = developerPackages.filter { $0.isOutdated && !isExcluded($0) }.map {
+        })
+        appendSection(plan.macOSUpdates.compactMap {
+            guard !$0.isFullInstaller else { return nil }
+            return PendingUpdateSummary(target: .macOS($0.id), name: $0.title, currentVersion: nil, availableVersion: $0.version)
+        })
+        // Include developer updates that open their manager.
+        appendSection(visibleDeveloperUpdates.map {
             PendingUpdateSummary(target: .developer($0.id), name: $0.name,
                 currentVersion: $0.currentVersion, availableVersion: $0.latestVersion)
-        }.sorted(by: byName)
-        let models = plan.modelUpdates.map {
+        })
+        appendSection(plan.modelUpdates.map {
             PendingUpdateSummary(target: .model($0.id), name: $0.name,
                 currentVersion: $0.installedRevision, availableVersion: $0.latestRevision)
-        }.sorted(by: byName)
-        return applications + homebrew + system + developer + models
+        })
+        return result
     }
 
     /// Shows the Updates page in the main window, reopening it if needed.
@@ -63,7 +75,7 @@ extension UpkeepStore {
     /// Opens the batch review sheet on the Updates page.
     func showBatchReview() {
         showUpdates()
-        guard !availableBatchUpdateItems.isEmpty, !isWorking(.unifiedBatch) else { return }
+        guard updatePlan.hasBatchItems, !isWorking(.unifiedBatch) else { return }
         navigation.isShowingBatchReview = true
     }
 

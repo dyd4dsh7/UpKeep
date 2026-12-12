@@ -14,6 +14,7 @@ actor SourceRequestGate {
     private let agingDelay: Duration
     private let caseInsensitiveKeys: Bool
     private var active: [UUID: String] = [:]
+    private var activeByHost: [String: Int] = [:]
     private var queue: [Waiter] = []
     private struct Waiter {
         let id: UUID
@@ -56,6 +57,13 @@ actor SourceRequestGate {
             try Task.checkCancellation()
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
+                // release() exhausts all eligible waiters before returning. Any
+                // remaining queue entries are blocked, so a free slot is ours.
+                if active.count < globalLimit, activeByHost[host, default: 0] < perHostLimit {
+                    reserve(id, host: host)
+                    continuation.resume()
+                    return
+                }
                 let deadlineTask = queueTimeout.map { duration in
                     Task {
                         do { try await Task.sleep(for: duration) } catch { return }
@@ -64,7 +72,6 @@ actor SourceRequestGate {
                 }
                 queue.append(Waiter(id: id, host: host, priority: priority, enqueued: .now,
                                     continuation: continuation, deadlineTask: deadlineTask))
-                admit()
             }
         } onCancel: {
             Task { await self.cancel(id: id) }
@@ -76,34 +83,50 @@ actor SourceRequestGate {
         let waiter = queue.remove(at: index)
         waiter.deadlineTask?.cancel()
         waiter.continuation.resume(throwing: CancellationError())
-        admit()
     }
 
     private func expire(id: UUID) {
         guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
         queue.remove(at: index).continuation.resume(throwing: AdmissionFailure.timedOut)
-        admit()
+    }
+
+    private func reserve(_ id: UUID, host: String) {
+        active[id] = host
+        activeByHost[host, default: 0] += 1
     }
 
     private func release(id: UUID) {
-        active[id] = nil
+        guard let host = active.removeValue(forKey: id) else { return }
+        if activeByHost[host] == 1 {
+            activeByHost[host] = nil
+        } else {
+            activeByHost[host, default: 0] -= 1
+        }
         admit()
     }
 
     private func admit() {
-        while active.count < globalLimit {
-            let eligible = queue.indices.filter { index in
-                active.values.filter { $0 == queue[index].host }.count < perHostLimit
-            }
-            guard let first = eligible.first else { return }
-            // Foreground work gets the next eligible slot; older background work
-            // is admitted after fifteen seconds to prevent perpetual starvation.
-            let aged = eligible.first { queue[$0].enqueued.duration(to: .now) >= agingDelay }
-            let foreground = eligible.first { queue[$0].priority == .foreground }
-            let next = queue.remove(at: aged ?? foreground ?? first)
+        while active.count < globalLimit, let index = nextEligibleIndex() {
+            let next = queue.remove(at: index)
             next.deadlineTask?.cancel()
-            active[next.id] = next.host
+            reserve(next.id, host: next.host)
             next.continuation.resume()
         }
+    }
+
+    private func nextEligibleIndex() -> Int? {
+        let now = ContinuousClock.now
+        var first: Int?
+        for index in queue.indices {
+            let waiter = queue[index]
+            guard activeByHost[waiter.host, default: 0] < perHostLimit else { continue }
+            // FIFO enqueue times mean no later entry can be older. An eligible
+            // aged request therefore wins before any younger foreground work.
+            if waiter.enqueued.duration(to: now) >= agingDelay || waiter.priority == .foreground {
+                return index
+            }
+            if first == nil { first = index }
+        }
+        return first
     }
 }

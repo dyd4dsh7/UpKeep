@@ -12,6 +12,14 @@ struct DuplicatesView: View {
     /// Homebrew formulae that can replace a group, by group ID.
     @State private var replacements: [String: String] = [:]
 
+    private struct InventoryKey: Equatable {
+        let generation: UInt64
+        let hidden: Set<String>
+        let checkHomebrew: Bool
+    }
+
+    @UpkeepState private var projection = ListProjectionCache<DuplicateGroup, InventoryKey>()
+
     private enum PendingRemoval: Identifiable {
         case keepOnly(DuplicateMember, DuplicateGroup)
         case remove(DuplicateMember)
@@ -29,7 +37,12 @@ struct DuplicatesView: View {
     private static let kindOrder: [DuplicateGroup.Kind] = [.appCopies, .packageCopies, .twoInstallers, .runtimeVersions]
 
     var body: some View {
-        let groups = store.duplicateGroups
+        let library = store.library
+        let key = InventoryKey(
+            generation: library.appGeneration &+ library.developerGeneration &+ library.homebrewGeneration,
+            hidden: settings.ignoredDuplicateGroups, checkHomebrew: settings.checkHomebrew
+        )
+        let groups = projection.values(for: key) { store.duplicateGroups }
         Group {
             if groups.isEmpty {
                 WorkspaceEmptyState(
@@ -72,12 +85,18 @@ struct DuplicatesView: View {
                       : "Show the \(settings.ignoredDuplicateGroups.count) groups marked Not a Duplicate")
             }
         }
-        .task(id: groups.map(\.id)) {
-            activeIDs = await store.activeDuplicateMemberIDs(groups)
+        .task(id: key) {
+            replacements = [:]
+            let active = await store.activeDuplicateMemberIDs(groups)
+            guard !Task.isCancelled else { return }
+            activeIDs = active
+            guard key.checkHomebrew else { return }
             var found: [String: String] = [:]
-            for group in groups {
+            for group in groups where group.kind == .packageCopies {
+                guard !Task.isCancelled else { return }
                 if let formula = await store.homebrewReplacement(for: group) { found[group.id] = formula }
             }
+            guard !Task.isCancelled else { return }
             replacements = found
         }
         .confirmationDialog(confirmationTitle, isPresented: Binding(
@@ -255,7 +274,7 @@ struct DuplicatesView: View {
     @ViewBuilder
     private func icon(for member: DuplicateMember, size: CGFloat) -> some View {
         switch member {
-        case let .app(app): AppIcon(url: app.url, size: size)
+        case let .app(app): AppIcon(app: app, size: size)
         case let .developer(package): PackageManagerIcon(manager: package.manager, size: size)
         case .homebrew: PackageSourceIcon(name: "homebrew", size: size)
         }

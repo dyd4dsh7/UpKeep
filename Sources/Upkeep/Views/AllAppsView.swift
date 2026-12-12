@@ -3,33 +3,36 @@ import SwiftUI
 
 struct AllAppsView: View {
     @UpkeepStoreReference private var store
-    let apps: [InstalledApp]
-    let title: String
-    let systemImage: String
+    let destination: SidebarDestination
+    private var title: String { destination == .allApps ? "All Apps" : destination.rawValue }
     @UpkeepState private var projection = AllAppsProjection()
+    @UpkeepState private var compactHeader = false
     @UpkeepState private var appPendingUninstall: InstalledApp?
 
     var body: some View {
-        let visibleApps = displayedApps
-        let duplicateBundleIDs = projection.duplicateBundleIDs(in: store.apps, generation: store.library.appGeneration)
+        let snapshot = displayedApps
+        // Capture the inventory beside its indices so outgoing rows keep their
+        // original values while SwiftUI animates a refresh or removal.
+        let apps = store.apps
+        let duplicateBundleIDs = projection.duplicateBundleIDs(in: apps, generation: store.library.appGeneration)
         VStack(spacing: 0) {
-            if visibleApps.isEmpty {
+            if snapshot.rows.isEmpty {
                 emptyState
                     .upkeepStateTransition()
             } else {
-                List(selection: selectedAppID) {
-                    ForEach(visibleApps) { app in
+                List(selection: selectedAppID(in: snapshot.rows)) {
+                    ForEach(snapshot.rows) { row in
+                    let app = apps[row.index]
                     let update = store.update(for: app)
-                    let visibleUpdate = store.visibleUpdate(for: app)
-                    let exclusion = activeExclusion(for: app, update: update)
+                    let exclusion = update.flatMap { store.exclusion(for: $0) } ?? store.ignoredExclusion(for: app)
                     let hasAdoptionOption = hasHomebrewAdoptionOption(for: app, update: update)
                     StandardItemRow(isSelected: store.selectedApp?.id == app.id) {
-                        AppIcon(url: app.url, size: 36)
+                        AppIcon(app: app, size: 36)
                     } content: {
                         ItemIdentityView(
                             title: app.name,
                             detail: rowDetail(for: app, isDuplicate: app.bundleIdentifier.map(duplicateBundleIDs.contains) == true),
-                            isRunning: store.isRunning(app),
+                            isRunning: store.isRunningForDisplay(app),
                             prereleaseChannel: update?.prereleaseChannel ?? app.prereleaseChannel,
                             prereleaseIsInstalled: update?.prereleaseIsInstalled ?? (app.prereleaseChannel != nil),
                             showsIntelWarning: app.needsAppleSiliconMigration,
@@ -41,10 +44,17 @@ struct AllAppsView: View {
                         }
                         UpdateVersionAccessory(
                             currentVersion: app.installedVersion,
-                            availableVersion: visibleUpdate?.availableVersion ?? app.installedVersion,
-                            showsUpdate: visibleUpdate != nil,
+                            availableVersion: update?.displayAvailableVersion ?? app.installedVersion,
+                            showsUpdate: update != nil,
                             exclusion: exclusion
                         )
+                        .transformEnvironment(\.listColumns) { columns in
+                            // This list has no action column. Keep the version arrows
+                            // aligned while giving names and advisory badges more room.
+                            if compactHeader {
+                                columns = ListColumnMetrics(currentVersion: 50, latestVersion: 64, action: columns.action)
+                            }
+                        }
                     }
                     .tag(app.id)
                     .contentShape(Rectangle())
@@ -98,17 +108,59 @@ struct AllAppsView: View {
                 }
                 .upkeepContentList()
                 .upkeepStateTransition()
-                .task(id: visibleApps.map(\.id)) { await store.loadDescriptions(for: visibleApps) }
+                .task(id: snapshot.rows) {
+                    await store.loadDescriptions(for: snapshot.rows.lazy.map { apps[$0.index] })
+                }
             }
         }
-        .upkeepAnimated(for: visibleApps.map(\.id))
+        .onChange(of: snapshot.rows) { _, rows in
+            // An exclusion or filter can remove a row while its details are open.
+            if let selected = store.selectedApp, !rows.contains(where: { $0.id == selected.id }) {
+                store.selectedApp = nil
+            }
+        }
+        .upkeepAnimated(for: snapshot.rows)
         .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSummary(title: title,
-                detail: "\(WorkspaceSummary.count(visibleApps.count, "application", "applications")) · \(WorkspaceSummary.count(visibleApps.filter { store.visibleUpdate(for: $0) != nil }.count, "update", "updates")) available",
-                systemImage: systemImage)
+            WorkspaceSummary(title: title, detail: summary(snapshot), systemImage: destination.headerSystemImage) {
+                if destination == .allApps, !apps.isEmpty, !compactHeader,
+                   [.all, .updates, .running].contains(store.appListFilter) {
+                    Picker("Filter applications by status", selection: Binding(
+                        get: { store.appListFilter },
+                        set: { store.appListFilter = $0 }
+                    )) {
+                        Text("All").tag(AppListFilter.all)
+                        Text("Updates").tag(AppListFilter.updates)
+                        Text("Running").tag(AppListFilter.running)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .help("Show all applications, available updates, or running apps")
+                } else if !snapshot.rows.isEmpty {
+                    if store.appListFilter != .all {
+                        Button("Clear Filter", systemImage: "xmark.circle") { store.appListFilter = .all }
+                    } else if snapshot.updateCount > 0 {
+                        Button("Show Updates", systemImage: "arrow.down.circle") { store.appListFilter = .updates }
+                            .help("Show only apps with available updates")
+                    }
+                }
+            }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 450 } action: {
+            compactHeader = $0
         }
         .toolbar { listToolbar }
         .appUninstallConfirmation($appPendingUninstall)
+    }
+
+    private func summary(_ snapshot: AllAppsProjection.Snapshot) -> String {
+        let count = WorkspaceSummary.count(snapshot.rows.count, "app", "apps")
+        let updates = WorkspaceSummary.count(snapshot.updateCount, "update", "updates")
+        switch store.appListFilter {
+        case .all: return "\(count) · \(updates)"
+        case .updates: return "\(count) with updates"
+        case .running: return "\(snapshot.rows.count.formatted()) running · \(updates)"
+        default: return "\(store.appListFilter.rawValue) · \(count)"
+        }
     }
 
     private func hasHomebrewAdoptionOption(
@@ -157,7 +209,9 @@ struct AllAppsView: View {
             Section("Status") {
                 appFilterButton(.all)
                 appFilterButton(.updates)
+                appFilterButton(.running)
                 appFilterButton(.adoptable)
+                appFilterButton(.intel)
                 appFilterButton(.unmapped)
             }
             Section("Update Source") {
@@ -214,7 +268,10 @@ struct AllAppsView: View {
     private var populatedEmptyState: some View {
         WorkspaceEmptyState(title: emptyTitle, systemImage: emptySystemImage,
                             description: Text(emptyDescription)) {
-            if store.searchText.isEmpty {
+            if store.appListFilter != .all {
+                Button("Clear Filter") { store.appListFilter = .all }
+                    .buttonStyle(.borderedProminent)
+            } else if store.searchText.isEmpty {
                 Button("Check Again") { Task { await store.scan() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.isScanning)
@@ -227,10 +284,12 @@ struct AllAppsView: View {
     }
 
     private var emptyTitle: String {
+        if store.appListFilter == .running { return "No Running Apps" }
+        if store.appListFilter == .intel { return "No Intel-only Apps Found" }
         if store.appListFilter == .unmapped { return "Every App Is Mapped" }
         if store.appListFilter == .updates { return "No App Updates" }
         if store.appListFilter == .adoptable { return "No Homebrew Suggestions" }
-        if !store.searchText.isEmpty { return "No Matching Apps" }
+        if store.appListFilter != .all || !store.searchText.isEmpty { return "No Matching Apps" }
         return switch title {
         case "Setapp": "No Setapp Apps"
         case "TestFlight": "No TestFlight Apps"
@@ -243,9 +302,14 @@ struct AllAppsView: View {
     }
 
     private var emptyDescription: String {
+        if store.appListFilter == .running { return "Apps in this list appear here when you open them." }
+        if store.appListFilter == .intel { return "No apps in this list were identified as Intel-only. Apps with unknown architecture are excluded." }
         if store.appListFilter == .unmapped { return "Every app in this list has a supported source or external update manager." }
         if store.appListFilter == .updates { return "No apps in this list currently have an available update." }
         if store.appListFilter == .adoptable { return "No installed apps can currently be moved under Homebrew management." }
+        if store.appListFilter != .all {
+            return "No applications in this list match the \(store.appListFilter.rawValue) filter."
+        }
         if !store.searchText.isEmpty {
             return "No apps in \(title) match “\(store.searchText)”."
         }
@@ -260,35 +324,47 @@ struct AllAppsView: View {
     }
 
     private var emptySystemImage: String {
+        if store.appListFilter == .running { return "app.dashed" }
+        if store.appListFilter == .intel { return "cpu" }
         if store.appListFilter == .unmapped { return "link.badge.plus" }
-        return title == "No Source" ? "checkmark.seal" : systemImage
+        if store.appListFilter != .all { return "line.3.horizontal.decrease.circle" }
+        return title == "No Source" ? "checkmark.seal" : destination.headerSystemImage
     }
 
     /// Filtered and sorted once per inventory/filter/sort change, not per body.
-    private var displayedApps: [InstalledApp] {
+    private var displayedApps: AllAppsProjection.Snapshot {
         let library = store.library
         let key = AllAppsProjection.Key(
-            apps: apps, appGeneration: library.appGeneration, updateGeneration: library.primaryUpdateGeneration,
-            homebrewGeneration: library.homebrewGeneration, adoptableGeneration: library.adoptableGeneration,
+            destination: destination, exclusions: store.settings.exclusionCacheRevision,
+            sourceGeneration: library.applicationSourceGeneration,
+            adoptableGeneration: store.appListFilter == .adoptable ? library.adoptableGeneration : 0,
+            running: store.appListFilter == .running ? store.updateExecutionState.runningApplications : nil,
             filter: store.appListFilter, sortOrder: store.appSortOrder, ascending: store.appSortAscending)
-        return projection.values(for: key, build: sortedFilteredApps)
+        return projection.values(for: key, expiresAt: store.settings.nextExclusionExpiration, build: sortedFilteredApps)
     }
 
-    private func sortedFilteredApps() -> [InstalledApp] {
+    private func sortedFilteredApps() -> AllAppsProjection.Snapshot {
         let sortOrder = store.appSortOrder
-        // Decorate-sort-undecorate: derive per-app sort keys once.
-        let decorated = apps.filter(matchesFilter).map { app in
-            (app: app,
-             hasUpdate: sortOrder == .recommended ? store.update(for: app) != nil : false,
-             summary: sortOrder == .source ? sourceSummary(for: app) : "")
+        let ascending = store.appSortAscending
+        let apps = store.apps
+        let filter = store.appListFilter
+        // Sort small keys, looking up update availability just once per app.
+        var rows: [(index: Int, version: String?, summary: String)] = []
+        var updateCount = 0
+        for (index, app) in apps.enumerated() {
+            guard store.application(app, belongsTo: destination), matchesFilter(app, filter: filter) else { continue }
+            let update = store.visibleUpdate(for: app)
+            if update != nil { updateCount += 1 }
+            else if filter == .updates { continue }
+            rows.append((index, update?.availableVersion, sortOrder == .source ? sourceSummary(for: app) : ""))
         }
-        return decorated.sorted { leftEntry, rightEntry in
-            let left = leftEntry.app, right = rightEntry.app
+        rows.sort { leftEntry, rightEntry in
+            let left = apps[leftEntry.index], right = apps[rightEntry.index]
             let comparison: ComparisonResult
             switch sortOrder {
             case .recommended:
-                let leftHasUpdate = leftEntry.hasUpdate
-                let rightHasUpdate = rightEntry.hasUpdate
+                let leftHasUpdate = leftEntry.version != nil
+                let rightHasUpdate = rightEntry.version != nil
                 if leftHasUpdate != rightHasUpdate { return leftHasUpdate }
                 comparison = left.name.localizedStandardCompare(right.name)
             case .name:
@@ -299,8 +375,8 @@ struct AllAppsView: View {
                 comparison = VersionComparator.compare(left.installedVersion, right.installedVersion)
             case .availableVersion:
                 comparison = VersionComparator.compare(
-                    update(for: left)?.availableVersion ?? left.installedVersion,
-                    update(for: right)?.availableVersion ?? right.installedVersion
+                    leftEntry.version ?? left.installedVersion,
+                    rightEntry.version ?? right.installedVersion
                 )
             case .installDate:
                 comparison = ListSorting.compareDates(
@@ -313,15 +389,18 @@ struct AllAppsView: View {
                     leftName: left.name, rightName: right.name
                 )
             }
-            return store.appSortAscending ? comparison == .orderedAscending : comparison == .orderedDescending
-        }.map(\.app)
+            return ascending ? comparison == .orderedAscending : comparison == .orderedDescending
+        }
+        let visible = rows.map { AllAppsProjection.Row(id: apps[$0.index].id, index: $0.index) }
+        return AllAppsProjection.Snapshot(rows: visible, updateCount: updateCount)
     }
 
-    private func matchesFilter(_ app: InstalledApp) -> Bool {
-        switch store.appListFilter {
-        case .all: true
-        case .updates: update(for: app) != nil
+    private func matchesFilter(_ app: InstalledApp, filter: AppListFilter) -> Bool {
+        switch filter {
+        case .all, .updates: true
+        case .running: store.isRunningForDisplay(app)
         case .adoptable: store.adoptableApp(for: app) != nil
+        case .intel: app.architecture == .intel
         case .appStore: app.updateManagement == .appStore
         case .testFlight: app.updateManagement == .testFlight
         case .setapp: app.updateManagement == .setapp
@@ -339,29 +418,16 @@ struct AllAppsView: View {
             && !app.hasBuiltInUpdater
     }
 
-    private var selectedAppID: Binding<String?> {
+    private func selectedAppID(in rows: [AllAppsProjection.Row]) -> Binding<String?> {
         Binding(
             get: {
-                guard let selected = store.selectedApp, apps.contains(where: { $0.id == selected.id }) else { return nil }
+                guard let selected = store.selectedApp, rows.contains(where: { $0.id == selected.id }) else { return nil }
                 return selected.id
             },
             set: { identifier in
-                store.selectedApp = identifier.flatMap { id in apps.first { $0.id == id } }
+                store.selectedApp = identifier.flatMap { store.app(forID: $0) }
             }
         )
-    }
-
-    private func activeExclusion(
-        for app: InstalledApp,
-        update: AvailableUpdate?
-    ) -> UpdateExclusion? {
-        if let update,
-           let exclusion = store.exclusion(for: app, version: update.availableVersion) { return exclusion }
-        return store.ignoredExclusion(for: app)
-    }
-
-    private func update(for app: InstalledApp) -> AvailableUpdate? {
-        store.update(for: app)
     }
 
     /// Copies of the same app show where each one is; others say what the app is.
@@ -385,10 +451,9 @@ struct AllAppsView: View {
 struct AppDetailView: View {
     @UpkeepStoreReference private var store
     @EnvironmentObject private var settings: AppSettings
-    @StateObject private var inspection = AppSecurityInspectionModel()
     @StateObject private var detailState = AppDetailState()
-    @UpkeepState private var showsFullReleaseNotes = false
     let app: InstalledApp
+    let showMigration: () -> Void
 
     private var update: AvailableUpdate? { store.update(for: app) }
     private var adoptableItem: AdoptableApp? { store.adoptableApp(for: app) }
@@ -408,7 +473,7 @@ struct AppDetailView: View {
         } content: {
                     CVESecuritySummary(item: CVEInventoryItem(app))
                     if app.needsAppleSiliconMigration {
-                        AppleSiliconMigrationWarning { detailState.showsAppleSiliconMigration = true }
+                        AppleSiliconMigrationWarning(showGuide: showMigration)
                     }
                     updateStatus
                     releaseNotes
@@ -427,15 +492,7 @@ struct AppDetailView: View {
                     }
         }
         .frame(minHeight: 0)
-        .onChange(of: app.id) { _, _ in showsFullReleaseNotes = false }
         .appUninstallConfirmation($detailState.appPendingUninstall)
-        .sheet(isPresented: $detailState.showsAppleSiliconMigration) {
-            AppleSiliconMigrationView(app: app).environment(\.upkeepStoreReference, store)
-        }
-        .task(id: detailState.showsTechnicalDetails ? app.id : nil) {
-            guard detailState.showsTechnicalDetails else { return }
-            await inspection.load(app)
-        }
         .task(id: app.id) {
             detailState.githubRepositoryEntry = settings.githubRepository(for: app.bundleIdentifier)
                 ?? app.githubRepository
@@ -449,11 +506,11 @@ struct AppDetailView: View {
             subtitle: store.itemDescription(for: app),
             status: ItemCheckStatus(isRefreshing: store.isRefreshing(app), lastChecked: store.lastChecked(for: app))
         ) {
-            AppIcon(url: app.url, size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
+            AppIcon(app: app, size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
         } facts: {
             InspectorVersionChip(current: app.installedVersion, latest: update?.displayAvailableVersion)
                 .help(app.buildVersion.map { "Version \(app.installedVersion), build \($0)" } ?? "Version \(app.installedVersion)")
-            if store.isRunning(app) { RunningBadge() }
+            if store.isRunningForDisplay(app) { RunningBadge() }
             ForEach(store.sources(for: app)) { source in SourceBadge(source: source) }
             if app.updateManagement.isExternallyManaged {
                 ManagementBadge(management: app.updateManagement)
@@ -476,10 +533,11 @@ struct AppDetailView: View {
 
     private var technicalDisclosure: some View {
         DisclosureGroup("Technical details", isExpanded: $detailState.showsTechnicalDetails) {
-            VStack(alignment: .leading, spacing: 24) {
-                technicalDetails
-                AppPermissionsSection(report: inspection.report)
-                AppSecuritySection(report: inspection.report)
+            if detailState.showsTechnicalDetails {
+                AppInspectionSections(app: app, includeSize: true) { report in
+                    technicalDetails(report: report)
+                }
+                .id(app)
             }
         }
     }
@@ -634,10 +692,8 @@ struct AppDetailView: View {
             InspectorSection(title: "What’s New") {
                 Text("Version \(update.displayAvailableVersion)")
             } content: {
-                ReleaseNotesText(
-                    notes: update.releaseNotes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                    showsAll: $showsFullReleaseNotes
-                )
+                ReleaseNotesText(notes: update.releaseNotes ?? "")
+                    .id(app.id)
             }
         }
     }
@@ -664,7 +720,7 @@ struct AppDetailView: View {
         }
     }
 
-    private var technicalDetails: some View {
+    private func technicalDetails(report: AppSecurityReport?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("App Information").font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
@@ -673,11 +729,16 @@ struct AppDetailView: View {
                 GridRow { detailLabel("Installed version"); Text(app.installedVersion).monospacedDigit() }
                 GridRow { detailLabel("App architecture"); Text(app.architecture.rawValue) }
                 if let build = app.buildVersion { GridRow { detailLabel("Build"); Text(build).monospacedDigit() } }
-                if let size = inspection.report?.fileSize { GridRow { detailLabel("Size on disk"); Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) } }
-                if let minimum = inspection.report?.minimumSystemVersion { GridRow { detailLabel("Minimum macOS"); Text(minimum).monospacedDigit() } }
+                if let report {
+                    GridRow {
+                        detailLabel("Size on disk")
+                        Text(report.fileSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Unavailable")
+                    }
+                }
+                if let minimum = report?.minimumSystemVersion { GridRow { detailLabel("Minimum macOS"); Text(minimum).monospacedDigit() } }
                 if let installedAt = app.installedAt { GridRow { detailLabel("Installed"); Text(installedAt.formatted(date: .abbreviated, time: .shortened)) } }
                 if let modifiedAt = app.modifiedAt { GridRow { detailLabel("Modified"); Text(modifiedAt.formatted(date: .abbreviated, time: .shortened)) } }
-                if let architectures = inspection.report?.architectures, !architectures.isEmpty {
+                if let architectures = report?.architectures, !architectures.isEmpty {
                     GridRow { detailLabel("Architectures"); Text(architectures.joined(separator: ", ")) }
                 }
                 GridRow {
@@ -970,53 +1031,8 @@ struct AppDetailView: View {
     private func detailLabel(_ text: String) -> some View { Text(text).foregroundStyle(.secondary) }
 }
 
-/// Release notes clipped to a few lines, with a toggle shown only when the
-/// notes are actually longer than the clipped text.
-struct ReleaseNotesText: View {
-    let notes: String
-    @Binding var showsAll: Bool
-    @UpkeepState private var fullHeight: CGFloat = 0
-    @UpkeepState private var visibleHeight: CGFloat = 0
-    private static let collapsedLineLimit = 10
-
-    var body: some View {
-        let text = notes.isEmpty
-            ? AttributedString("No release notes available")
-            : ReleaseNotesFormatter.attributedString(from: notes)
-        VStack(alignment: .leading, spacing: 12) {
-            styled(Text(text))
-                .lineLimit(showsAll ? nil : Self.collapsedLineLimit)
-                .foregroundStyle(notes.isEmpty ? .secondary : .primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
-                .background(alignment: .topLeading) {
-                    if !showsAll {
-                        styled(Text(text))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .hidden()
-                            .accessibilityHidden(true)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
-                    }
-                }
-            if !notes.isEmpty, showsAll || fullHeight > visibleHeight + 1 {
-                Button(showsAll ? "Show Less" : "Read All Release Notes") {
-                    showsAll.toggle()
-                }
-                .buttonStyle(.link)
-                .font(.callout)
-            }
-        }
-    }
-
-    private func styled(_ text: Text) -> some View {
-        text.font(.callout).lineSpacing(3)
-    }
-}
-
 @MainActor
 private final class AppDetailState: ObservableObject {
-    @Published var showsAppleSiliconMigration = false
     @Published var showsTechnicalDetails = false
     @Published var githubRepositoryEntry = ""
     @Published var isSavingGitHubRepository = false
@@ -1060,29 +1076,44 @@ struct RunningBadge: View {
 /// not invalidate the view; keys include every input the projection reads.
 @MainActor
 final class AllAppsProjection {
+    struct Row: Identifiable, Equatable {
+        let id: String
+        let index: Int
+    }
+
+    struct Snapshot {
+        let rows: [Row]
+        let updateCount: Int
+    }
+
     struct Key: Equatable {
-        let apps: [InstalledApp]
-        let appGeneration: UInt64
-        let updateGeneration: UInt64
-        let homebrewGeneration: UInt64
+        let destination: SidebarDestination
+        let exclusions: UInt64
+        let sourceGeneration: UInt64
         let adoptableGeneration: UInt64
+        let running: RunningApplications?
         let filter: AppListFilter
         let sortOrder: AppSortOrder
         let ascending: Bool
     }
 
-    private var cache = ListProjectionCache<InstalledApp, Key>()
+    private var cache: (key: Key, expiresAt: Date?, snapshot: Snapshot)?
     private var duplicates: (generation: UInt64, ids: Set<String>)?
 
-    func values(for key: Key, build: () -> [InstalledApp]) -> [InstalledApp] {
-        cache.values(for: key, build: build)
+    func values(for key: Key, expiresAt: Date?, build: () -> Snapshot) -> Snapshot {
+        if let cache, cache.key == key, cache.expiresAt.map({ Date() < $0 }) ?? true {
+            return cache.snapshot
+        }
+        let snapshot = build()
+        cache = (key, expiresAt, snapshot)
+        return snapshot
     }
 
     /// Bundle IDs shared by more than one installed app.
     func duplicateBundleIDs(in apps: [InstalledApp], generation: UInt64) -> Set<String> {
         if let duplicates, duplicates.generation == generation { return duplicates.ids }
         var seen = Set<String>(), shared = Set<String>()
-        for bundleID in apps.compactMap(\.bundleIdentifier) where !seen.insert(bundleID).inserted {
+        for bundleID in apps.lazy.compactMap(\.bundleIdentifier) where !seen.insert(bundleID).inserted {
             shared.insert(bundleID)
         }
         duplicates = (generation, shared)

@@ -11,7 +11,8 @@ enum ActiveInstallations {
         defaultApp: (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
         commandDirectory: (DuplicateMember) -> String? = { commandDirectory(for: $0) }
     ) -> Set<String> {
-        let order = Dictionary(path.enumerated().map { (normalized($0.element), $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var order = [String: Int](minimumCapacity: path.count)
+        for (rank, entry) in path.enumerated().reversed() { order[normalized(entry)] = rank }
         var active = Set<String>()
         for group in groups {
             if group.kind == .appCopies {
@@ -22,13 +23,20 @@ enum ActiveInstallations {
                 }) { active.insert(member.id) }
                 continue
             }
-            let ranked = group.members.compactMap { member -> (DuplicateMember, Int)? in
-                guard let directory = commandDirectory(member), let index = order[normalized(directory)] else { return nil }
-                return (member, index)
-            }.sorted { $0.1 < $1.1 }
-            // Two copies in one folder can't be told apart by PATH order.
-            guard let first = ranked.first, ranked.dropFirst().first?.1 != first.1 else { continue }
-            active.insert(first.0.id)
+            guard !order.isEmpty else { continue }
+            // Only an unambiguous first match matters. Later ties are irrelevant.
+            var bestRank = Int.max
+            var bestID: String?
+            for member in group.members {
+                guard let directory = commandDirectory(member), let rank = order[normalized(directory)] else { continue }
+                if rank < bestRank {
+                    bestRank = rank
+                    bestID = member.id
+                } else if rank == bestRank {
+                    bestID = nil
+                }
+            }
+            if let bestID { active.insert(bestID) }
         }
         return active
     }

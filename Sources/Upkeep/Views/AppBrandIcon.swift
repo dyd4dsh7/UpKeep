@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ImageIO
 import SwiftUI
 
 @MainActor
@@ -7,7 +8,7 @@ enum AppBrand {
     @MainActor private static var appliedUpdateCount: Int?
     private(set) static var appliedDarkAppearance: Bool?
     private static var appearanceObserver: AnyCancellable?
-    private static let lightImage = loadImage(named: "AppIcon")
+    private static let lightImage = packagedIcon() ?? loadImage(named: "AppIcon")
     private static let darkImage = loadImage(named: "AppIconDark")
     private static let lightDockImage = makeDockImage(from: lightImage)
     private static let darkDockImage = makeDockImage(from: darkImage)
@@ -25,6 +26,20 @@ enum AppBrand {
                          from: .zero, operation: .sourceOver, fraction: 1)
             return true
         }
+    }
+
+    // The Finder icon includes the same 512px artwork as the light Dock tile.
+    // Decode just that representation and leave the larger one on disk.
+    private static func packagedIcon() -> NSImage? {
+        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        for index in 0..<CGImageSourceGetCount(source) {
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+            guard properties?[kCGImagePropertyPixelWidth] as? Int == 512,
+                  let image = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
+            return NSImage(cgImage: image, size: .zero)
+        }
+        return NSImage(contentsOf: url)
     }
 
     private static func loadImage(named name: String) -> NSImage {
@@ -53,7 +68,6 @@ enum AppBrand {
 
     @MainActor private static func applyDockPresentation(updateCount: Int, force: Bool) {
         let application = NSApplication.shared
-        application.setActivationPolicy(.regular)
         if appearanceObserver == nil {
             appearanceObserver = application.publisher(for: \.effectiveAppearance).sink { _ in
                 Task { @MainActor in
@@ -66,8 +80,11 @@ enum AppBrand {
 
         // AppKit sizes the image and draws the badge. Only choose the artwork;
         // never replace the Dock tile with a custom drawing view.
-        application.dockTile.contentView = nil
-        application.applicationIconImage = dockImage(for: isDark ? .dark : .light)
+        if force || appliedDarkAppearance != isDark {
+            if application.activationPolicy() != .regular { application.setActivationPolicy(.regular) }
+            application.dockTile.contentView = nil
+            application.applicationIconImage = dockImage(for: isDark ? .dark : .light)
+        }
         application.dockTile.badgeLabel = updateCount > 0
             ? (updateCount > 999 ? "999+" : String(updateCount))
             : nil

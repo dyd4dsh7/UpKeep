@@ -50,8 +50,8 @@ extension UpkeepStore {
         get { updateExecutionState.appManagementPermissionCheck }
         set { updateExecutionState.appManagementPermissionCheck = newValue }
     }
-    var runningBundleIdentifiers: Set<String> { get { updateExecutionState.runningBundleIdentifiers } set { updateExecutionState.runningBundleIdentifiers = newValue } }
-    var runningApplicationPaths: Set<String> { get { updateExecutionState.runningApplicationPaths } set { updateExecutionState.runningApplicationPaths = newValue } }
+    var runningBundleIdentifiers: Set<String> { get { updateExecutionState.runningApplications.identifiers } set { updateExecutionState.runningApplications.identifiers = newValue } }
+    var runningApplicationPaths: Set<String> { get { updateExecutionState.runningApplications.paths } set { updateExecutionState.runningApplications.paths = newValue } }
     var externalUpdateVerifications: [String: ExternalUpdateVerification] {
         get { updateExecutionState.externalUpdateVerifications }
         set { updateExecutionState.externalUpdateVerifications = newValue }

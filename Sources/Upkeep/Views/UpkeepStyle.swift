@@ -206,3 +206,36 @@ extension InspectorSection where Accessory == EmptyView {
         self.init(title: title, accessory: { EmptyView() }, content: content)
     }
 }
+
+struct SettingsSearchField: View {
+    let prompt: String
+    @Binding var text: String
+    var searchDescription: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .focused($focused)
+                .accessibilityLabel(searchDescription ?? prompt)
+                .help(searchDescription ?? prompt)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+    }
+}

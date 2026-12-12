@@ -35,7 +35,8 @@ struct CVEPackageQuery: Hashable, Sendable {
     }
 }
 
-struct CVEAdvisory: Decodable, Identifiable, Sendable {
+/// Immutable records are shared between the raw response and grouped findings.
+final class CVEAdvisory: Decodable, Identifiable, Sendable {
     let id: String
     let aliases: [String]?
     let summary: String?

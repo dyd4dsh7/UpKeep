@@ -7,16 +7,27 @@ struct RelatedInstallations: View {
     var app: InstalledApp? = nil
     var package: DeveloperPackage? = nil
 
-    private var copies: [(id: String, version: String, location: String, context: String)] {
-        if let app, let bundleID = app.bundleIdentifier, !bundleID.isEmpty {
-            return store.apps.filter { $0.bundleIdentifier == bundleID }
-                .map { (id: $0.id, version: $0.installedVersion, location: $0.url.path, context: $0.name) }
-                .sorted { $0.location < $1.location }
+    private typealias Copy = (id: String, version: String, location: String, context: String)
+    private enum Source: Equatable {
+        case app(UInt64, String)
+        case package(UInt64, DeveloperPackageManager, String)
+    }
+    @UpkeepState private var projection = ListProjectionCache<Copy, Source>()
+
+    private var copies: [Copy] {
+        if let bundleID = app?.bundleIdentifier, !bundleID.isEmpty {
+            return projection.values(for: .app(store.library.appGeneration, bundleID)) {
+                store.apps.lazy.filter { $0.bundleIdentifier == bundleID }
+                    .map { (id: $0.id, version: $0.installedVersion, location: $0.url.path, context: $0.name) }
+                    .sorted { $0.location < $1.location }
+            }
         }
         if let package {
-            return store.developerPackages.filter { $0.manager == package.manager && $0.name == package.name }
-                .map { (id: $0.id, version: $0.currentVersion, location: $0.executablePath, context: $0.installationContext ?? $0.manager.rawValue) }
-                .sorted { $0.location < $1.location }
+            return projection.values(for: .package(store.library.developerGeneration, package.manager, package.name)) {
+                store.developerPackages.lazy.filter { $0.manager == package.manager && $0.name == package.name }
+                    .map { (id: $0.id, version: $0.currentVersion, location: $0.executablePath, context: $0.installationContext ?? $0.manager.rawValue) }
+                    .sorted { $0.location < $1.location }
+            }
         }
         return []
     }
@@ -28,7 +39,7 @@ struct RelatedInstallations: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("These installations may belong to separate environments. Review each location before making changes.")
                         .font(.callout).foregroundStyle(.secondary)
-                    if Set(installations.map(\.version)).count > 1 {
+                    if installations.dropFirst().contains(where: { $0.version != installations[0].version }) {
                         Label("Different versions installed", systemImage: "arrow.triangle.branch")
                             .font(.callout.weight(.medium))
                     }
@@ -67,7 +78,7 @@ struct RelatedInstallations: View {
 
     private func select(_ id: String) {
         if app != nil {
-            store.selectedApp = store.apps.first { $0.id == id }
+            store.selectedApp = store.app(forID: id)
         } else if store.selection == .updates {
             store.updateInspectorSelection = .developer(id)
         } else {

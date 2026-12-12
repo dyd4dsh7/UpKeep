@@ -202,7 +202,7 @@ struct UpdateScanner: Sendable {
                 homebrewCatalogStatus = .failed
             } else {
                 adoptable = dependencies.homebrew.adoptableApps(
-                    from: apps.filter(\.allowsHomebrewAdoption),
+                    from: apps,
                     catalog: catalog,
                     excluding: packages
                 ).filter {
@@ -261,7 +261,7 @@ struct UpdateScanner: Sendable {
             "macOS update sources completed",
             metadata: [
                 "Updates status": diagnosticDescription(status(enabled: settings.checkMacOS, succeeded: systemReport.updatesSucceeded)),
-                "Installers status": diagnosticDescription(status(enabled: settings.checkMacOS, succeeded: systemReport.installersSucceeded)),
+                "Installers status": diagnosticDescription(status(enabled: settings.checkMacOS && settings.includeAdvancedSources, succeeded: systemReport.installersSucceeded)),
                 "Results": "\(systemReport.updates.count)",
                 "Warnings": "\(systemReport.warnings.count)"
             ]
@@ -296,7 +296,7 @@ struct UpdateScanner: Sendable {
             homebrewInventoryStatus: homebrewInventoryStatus,
             homebrewCatalogStatus: homebrewCatalogStatus,
             macOSUpdatesStatus: status(enabled: settings.checkMacOS, succeeded: systemReport.updatesSucceeded),
-            macOSInstallersStatus: status(enabled: settings.checkMacOS, succeeded: systemReport.installersSucceeded),
+            macOSInstallersStatus: status(enabled: settings.checkMacOS && settings.includeAdvancedSources, succeeded: systemReport.installersSucceeded),
             failedDeveloperManagers: devReport.failedManagers,
             failedDeveloperExecutablePaths: devReport.failedExecutablePaths,
             localModelsStatus: settings.checkLocalModels ? .succeeded : .disabled,

@@ -198,24 +198,30 @@ enum DuplicateFinder {
                                          title: sorted[0].name, members: members))
         }
 
-        for formula in formulae {
-            let token = homebrewBaseName(formula.token)
-            let matches = developerPackages.filter { package in
+        // Match each tool once, even if several versioned formulae share a base name.
+        // Keep only indices into the inventory for names present in Homebrew.
+        let formulaNames = Set(formulae.map { homebrewBaseName($0.token) })
+        var matchesByName: [String: [Int]] = [:]
+        if !formulaNames.isEmpty {
+            for (index, package) in developerPackages.enumerated() {
+                let name: String
                 switch package.manager {
-                case .deno: return token == "deno"
-                case .bun: return token == "bun"
+                case .deno, .bun:
+                    name = package.manager == .deno ? "deno" : "bun"
+                    // A runtime from Homebrew is the formula itself. Global
+                    // packages installed via Homebrew's npm are separate copies.
+                    guard formulaNames.contains(name), !isHomebrewInstalled(package.executablePath) else { continue }
                 case let manager where globalToolManagers.contains(manager):
-                    return package.name.lowercased() == token && !bundledPackages.contains(token)
-                default: return false
+                    name = package.name.lowercased()
+                    guard formulaNames.contains(name), !bundledPackages.contains(name) else { continue }
+                default: continue
                 }
+                matchesByName[name, default: []].append(index)
             }
-            // Homebrew's own Deno or Bun also appears as a runtime; it is this
-            // formula, not a second install. Global packages run by Homebrew's
-            // npm are separate installs and still count.
-            .filter { package in
-                ![.deno, .bun].contains(package.manager) || !isHomebrewInstalled(package.executablePath)
-            }
-            guard !matches.isEmpty else { continue }
+        }
+        for formula in formulae {
+            guard let indices = matchesByName[homebrewBaseName(formula.token)] else { continue }
+            let matches = indices.map { developerPackages[$0] }
             groups.append(DuplicateGroup(id: "tools:\(formula.token)", kind: .twoInstallers, title: formula.displayName,
                                          members: [.homebrew(formula)] + sortedByLocation(matches).map(DuplicateMember.developer)))
         }

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 
 struct AppDeclaredPermission: Identifiable, Hashable, Sendable {
@@ -24,19 +23,6 @@ struct AppSecurityReport: Equatable, Sendable {
 }
 
 enum AppSecurityInspector {
-    static func inspect(_ app: InstalledApp) async -> AppSecurityReport {
-        let cancellation = CommandRunner.Cancellation()
-        let task = Task.detached(priority: .utility) {
-            await inspectWorker(app, cancellation: cancellation)
-        }
-        return await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            cancellation.cancel()
-            task.cancel()
-        }
-    }
-
     static func declaredPermissions(
         info: [String: Any],
         entitlements: [String: Any]
@@ -81,9 +67,17 @@ enum AppSecurityInspector {
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
-    private static func inspectWorker(_ app: InstalledApp, cancellation: CommandRunner.Cancellation) async -> AppSecurityReport {
+    @concurrent
+    static func inspect(_ app: InstalledApp, includeSize: Bool) async -> AppSecurityReport? {
+        func canInspect() -> Bool {
+            var isDirectory: ObjCBool = false
+            return !Task.isCancelled && FileManager.default.fileExists(atPath: app.url.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+        }
+        guard canInspect() else { return nil }
         func command(_ executable: String, _ arguments: [String]) async -> (status: Int32?, output: String) {
-            await securityCommand(executable, arguments, cancellation: cancellation)
+            guard !Task.isCancelled else { return (nil, "") }
+            return await securityCommand(executable, arguments)
         }
         let info = Bundle(url: app.url)?.infoDictionary ?? [:]
         let codesignDetails = await command("/usr/bin/codesign", ["-dvvv", "--entitlements", ":-", "--xml", app.url.path])
@@ -91,7 +85,10 @@ enum AppSecurityInspector {
         let signature = await command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.url.path])
         let assessment = await command("/usr/sbin/spctl", ["-a", "-vv", "--type", "execute", app.url.path])
         let quarantine = await command("/usr/bin/xattr", ["-p", "com.apple.quarantine", app.url.path]).status == 0
-        let architectures = AppArchitectureInspector.architectures(at: app.url, info: info)
+        let fileSize = includeSize ? try? directoryAllocatedSize(at: app.url) : nil
+        guard canInspect() else { return nil }
+        let architectures = app.architectures.isEmpty
+            ? AppArchitectureInspector.architectures(at: app.url, info: info) : app.architectures
         let authority = lines(in: codesignDetails.output, prefix: "Authority=").first
             ?? lines(in: assessment.output, prefix: "origin=").first
         let team = lines(in: codesignDetails.output, prefix: "TeamIdentifier=").first
@@ -114,7 +111,7 @@ enum AppSecurityInspector {
             quarantine: quarantine,
             minimumSystemVersion: info["LSMinimumSystemVersion"] as? String,
             bundleType: info["CFBundlePackageType"] as? String,
-            fileSize: allocatedSize(of: app.url, cancellation: cancellation)
+            fileSize: fileSize
         )
     }
 
@@ -148,21 +145,6 @@ enum AppSecurityInspector {
         }
     }
 
-    private static func allocatedSize(of url: URL, cancellation: CommandRunner.Cancellation) -> Int64? {
-        guard let enumerator = FileManager.default.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            do { try cancellation.check() } catch { return nil }
-            let values = try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
-            total += Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
-        }
-        return total
-    }
-
     static func securityCommand(_ executable: String, _ arguments: [String],
                                 timeout: TimeInterval = 30,
                                 cancellation: CommandRunner.Cancellation? = nil) async -> (status: Int32?, output: String) {
@@ -172,20 +154,5 @@ enum AppSecurityInspector {
                                                     timeout: timeout, maximumOutputBytes: 1_024 * 1_024)
             return (result.status, String(decoding: result.output, as: UTF8.self))
         } catch { return (nil, error.localizedDescription) }
-    }
-}
-
-@MainActor
-final class AppSecurityInspectionModel: ObservableObject {
-    @Published private(set) var report: AppSecurityReport?
-    private var generation = UUID()
-
-    func load(_ app: InstalledApp) async {
-        let request = UUID()
-        generation = request
-        report = nil
-        let result = await AppSecurityInspector.inspect(app)
-        guard generation == request, !Task.isCancelled else { return }
-        report = result
     }
 }

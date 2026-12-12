@@ -25,9 +25,14 @@ final class MutationCoordinator: ObservableObject {
     private var reservations: [UUID: Set<MutationTarget>] = [:]
     private var depths: [UUID: Int] = [:]
 
-    func isBusy(_ targets: Set<MutationTarget>) -> Bool {
-        reservations.contains { owner, reserved in
-            owner != MutationContext.owner && !reserved.isDisjoint(with: targets)
+    func isBusy(_ targets: @autoclosure () -> Set<MutationTarget>) -> Bool {
+        // Resolving package and app targets can touch the filesystem for every visible row.
+        guard !reservations.isEmpty else { return false }
+        let current = MutationContext.owner
+        if let current, reservations.count == 1, reservations[current] != nil { return false }
+        let requested = targets()
+        return reservations.contains { owner, reserved in
+            owner != current && !reserved.isDisjoint(with: requested)
         }
     }
 

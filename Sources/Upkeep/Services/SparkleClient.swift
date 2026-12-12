@@ -9,11 +9,10 @@ struct SparkleClient: Sendable {
             let parser = SparkleFeedParser(data: data, baseURL: feedURL)
             // An installed prerelease keeps its channel, like GitHub and Electron feeds.
             let followsPrereleases = includePrereleases || VersionComparator.isPrerelease(app.installedVersion)
-            guard let item = parser.parse(includePrereleases: followsPrereleases) else {
+            guard let item = parser.parse(includePrereleases: followsPrereleases, newerThan: app) else {
                 if parser.hasParsedItems { return nil }
                 throw UpdateSourceError.malformedData("No valid release entries were found.")
             }
-            guard item.isNewer(than: app) else { return nil }
 
             return item.availableUpdate(for: app, fallbackURL: feedURL)
         } catch { throw UpdateSourceError(error) }
@@ -51,7 +50,7 @@ struct SparkleFeedItem: Equatable {
     let buildVersion: String?
     let hasMarketingVersion: Bool
     let sourcePrereleaseChannel: PrereleaseChannel?
-    let releaseNotes: String?
+    var releaseNotes: String?
     let downloadURL: URL?
     let installationType: SparkleInstallationType
     let hasEdSignature: Bool
@@ -93,10 +92,12 @@ final class SparkleFeedParser: XMLTextParser {
     private static let maximumFieldCharacters = 256_000
     private let data: Data
     private let baseURL: URL
-    private var items: [SparkleFeedItem] = []
+    private var parsedCount = 0
+    private var best: SparkleFeedItem?
+    private var bestNotesAreMarkdown = false
+    private var accepts: ((SparkleFeedItem) -> Bool)?
     private var inItem = false
     private var deltaDepth = 0
-    private var currentElement = ""
     private var currentText = ""
     private var version: String?
     private var buildVersion: String?
@@ -110,36 +111,54 @@ final class SparkleFeedParser: XMLTextParser {
     private var minimumSystemVersion: String?
     private var maximumSystemVersion: String?
     private var hardwareRequirements: String?
-    private(set) var hasParsedItems = false
+    var hasParsedItems: Bool { parsedCount > 0 }
 
     init(data: Data, baseURL: URL) {
         self.data = data
         self.baseURL = baseURL
     }
 
-    func parse(includePrereleases: Bool = true, compatibility: AppCompatibility = .current) -> SparkleFeedItem? {
-        items.removeAll(keepingCapacity: true)
-        hasParsedItems = false
+    func parse(includePrereleases: Bool = true, compatibility: AppCompatibility = .current,
+               newerThan app: InstalledApp? = nil) -> SparkleFeedItem? {
+        parsedCount = 0
+        inItem = false
+        deltaDepth = 0
+        accepts = { item in
+            (includePrereleases || item.prereleaseChannel == nil)
+                && compatibility.permits(minimum: item.minimumSystemVersion,
+                                         maximum: item.maximumSystemVersion,
+                                         hardware: item.hardwareRequirements)
+        }
+        defer {
+            accepts = nil
+            best = nil
+            currentText = ""
+            releaseNotes = nil
+        }
         let parser = XMLParser(data: data)
         parser.delegate = self
         guard parser.parse() else {
-            hasParsedItems = false
+            parsedCount = 0
             return nil
         }
-        return items
-            .filter { includePrereleases || $0.prereleaseChannel == nil }
-            .filter { compatibility.permits(minimum: $0.minimumSystemVersion,
-                                            maximum: $0.maximumSystemVersion,
-                                            hardware: $0.hardwareRequirements) }
-            .max { left, right in
-                if let leftBuild = left.buildVersion, let rightBuild = right.buildVersion {
-                    let buildComparison = VersionComparator.compare(leftBuild, rightBuild)
-                    if buildComparison != .orderedSame { return buildComparison == .orderedAscending }
-                }
-                let versionComparison = VersionComparator.compare(left.version, right.version)
-                if versionComparison != .orderedSame { return versionComparison == .orderedAscending }
-                return left.buildVersion == nil && right.buildVersion != nil
-            }
+
+        // Keep only the winning description and convert it once the entire feed is valid.
+        guard var result = best else { return nil }
+        if let app, !result.isNewer(than: app) { return nil }
+        if !bestNotesAreMarkdown, let notes = result.releaseNotes, ReleaseNotesHTML.isHTML(notes) {
+            result.releaseNotes = ReleaseNotesHTML.markdown(fromHTML: notes)
+        }
+        return result
+    }
+
+    private static func precedes(_ left: SparkleFeedItem, _ right: SparkleFeedItem) -> Bool {
+        if let leftBuild = left.buildVersion, let rightBuild = right.buildVersion {
+            let buildComparison = VersionComparator.compare(leftBuild, rightBuild)
+            if buildComparison != .orderedSame { return buildComparison == .orderedAscending }
+        }
+        let versionComparison = VersionComparator.compare(left.version, right.version)
+        if versionComparison != .orderedSame { return versionComparison == .orderedAscending }
+        return left.buildVersion == nil && right.buildVersion != nil
     }
 
     func parser(
@@ -153,7 +172,6 @@ final class SparkleFeedParser: XMLTextParser {
             deltaDepth += 1
             return
         }
-        currentElement = qName ?? elementName
         currentText = ""
         if elementName == "description" {
             // Sparkle 2 lets feeds declare Markdown release notes; otherwise they are HTML.
@@ -167,6 +185,7 @@ final class SparkleFeedParser: XMLTextParser {
             hasMarketingVersion = false
             sourcePrereleaseChannel = nil
             releaseNotes = nil
+            descriptionIsMarkdown = false
             downloadURL = nil
             installationType = .application
             hasEdSignature = false
@@ -236,16 +255,15 @@ final class SparkleFeedParser: XMLTextParser {
         } else if qualified == "sparkle:channel" || elementName == "channel" {
             if let channel = Self.channel(named: text) { sourcePrereleaseChannel = channel }
         } else if elementName == "description" {
-            releaseNotes = !descriptionIsMarkdown && ReleaseNotesHTML.isHTML(text)
-                ? ReleaseNotesHTML.markdown(fromHTML: text)
-                : text
+            releaseNotes = text
         } else if elementName == "item" {
-            guard items.count < Self.maximumItems else {
+            guard parsedCount < Self.maximumItems else {
                 parser.abortParsing()
                 return
             }
             if let version {
-                items.append(SparkleFeedItem(
+                parsedCount += 1
+                let item = SparkleFeedItem(
                     version: version,
                     buildVersion: buildVersion,
                     hasMarketingVersion: hasMarketingVersion,
@@ -257,12 +275,14 @@ final class SparkleFeedParser: XMLTextParser {
                     minimumSystemVersion: minimumSystemVersion,
                     maximumSystemVersion: maximumSystemVersion,
                     hardwareRequirements: hardwareRequirements
-                ))
-                hasParsedItems = true
+                )
+                if accepts?(item) == true, best.map({ Self.precedes($0, item) }) ?? true {
+                    best = item
+                    bestNotesAreMarkdown = descriptionIsMarkdown
+                }
             }
             inItem = false
         }
-        currentElement = ""
         currentText = ""
     }
 
@@ -289,8 +309,9 @@ final class SparkleFeedParser: XMLTextParser {
 
     override func appendXMLText(_ string: String, parser: XMLParser) {
         guard inItem, deltaDepth == 0 else { return }
-        guard string.count <= Self.maximumFieldCharacters,
-              currentText.count <= Self.maximumFieldCharacters - string.count else {
+        // UTF-8 length bounds the character count without rescanning each growing field.
+        if currentText.utf8.count + string.utf8.count > Self.maximumFieldCharacters,
+           currentText.count + string.count > Self.maximumFieldCharacters {
             parser.abortParsing()
             return
         }

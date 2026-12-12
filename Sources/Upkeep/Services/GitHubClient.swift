@@ -61,28 +61,68 @@ struct GitHubClient: Sendable {
         } catch { throw UpdateSourceError(error) }
     }
 
+    /// Store the validator alongside the exact release list it describes in
+    /// one atomic write. Older cache files contain a bare array of releases.
+    private struct ReleasePage<Item: Codable>: Codable {
+        let etag: String?
+        let releases: [Item]
+
+        static func decode(_ data: Data) throws -> ReleasePage {
+            if data.first == 0x7B {
+                return try JSONDecoder().decode(ReleasePage.self, from: data)
+            }
+            return ReleasePage(etag: nil, releases: try JSONDecoder().decode([Item].self, from: data))
+        }
+    }
+
+    static func cachedReleases<Item: Codable & Sendable>(
+        at url: URL,
+        key: String,
+        missingIsEmpty: Bool = false,
+        compact: @Sendable @escaping ([Item]) -> [Item] = { $0 }
+    ) async throws -> [Item] {
+        let data = try await PublisherResponseCache.shared.revalidatedData(
+            for: key, maximumAge: 30 * 60
+        ) { expired in
+            var request = URLRequest(url: url)
+            // Only send a validator when its cached body is still decodable.
+            if let expired, expired.first == 0x7B,
+               let etag = try? ReleasePage<Item>.decode(expired).etag,
+               etag.utf8.count <= 256, etag.wholeMatch(of: /(?:W\/)?"[A-Za-z0-9._-]+"/) != nil {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            request.timeoutInterval = 15
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("Upkeep/1.0", forHTTPHeaderField: "User-Agent")
+            let (data, http) = try await PublisherHTTPClient.data(for: request)
+            if http.statusCode == 304, http.url == url, request.value(forHTTPHeaderField: "If-None-Match") != nil {
+                return .notModified
+            }
+            if missingIsEmpty && http.statusCode == 404 { return .updated(Data("[]".utf8)) }
+            guard http.statusCode == 200 else { throw UpdateSourceError.httpStatus(http.statusCode) }
+
+            // Re-encoding drops uploader profiles and other unused fields.
+            let releases = compact(try JSONDecoder().decode([Item].self, from: data))
+            let etag = http.url == url ? http.value(forHTTPHeaderField: "ETag") : nil
+            return .updated(try JSONEncoder().encode(ReleasePage(etag: etag, releases: releases)))
+        }
+        return try ReleasePage<Item>.decode(data).releases
+    }
+
     private func fetchReleases(repository: String) async throws -> [Release] {
         guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=100") else { return [] }
         do {
-            let data = try await PublisherResponseCache.shared.data(
-                for: "github-\(repository.lowercased())",
-                maximumAge: 30 * 60
-            ) {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 15
-                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                request.setValue("Upkeep/1.0", forHTTPHeaderField: "User-Agent")
-                let (data, http) = try await PublisherHTTPClient.data(for: request)
-                // Repositories are often inferred from app metadata, so a missing,
-                // renamed or private one (404) means "no releases", not a failed scan.
-                // A user-entered mapping is still rejected because it has no releases.
-                if http.statusCode == 404 { return Data("[]".utf8) }
-                guard http.statusCode == 200 else {
-                    throw UpdateSourceError.httpStatus(http.statusCode)
+            // An inferred repository may be private, renamed or missing. An empty
+            // list still rejects a user-entered mapping in validateRepository.
+            return try await Self.cachedReleases(
+                at: url, key: "github-\(repository.lowercased())", missingIsEmpty: true
+            ) { releases in
+                releases.map { release in
+                    Release(tagName: release.tagName, htmlUrl: release.htmlUrl, body: release.body,
+                            prerelease: release.prerelease, draft: release.draft,
+                            assets: release.assets.filter(\.isMacInstaller))
                 }
-                return data
             }
-            return try JSONDecoder().decode([Release].self, from: data)
         } catch {
             return try await atomReleases(repository: repository)
         }
@@ -121,37 +161,33 @@ struct GitHubClient: Sendable {
         // An installed prerelease is already on that channel, so it keeps
         // following it instead of being offered the older stable release.
         let followsPrereleases = includePrereleases || VersionComparator.isPrerelease(app.installedVersion)
-        return releases
-            .filter { $0.draft != true }
-            .filter { version(from: $0.tagName, matching: app) != nil }
-            .filter { release in
-                guard !followsPrereleases else { return true }
-                guard release.prerelease != true,
-                      let version = version(from: release.tagName, matching: app) else { return false }
-                return !VersionComparator.isPrerelease(version)
-            }
-            .max { left, right in
-                guard let leftVersion = version(from: left.tagName, matching: app),
-                      let rightVersion = version(from: right.tagName, matching: app) else { return false }
-                return VersionComparator.compare(leftVersion, rightVersion) == .orderedAscending
-            }
+        let prefixes = allowedTagPrefixes(for: app)
+        var newest: (release: Release, version: String)?
+        for release in releases where release.draft != true {
+            guard let version = version(from: release.tagName, allowedPrefixes: prefixes) else { continue }
+            if !followsPrereleases && (release.prerelease == true || VersionComparator.isPrerelease(version)) { continue }
+            if let current = newest, VersionComparator.compare(current.version, version) != .orderedAscending { continue }
+            newest = (release, version)
+        }
+        return newest?.release
     }
 
     /// GitHub repositories often publish releases for several products. Only accept
     /// unqualified version tags or tags explicitly qualified with this app/repository name.
     static func version(from tag: String, matching app: InstalledApp) -> String? {
+        version(from: tag, allowedPrefixes: allowedTagPrefixes(for: app))
+    }
+
+    private static func allowedTagPrefixes(for app: InstalledApp) -> Set<String> {
+        let name = normalizeTagComponent(app.name)
+        let repository = normalizeTagComponent(app.githubRepository?.split(separator: "/").last.map(String.init) ?? "")
+        return ["", "v", "version", "release", name, repository, name + "v", repository + "v"]
+    }
+
+    private static func version(from tag: String, allowedPrefixes: Set<String>) -> String? {
         let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let firstDigit = trimmed.firstIndex(where: \.isNumber) else { return nil }
-        let prefix = String(trimmed[..<firstDigit])
-        let normalizedPrefix = normalizeTagComponent(prefix)
-        let repositoryName = app.githubRepository?.split(separator: "/").last.map(String.init) ?? ""
-        let allowedPrefixes = Set([
-            "", "v", "version", "release",
-            normalizeTagComponent(app.name),
-            normalizeTagComponent(repositoryName),
-            normalizeTagComponent(app.name) + "v",
-            normalizeTagComponent(repositoryName) + "v"
-        ])
+        let normalizedPrefix = normalizeTagComponent(String(trimmed[..<firstDigit]))
         guard allowedPrefixes.contains(normalizedPrefix) else { return nil }
 
         return String(trimmed[firstDigit...])
@@ -167,15 +203,9 @@ struct GitHubClient: Sendable {
             app.githubRepository?.split(separator: "/").last.map(String.init) ?? ""
         )
         return release.assets
-            .filter {
-                guard let url = $0.downloadURL else { return false }
-                return ["zip", "dmg"].contains(url.pathExtension.lowercased())
-            }
             .filter { asset in
+                guard asset.isMacInstaller else { return false }
                 let name = asset.name.lowercased()
-                guard name.contains("mac") || name.contains("darwin") || name.contains("osx")
-                    || name.hasSuffix(".dmg")
-                else { return false }
                 let normalized = normalizeAssetComponent(name)
                 return normalized.contains(appName) || normalized.contains(repositoryName)
             }
@@ -216,7 +246,7 @@ struct GitHubClient: Sendable {
         return 3
     }
 
-    struct Release: Decodable, Equatable {
+    struct Release: Codable, Equatable {
         let tagName: String
         let htmlUrl: String
         let body: String?
@@ -252,11 +282,18 @@ struct GitHubClient: Sendable {
             case body, prerelease, draft, assets
         }
 
-        struct Asset: Decodable, Equatable {
+        struct Asset: Codable, Equatable {
             let name: String
             let browserDownloadUrl: String
 
             var downloadURL: URL? { URL(string: browserDownloadUrl) }
+
+            var isMacInstaller: Bool {
+                let value = name.lowercased()
+                guard value.contains("mac") || value.contains("darwin") || value.contains("osx")
+                        || value.hasSuffix(".dmg"), let url = downloadURL else { return false }
+                return ["zip", "dmg"].contains(url.pathExtension.lowercased())
+            }
 
             enum CodingKeys: String, CodingKey {
                 case name

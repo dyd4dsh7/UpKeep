@@ -7,6 +7,9 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     let installedVersion: String
     let buildVersion: String?
     let url: URL
+    /// Resolved once during background discovery for badges and filtering.
+    /// Operations always resolve the current bundle path before acting.
+    let discoveredPath: String
     let sparkleFeedURL: URL?
     let githubRepository: String?
     let hasAppStoreReceipt: Bool
@@ -60,7 +63,8 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
         managedUpdateStatus: ManagedUpdateStatus? = nil,
         installedAt: Date? = nil,
         modifiedAt: Date? = nil,
-        architectures: [String] = []
+        architectures: [String] = [],
+        discoveredPath: String? = nil
     ) {
         self.id = bundleIdentifier.map { "\($0)|\(url.path)" } ?? url.path
         self.name = name
@@ -68,6 +72,7 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
         self.installedVersion = installedVersion
         self.buildVersion = buildVersion
         self.url = url
+        self.discoveredPath = discoveredPath ?? url.resolvingSymlinksInPath().standardizedFileURL.path
         self.sparkleFeedURL = sparkleFeedURL
         self.githubRepository = githubRepository
         self.hasAppStoreReceipt = hasAppStoreReceipt
@@ -133,7 +138,8 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
             managedUpdateStatus: managedUpdateStatus,
             installedAt: installedAt,
             modifiedAt: modifiedAt,
-            architectures: architectures
+            architectures: architectures,
+            discoveredPath: discoveredPath
         )
     }
 }
@@ -581,16 +587,18 @@ enum BatchUpdateItem: Identifiable, Hashable, Sendable {
         switch self {
         case let .application(update): update.actionDescription
         case let .homebrew(package): "Upgrade \(package.kind.rawValue.lowercased()) with Homebrew"
-        case let .developer(package): "Install with \(package.manager.rawValue)"
+        case let .developer(package):
+            package.canUpdateAutomatically ? "Install with \(package.manager.rawValue)" : "Open \(package.manager.rawValue) to finish updating"
         case let .model(model): "Pull with \(model.runtime.rawValue)"
         }
     }
 
     var opensExternalUpdater: Bool {
-        if case let .application(update) = self {
-            return update.homebrewToken == nil && !update.canInstallDirectly
+        switch self {
+        case let .application(update): update.homebrewToken == nil && !update.canInstallDirectly
+        case let .developer(package): !package.canUpdateAutomatically
+        case .homebrew, .model: false
         }
-        return false
     }
 
     var mayRequireAdministratorPassword: Bool {
@@ -620,10 +628,21 @@ struct BatchUpdateResult: Identifiable, Hashable, Sendable {
 struct BatchUpdateSummary: Hashable, Sendable {
     let results: [BatchUpdateResult]
 
-    var updatedCount: Int { results.count { $0.outcome == .updated } }
-    var openedCount: Int { results.count { $0.outcome == .opened } }
-    var failedCount: Int { results.count { $0.outcome == .failed } }
-    var notStartedCount: Int { results.count { $0.outcome == .notStarted } }
+    private let indicesByOutcome: [BatchUpdateResult.Outcome: [Int]]
+
+    init(results: [BatchUpdateResult]) {
+        self.results = results
+        indicesByOutcome = Dictionary(grouping: results.indices) { results[$0].outcome }
+    }
+
+    func indices(for outcome: BatchUpdateResult.Outcome) -> [Int] {
+        indicesByOutcome[outcome] ?? []
+    }
+
+    var updatedCount: Int { indices(for: .updated).count }
+    var openedCount: Int { indices(for: .opened).count }
+    var failedCount: Int { indices(for: .failed).count }
+    var notStartedCount: Int { indices(for: .notStarted).count }
 }
 
 struct BatchUpdateProgress: Equatable, Sendable {
@@ -1246,7 +1265,8 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
 }
 
 struct DeveloperPackage: Identifiable, Hashable, Sendable {
-    var id: String { "\(manager.rawValue):\(name):\(installationContext ?? executablePath)" }
+    let id: String
+    let isOutdated: Bool
     let name: String
     let currentVersion: String
     let latestVersion: String
@@ -1266,6 +1286,9 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
         installationContext: String? = nil,
         canUpdateAutomatically: Bool = true
     ) {
+        id = "\(manager.rawValue):\(name):\(installationContext ?? executablePath)"
+        isOutdated = latestVersion != currentVersion &&
+            (manager.comparesExactVersions || VersionComparator.isNewer(latestVersion, than: currentVersion))
         self.name = name
         self.currentVersion = currentVersion
         self.latestVersion = latestVersion
@@ -1275,11 +1298,7 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
         self.installationContext = installationContext
         self.canUpdateAutomatically = canUpdateAutomatically
     }
-    var isOutdated: Bool {
-        manager.comparesExactVersions
-            ? latestVersion != currentVersion
-            : VersionComparator.isNewer(latestVersion, than: currentVersion)
-    }
+
     var availablePrereleaseChannel: PrereleaseChannel? {
         manager.comparesExactVersions ? nil : VersionComparator.prereleaseChannel(for: latestVersion)
     }

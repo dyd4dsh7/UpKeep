@@ -35,7 +35,7 @@ enum InventoryReveal: Equatable {
     }
 }
 
-struct GlobalSearchResults {
+struct GlobalSearchResults: Sendable {
     let apps: [InstalledApp]
     let adoptableApps: [AdoptableApp]
     let homebrewPackages: [HomebrewPackage]
@@ -50,6 +50,23 @@ struct GlobalSearchResults {
     }
 
     var isEmpty: Bool { count == 0 }
+
+    func count(in scope: SearchScope) -> Int {
+        switch scope {
+        case .all: count
+        case .apps: apps.count
+        case .adoptable: adoptableApps.count
+        case .homebrew: homebrewPackages.count
+        case .developer: developerPackages.count
+        case .models: models.count
+        case .macOS: macOSUpdates.count
+        case .history: history.count
+        }
+    }
+
+    var sourceCount: Int {
+        SearchScope.allCases.count { $0 != .all && count(in: $0) > 0 }
+    }
 
     func inScope(_ scope: SearchScope) -> GlobalSearchResults {
         guard scope != .all else { return self }
@@ -89,78 +106,143 @@ struct GlobalSearchResults {
     }
 }
 
-/// A fresh search projection of the current inventory; does not retain cached results.
-@MainActor
-struct GlobalSearch {
-    private let store: UpkeepStore
-    private let query: String
+/// Snapshot all seven inventories together. The arrays share storage with the
+/// library until it changes, and matching never needs to call back into the UI.
+struct GlobalSearch: Sendable {
+    struct Request: Equatable, Sendable {
+        let generation: UInt64
+        let query: String
 
-    init(store: UpkeepStore) {
-        self.store = store
-        // One normalization per projection, rather than once per candidate field.
-        query = store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        @MainActor init(store: UpkeepStore) {
+            generation = store.library.generation
+            query = store.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 
-    private var matchingApps: [InstalledApp] {
-        store.apps.filter { app in
-            matches(app.name, app.bundleIdentifier, app.installedVersion)
-                || matches(app.url.path, app.updateManagement.rawValue)
-                // Source detection involves library lookups. Only do it if needed.
-                || matches(store.sources(for: app).map(\.rawValue).joined(separator: " "))
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    struct Response: Sendable {
+        let request: Request
+        let results: GlobalSearchResults
+        fileprivate let fields: Fields
     }
 
-    private var matchingAdoptableApps: [AdoptableApp] {
-        store.adoptableApps.filter { matches($0.app.name, $0.caskToken, $0.caskVersion) }
-            .sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
+    private let request: Request
+    private let inventory: GlobalSearchResults
+    private let sourceGeneration: UInt64
+    private let lookup: UpkeepLibraryState.SourceLookup
+
+    @MainActor init(store: UpkeepStore) {
+        request = Request(store: store)
+        inventory = GlobalSearchResults(
+            apps: store.apps, adoptableApps: store.adoptableApps, homebrewPackages: store.homebrewPackages,
+            developerPackages: store.developerPackages, models: store.localModels,
+            macOSUpdates: store.macOSUpdates, history: store.updateHistory
+        )
+        sourceGeneration = store.library.applicationSourceGeneration
+        lookup = store.library.sourceLookup
     }
 
-    private var matchingHomebrewPackages: [HomebrewPackage] {
-        store.homebrewPackages.filter {
-            matches($0.displayName, $0.token, $0.description, $0.kind.rawValue,
-                    $0.installedVersion, $0.currentVersion)
-                // Keep the joined string: queries can span dependency boundaries.
-                || matches($0.dependencies.joined(separator: " "))
-        }.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    /// Derived strings belong to one search session. Their positions are valid
+    /// only while the app, cask and update inventories are unchanged.
+    fileprivate struct Fields: Sendable {
+        let generation: UInt64
+        let apps: [(path: String, sources: String)]
+        let dependencies: [String]
+
+        init(_ search: GlobalSearch) throws {
+            generation = search.sourceGeneration
+            apps = try search.inventory.apps.map { app in
+                try Task.checkCancellation()
+                return (app.url.path, search.lookup.sources(for: app).map(\.rawValue).joined(separator: " "))
+            }
+            dependencies = try search.inventory.homebrewPackages.map { package in
+                try Task.checkCancellation()
+                return package.dependencies.joined(separator: " ")
+            }
+        }
     }
 
-    private var matchingDeveloperPackages: [DeveloperPackage] {
-        store.developerPackages.filter {
-            matches($0.name, $0.manager.rawValue, $0.currentVersion, $0.latestVersion, $0.executablePath)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    @concurrent
+    func load(reusing previous: Response?) async -> Response? {
+        evaluate(reusing: previous)
     }
 
-    private var matchingModels: [LocalLLMModel] {
-        store.localModels.filter {
-            matches($0.name, $0.variant, $0.runtime.rawValue, $0.installedRevision, $0.latestRevision)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    private var matchingMacOSUpdates: [MacOSUpdate] {
-        store.macOSUpdates.filter { matches($0.title, $0.label, $0.version, $0.size) }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-    }
-
-    private var matchingHistory: [UpdateRecord] {
-        store.updateHistory.filter {
-            matches($0.name, $0.kind.rawValue, $0.fromVersion, $0.toVersion, $0.recoveryNote)
-        }.sorted { $0.date > $1.date }
+    private func evaluate(reusing previous: Response?) -> Response? {
+        guard !Task.isCancelled else { return nil }
+        let fields: Fields
+        if let previous, previous.fields.generation == sourceGeneration {
+            fields = previous.fields
+        } else {
+            guard let fresh = try? Fields(self) else { return nil }
+            fields = fresh
+        }
+        let results = matchingResults(fields)
+        guard !Task.isCancelled else { return nil }
+        return Response(request: request, results: results, fields: fields)
     }
 
     var results: GlobalSearchResults {
-        GlobalSearchResults(
-            apps: matchingApps,
-            adoptableApps: matchingAdoptableApps,
-            homebrewPackages: matchingHomebrewPackages,
-            developerPackages: matchingDeveloperPackages,
-            models: matchingModels,
-            macOSUpdates: matchingMacOSUpdates,
-            history: matchingHistory
+        evaluate(reusing: nil)?.results ?? GlobalSearchResults(
+            apps: [], adoptableApps: [], homebrewPackages: [], developerPackages: [],
+            models: [], macOSUpdates: [], history: []
         )
     }
 
-    private func matches(_ values: String?...) -> Bool {
-        values.contains { $0?.localizedCaseInsensitiveContains(query) == true }
+    private func matchingResults(_ fields: Fields) -> GlobalSearchResults {
+        GlobalSearchResults(
+            apps: filtered(inventory.apps, matching: { app, index in
+                matches(app.name) || matches(app.bundleIdentifier) || matches(app.installedVersion)
+                    || matches(fields.apps[index].path) || matches(app.updateManagement.rawValue)
+                    || matches(fields.apps[index].sources)
+            }, by: { before($0.name, $1.name) }),
+            adoptableApps: filtered(inventory.adoptableApps, matching: { item, _ in
+                matches(item.app.name) || matches(item.caskToken) || matches(item.caskVersion)
+            }, by: { before($0.app.name, $1.app.name) }),
+            homebrewPackages: filtered(inventory.homebrewPackages, matching: { package, index in
+                matches(package.displayName) || matches(package.token) || matches(package.description)
+                    || matches(package.kind.rawValue) || matches(package.installedVersion)
+                    || matches(package.currentVersion) || matches(fields.dependencies[index])
+            }, by: { before($0.displayName, $1.displayName) }),
+            developerPackages: filtered(inventory.developerPackages, matching: { package, _ in
+                matches(package.name) || matches(package.manager.rawValue) || matches(package.currentVersion)
+                    || matches(package.latestVersion) || matches(package.executablePath)
+            }, by: { before($0.name, $1.name) }),
+            models: filtered(inventory.models, matching: { model, _ in
+                matches(model.name) || matches(model.variant) || matches(model.runtime.rawValue)
+                    || matches(model.installedRevision) || matches(model.latestRevision)
+            }, by: { before($0.name, $1.name) }),
+            macOSUpdates: filtered(inventory.macOSUpdates, matching: { update, _ in
+                matches(update.title) || matches(update.label) || matches(update.version) || matches(update.size)
+            }, by: { before($0.title, $1.title) }),
+            history: filtered(inventory.history, matching: { record, _ in
+                matches(record.name) || matches(record.kind.rawValue) || matches(record.fromVersion)
+                    || matches(record.toVersion) || matches(record.recoveryNote)
+            }, by: { $0.date > $1.date })
+        )
     }
 
+    private func matches(_ value: String?) -> Bool {
+        value?.localizedCaseInsensitiveContains(request.query) == true
+    }
+
+    private func before(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.localizedStandardCompare(rhs) == .orderedAscending
+    }
+
+    /// Sort offsets instead of moving full app and package records through the sort.
+    private func filtered<Item>(_ items: [Item], matching: (Item, Int) -> Bool,
+                                by precedes: (Item, Item) -> Bool) -> [Item] {
+        var offsets: [Int] = []
+        for index in items.indices {
+            if index.isMultiple(of: 64), Task.isCancelled { return [] }
+            if matching(items[index], index) { offsets.append(index) }
+        }
+        guard !Task.isCancelled else { return [] }
+        do {
+            try offsets.sort {
+                try Task.checkCancellation()
+                return precedes(items[$0], items[$1])
+            }
+        } catch { return [] }
+        return offsets.map { items[$0] }
+    }
 }

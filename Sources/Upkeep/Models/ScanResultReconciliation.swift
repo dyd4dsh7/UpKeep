@@ -2,16 +2,22 @@ import Foundation
 
 /// Pure source-result policies; failed scopes retain their previous inventory.
 enum ScanResultReconciliation {
-    static func macOS(_ report: ScanReport, previous: [MacOSUpdate]) -> [MacOSUpdate] {
-        let currentUpdates = report.macOSUpdates.filter { !$0.isFullInstaller }
-        let currentInstallers = report.macOSUpdates.filter(\.isFullInstaller)
-        let updatesPart: [MacOSUpdate] = report.macOSUpdatesStatus == .failed
-            ? previous.filter { !$0.isFullInstaller }
-            : currentUpdates
-        let installersPart: [MacOSUpdate] = report.macOSInstallersStatus == .failed
-            ? previous.filter(\.isFullInstaller)
-            : currentInstallers
-        return updatesPart + installersPart
+    static func macOS(_ report: ScanReport, previous: [MacOSUpdate], includePrereleases: Bool = true) -> [MacOSUpdate] {
+        macOS(fresh: report.macOSUpdates, previous: previous, updates: report.macOSUpdatesStatus,
+              installers: report.macOSInstallersStatus, includePrereleases: includePrereleases)
+    }
+
+    /// An unrequested scope keeps its results. A disabled scope clears them.
+    static func macOS(fresh: [MacOSUpdate], previous: [MacOSUpdate], updates: ScanStatus?,
+                      installers: ScanStatus?, includePrereleases: Bool) -> [MacOSUpdate] {
+        func items(_ status: ScanStatus?, fullInstaller: Bool) -> [MacOSUpdate] {
+            guard status != .disabled else { return [] }
+            let source = status == .succeeded ? fresh : previous
+            return source.filter { $0.isFullInstaller == fullInstaller && (includePrereleases || !$0.isBeta) }
+        }
+        let available = items(updates, fullInstaller: false)
+        let versions = Set(available.map(\.version))
+        return available + items(installers, fullInstaller: true).filter { !versions.contains($0.version) }
     }
 
     static func developer(_ report: ScanReport, previous: [DeveloperPackage]) -> [DeveloperPackage] {
@@ -51,10 +57,18 @@ enum ScanResultReconciliation {
         failedManagers: Set<DeveloperPackageManager>,
         failedExecutablePaths: Set<String>
     ) -> [DeveloperPackage] {
-        let retained = previous.filter {
-            failedManagers.contains($0.manager) || failedExecutablePaths.contains($0.executablePath)
+        // A failed executable retains its last known packages, even if its
+        // partial inventory also reports one of the same IDs.
+        var seen = Set<String>()
+        var merged: [DeveloperPackage] = []
+        merged.reserveCapacity(fresh.count)
+        for package in previous where failedManagers.contains(package.manager)
+            || failedExecutablePaths.contains(package.executablePath) {
+            if seen.insert(package.id).inserted { merged.append(package) }
         }
-        let acceptedFresh = fresh.filter { !failedManagers.contains($0.manager) }
-        return Dictionary(grouping: retained + acceptedFresh, by: \.id).compactMap { $0.value.first }
+        for package in fresh where !failedManagers.contains(package.manager) && seen.insert(package.id).inserted {
+            merged.append(package)
+        }
+        return merged
     }
 }

@@ -115,13 +115,15 @@ enum DiagnosticRedactor {
 
     static func redact(_ input: String) -> String {
         var value = input
-        if !homePath.isEmpty { value = value.replacingOccurrences(of: homePath, with: "~") }
+        if !homePath.isEmpty, value.utf8.contains(47) {
+            value = value.replacingOccurrences(of: homePath, with: "~")
+        }
 
         // Every rule below requires an ASCII colon, equals sign, hyphen, or
         // underscore. Plain status text cannot match any rule. Keep home-path
         // redaction and the length limit on this path as well.
         guard value.utf8.contains(where: { $0 == 58 || $0 == 61 || $0 == 45 || $0 == 95 }) else {
-            return String(value.prefix(2_000))
+            return value.utf8.count <= 2_000 ? value : String(value.prefix(2_000))
         }
 
         for rule in rules.values {
@@ -135,7 +137,7 @@ enum DiagnosticRedactor {
     }
 }
 
-// SAFETY: Every access to cachedEntries and persistScheduled is serialized by
+// SAFETY: Every access to cachedEntries, revision and persistence flags is serialized by
 // lock; fileURL and persistenceQueue are immutable after initialization. File
 // writes are serialized on persistenceQueue.
 final class DiagnosticsStore: @unchecked Sendable {
@@ -152,14 +154,16 @@ final class DiagnosticsStore: @unchecked Sendable {
     private let fileURL: URL?
     private let persistenceQueue = DispatchQueue(label: "Upkeep.DiagnosticsStore.persistence", qos: .utility)
     /// Ascending by date; maintained on insert so reads never sort.
-    private var cachedEntries: [DiagnosticEntry]
+    private var cachedEntries: ArraySlice<DiagnosticEntry>
+    private var revision: UInt64 = 0
+    private var hasChanges = false
     private var persistScheduled = false
     private var terminationObserver: NSObjectProtocol?
 
     init(fileURL: URL? = nil, persistent: Bool = true) {
         let resolvedURL = persistent ? (fileURL ?? Self.defaultFileURL()) : nil
         self.fileURL = resolvedURL
-        self.cachedEntries = resolvedURL.map(Self.load(from:)) ?? []
+        self.cachedEntries = (resolvedURL.map(Self.load(from:)) ?? [])[...]
         if resolvedURL != nil {
             terminationObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil, queue: nil
@@ -191,14 +195,20 @@ final class DiagnosticsStore: @unchecked Sendable {
 
     /// Newest first.
     func entries() -> [DiagnosticEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        return cachedEntries.reversed()
+        lock.withLock { cachedEntries }.reversed()
+    }
+
+    func entries(ifChangedSince previous: UInt64?) -> (revision: UInt64, entries: [DiagnosticEntry])? {
+        let snapshot = lock.withLock { (revision: revision, entries: cachedEntries) }
+        guard previous != snapshot.revision else { return nil }
+        return (snapshot.revision, snapshot.entries.reversed())
     }
 
     func clear() {
         lock.lock()
-        cachedEntries.removeAll()
+        cachedEntries = []
+        revision &+= 1
+        hasChanges = true
         lock.unlock()
         flush()
     }
@@ -210,7 +220,7 @@ final class DiagnosticsStore: @unchecked Sendable {
     }
 
     func exportText() -> String {
-        let entries = entries().reversed()
+        let entries = lock.withLock { cachedEntries }
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
         var lines = [
@@ -236,7 +246,11 @@ final class DiagnosticsStore: @unchecked Sendable {
         guard let fileURL else { return }
         lock.lock()
         // A flush may already have written everything this write was scheduled for.
-        if onlyIfScheduled && !persistScheduled { lock.unlock(); return }
+        guard hasChanges, !onlyIfScheduled || persistScheduled else {
+            lock.unlock()
+            return
+        }
+        hasChanges = false
         let snapshot = cachedEntries
         persistScheduled = false
         lock.unlock()
@@ -248,9 +262,10 @@ final class DiagnosticsStore: @unchecked Sendable {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(snapshot).write(to: fileURL, options: .atomic)
+            try encoder.encode(Array(snapshot)).write(to: fileURL, options: .atomic)
         } catch {
-            // Diagnostics must never interrupt update checks or update operations.
+            // Leave the next flush able to retry without interrupting a scan.
+            lock.withLock { hasChanges = true }
         }
     }
 
@@ -258,7 +273,7 @@ final class DiagnosticsStore: @unchecked Sendable {
         lock.lock()
         if let last = cachedEntries.last, entry.date < last.date {
             // Upper bound keeps insertion order among equal dates.
-            var low = 0, high = cachedEntries.count
+            var low = cachedEntries.startIndex, high = cachedEntries.endIndex
             while low < high {
                 let mid = (low + high) / 2
                 if entry.date < cachedEntries[mid].date { high = mid } else { low = mid + 1 }
@@ -270,6 +285,11 @@ final class DiagnosticsStore: @unchecked Sendable {
         if cachedEntries.count > Self.maximumEntries {
             cachedEntries.removeFirst(cachedEntries.count - Self.maximumEntries)
         }
+        // Advancing a slice avoids shifting 2,000 entries on every append.
+        // Periodically release the excluded prefix and reset the indices.
+        if cachedEntries.startIndex >= 128 { cachedEntries = Array(cachedEntries)[...] }
+        hasChanges = true
+        revision &+= 1
         let schedule = persist && fileURL != nil && !persistScheduled
         if schedule { persistScheduled = true }
         lock.unlock()
@@ -284,12 +304,10 @@ final class DiagnosticsStore: @unchecked Sendable {
         guard let data = try? Data(contentsOf: url) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let decoded = (try? decoder.decode([DiagnosticEntry].self, from: data)) ?? []
-        // Stable ascending order by date, as maintained by `append`.
-        let ordered = decoded.enumerated().sorted {
-            $0.element.date != $1.element.date ? $0.element.date < $1.element.date : $0.offset < $1.offset
-        }.map(\.element)
-        return ordered.suffix(maximumEntries).map {
+        var decoded = (try? decoder.decode([DiagnosticEntry].self, from: data)) ?? []
+        // Swift's stable sort preserves insertion order for equal timestamps.
+        decoded.sort { $0.date < $1.date }
+        return decoded.suffix(maximumEntries).map {
             DiagnosticEntry(
                 id: $0.id,
                 date: $0.date,

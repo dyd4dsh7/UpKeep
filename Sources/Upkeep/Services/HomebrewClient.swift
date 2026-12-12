@@ -44,18 +44,19 @@ struct HomebrewClient: Sendable {
 
     func caskCatalog() async throws -> [CatalogCask] {
         guard Self.brewURL != nil, let catalogURL = URL(string: "https://formulae.brew.sh/api/cask.json") else { return [] }
-        if let cached = cachedCaskCatalog(maximumAge: 6 * 60 * 60) { return cached }
+        return try await CaskCatalogCache.shared.load(from: catalogURL)
+    }
+
+    fileprivate static func downloadCatalog(from catalogURL: URL) async throws -> [CatalogCask] {
         do {
             var request = URLRequest(url: catalogURL)
             request.timeoutInterval = 30
-            request.cachePolicy = .returnCacheDataElseLoad
             request.setValue("Upkeep/0.2", forHTTPHeaderField: "User-Agent")
             let (data, http) = try await PublisherHTTPClient.data(for: request)
             guard 200..<300 ~= http.statusCode else { throw UpdateSourceError.httpStatus(http.statusCode) }
             let catalog: [CatalogCask]
             do { catalog = try JSONDecoder().decode([CatalogCask].self, from: data) }
             catch { throw UpdateSourceError.malformedData(error.localizedDescription) }
-            cacheCaskCatalog(catalog)
             return catalog
         } catch {
             throw UpdateSourceError(error)
@@ -67,39 +68,36 @@ struct HomebrewClient: Sendable {
         catalog: [CatalogCask],
         excluding packages: [HomebrewPackage]
     ) -> [AdoptableApp] {
-        let installedTokens = Set(packages.lazy.filter { $0.kind == .cask }.map(\.token))
-        // An installed cask already owns these app names. A sibling cask such as
-        // `utm@beta` installs the same bundle and Homebrew refuses it as a conflict.
-        let claimedNames = packages.reduce(into: Set<String>()) { $0.formUnion($1.appMatchNames) }
-        var catalogIndexByName: [String: Int] = [:]
-        catalogIndexByName.reserveCapacity(catalog.count * 2)
-        for (index, cask) in catalog.enumerated() {
-            guard !installedTokens.contains(cask.token),
-                  !cask.token.hasPrefix("font-"),
-                  !cask.autoUpdates
-            else { continue }
-            // Preserve the API's first-match behavior when aliases collide.
-            for name in cask.name {
-                let key = normalize(name)
-                if catalogIndexByName[key] == nil { catalogIndexByName[key] = index }
-            }
-            for appName in cask.artifactAppNames {
-                let key = normalize(
-                    URL(fileURLWithPath: appName).deletingPathExtension().lastPathComponent
-                )
-                if catalogIndexByName[key] == nil { catalogIndexByName[key] = index }
-            }
-            let tokenKey = normalize(cask.token)
-            if catalogIndexByName[tokenKey] == nil { catalogIndexByName[tokenKey] = index }
+        guard !apps.isEmpty, !catalog.isEmpty else { return [] }
+        var installedTokens = Set<String>()
+        var claimedNames = Set<String>()
+        for package in packages where package.kind == .cask {
+            installedTokens.insert(package.token)
+            claimedNames.formUnion(package.appMatchNames)
         }
-        return apps.compactMap { app in
-            guard app.allowsHomebrewAdoption,
-                  homebrewProductNameVariants(app.name).isDisjoint(with: claimedNames)
-            else { return nil }
-            guard let index = catalogIndexByName[normalize(app.name)] else { return nil }
-            let cask = catalog[index]
-            return AdoptableApp(app: app, caskToken: cask.token, caskVersion: cask.version)
-        }.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
+
+        // Index only eligible installed apps. The catalogue has thousands of aliases,
+        // most of which will never match anything on this Mac.
+        var pending: [String: [Int]] = [:]
+        for (index, app) in apps.enumerated() where app.allowsHomebrewAdoption {
+            let key = CatalogCask.matchKey(app.name)
+            guard !key.isEmpty, homebrewProductNameVariants(app.name).isDisjoint(with: claimedNames) else { continue }
+            pending[key, default: []].append(index)
+        }
+        var matches: [AdoptableApp] = []
+        func match(_ name: String, to cask: CatalogCask) {
+            // Removing the key preserves the catalogue's first-match ordering.
+            guard let indices = pending.removeValue(forKey: CatalogCask.matchKey(name)) else { return }
+            for index in indices {
+                matches.append(AdoptableApp(app: apps[index], caskToken: cask.token, caskVersion: cask.version))
+            }
+        }
+        for cask in catalog {
+            if pending.isEmpty { break }
+            guard !cask.autoUpdates, !cask.token.hasPrefix("font-"), !installedTokens.contains(cask.token) else { continue }
+            cask.forEachAlias { match($0, to: cask) }
+        }
+        return matches.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
     }
 
     func upgrade(_ package: HomebrewPackage) async throws {
@@ -158,7 +156,7 @@ struct HomebrewClient: Sendable {
         guard let brew = Self.brewURL, Self.isFormulaName(name),
               let result = try? await CommandRunner.run(brew, ["info", "--json=v2", "--formula", name], timeout: 60),
               result.status == 0,
-              let object = try? JSONSerialization.jsonObject(with: result.output) as? [String: Any],
+              let object = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
               let formulae = object["formulae"] as? [[String: Any]] else { return false }
         return formulae.contains { ($0["name"] as? String) == name }
     }
@@ -235,16 +233,7 @@ struct HomebrewClient: Sendable {
     }
 }
 
-private func caskCatalogCacheURL() -> URL? {
-    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("Upkeep/Homebrew", isDirectory: true)
-        .appendingPathComponent("cask-catalog-slim.json")
-}
-
-/// The cask catalog API is about 19 MB; Upkeep needs five fields per cask.
-/// The cache stores only those fields (about 0.5 MB) and keeps the decoded
-/// catalog in memory until the file changes, so scans neither re-read nor
-/// re-decode the full catalog.
+/// Keep only the fields used for adoption and app descriptions.
 struct SlimCaskCatalog: Codable {
     static let currentFormat = 2
     let format: Int
@@ -278,45 +267,74 @@ struct SlimCaskCatalog: Codable {
     }
 }
 
-private final class DecodedCaskCatalog: @unchecked Sendable {
-    static let shared = DecodedCaskCatalog()
-    private let lock = NSLock()
-    private var value: (modified: Date, size: Int, catalog: [CatalogCask])?
+/// App descriptions and update scans can request the same large catalogue
+/// concurrently. Share both the download and the decoded result.
+private actor CaskCatalogCache {
+    static let shared = CaskCatalogCache()
+    private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("Upkeep/Homebrew", isDirectory: true)
+    private let filename = "cask-catalog-slim.json"
+    private let maximumAge: TimeInterval = 6 * 60 * 60
+    private var decoded: (url: URL, modified: Date, size: Int, catalog: [CatalogCask])?
+    private var inFlight: Task<[CatalogCask], Error>?
 
-    func catalog(modified: Date, size: Int) -> [CatalogCask]? {
-        lock.withLock {
-            guard let value, value.modified == modified, value.size == size else { return nil }
-            return value.catalog
+    func load(from endpoint: URL) async throws -> [CatalogCask] {
+        if let inFlight { return try await inFlight.value }
+        if let cached = read() { return cached }
+        decoded = nil
+        let task = Task {
+            let catalog = try await HomebrewClient.downloadCatalog(from: endpoint)
+            store(catalog)
+            return catalog
         }
+        inFlight = task
+        defer { inFlight = nil }
+        return try await task.value
     }
 
-    func store(_ catalog: [CatalogCask], modified: Date, size: Int) {
-        lock.withLock { value = (modified, size, catalog) }
+    private func read() -> [CatalogCask]? {
+        guard let directory else { return nil }
+        // Older versions wrote plain JSON. Keep using a fresh file until its
+        // normal expiry, then replace it on the next successful download.
+        for name in [filename + ".lzfse", filename] {
+            let url = directory.appendingPathComponent(name)
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let modified = attributes[.modificationDate] as? Date,
+                  let size = (attributes[.size] as? NSNumber)?.intValue,
+                  size <= PublisherHTTPClient.metadataLimit,
+                  (0...maximumAge).contains(Date().timeIntervalSince(modified)) else { continue }
+            if let decoded, decoded.url == url, decoded.modified == modified, decoded.size == size {
+                return decoded.catalog
+            }
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let data = name == filename ? bytes : try? MetadataCompression.transform(bytes, operation: .decompress),
+                  let catalog = SlimCaskCatalog.decode(data) else { continue }
+            decoded = (url, modified, size, catalog)
+            return catalog
+        }
+        return nil
     }
-}
 
-private func cachedCaskCatalog(maximumAge: TimeInterval) -> [CatalogCask]? {
-    guard let url = caskCatalogCacheURL(),
-          let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-          let modified = attributes[.modificationDate] as? Date,
-          let size = attributes[.size] as? NSNumber,
-          size.intValue <= PublisherHTTPClient.metadataLimit,
-          Date().timeIntervalSince(modified) <= maximumAge else { return nil }
-    if let decoded = DecodedCaskCatalog.shared.catalog(modified: modified, size: size.intValue) { return decoded }
-    guard let data = try? Data(contentsOf: url), let catalog = SlimCaskCatalog.decode(data) else { return nil }
-    DecodedCaskCatalog.shared.store(catalog, modified: modified, size: size.intValue)
-    return catalog
-}
-
-private func cacheCaskCatalog(_ catalog: [CatalogCask]) {
-    guard let url = caskCatalogCacheURL(), let data = try? JSONEncoder().encode(SlimCaskCatalog(catalog)) else { return }
-    do {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-        // The previous cache stored the full API response; it is no longer read.
-        try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent("cask-catalog.json"))
-    } catch {
-        // Catalog caching is an optimization; the fresh result remains usable.
+    private func store(_ catalog: [CatalogCask]) {
+        guard let directory else { return }
+        let url = directory.appendingPathComponent(filename + ".lzfse")
+        do {
+            let json = try JSONEncoder().encode(SlimCaskCatalog(catalog))
+            guard json.count <= PublisherHTTPClient.metadataLimit else { return }
+            let data = try MetadataCompression.transform(json, operation: .compress)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            if let modified = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+                decoded = (url, modified, data.count, catalog)
+            }
+            // Only retire earlier cache files after their replacement exists.
+            for name in [filename, "cask-catalog.json"] {
+                _ = unlink(directory.appendingPathComponent(name).path)
+            }
+        } catch {
+            // A cache write failure must not discard the fresh network result.
+        }
     }
 }
 
@@ -344,25 +362,31 @@ private func runWithRetry(_ executable: URL, _ arguments: [String]) async throws
 private func run(_ executable: URL, _ arguments: [String]) async throws -> Data {
     let startedAt = Date()
     let command = "brew " + arguments.joined(separator: " ")
+    // Progress and warnings on stderr are not part of a successful JSON document.
+    let expectsJSON = arguments.contains("--json") || arguments.contains("--json=v2")
+    let result: CommandRunner.Result
     do {
-        let result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments))
-        var metadata = ["Command": command, "Exit status": "\(result.status)",
-                        "Duration": formattedDiagnosticDuration(since: startedAt), "Output bytes": "\(result.output.count)"]
-        if arguments.first != "info" || result.status != 0 {
-            metadata["Output"] = String(decoding: result.output.prefix(1_200), as: UTF8.self)
-        }
-        DiagnosticsStore.shared.record(result.status == 0 ? .info : .error, category: .command,
-            "Homebrew command \(result.status == 0 ? "completed" : "failed")", metadata: metadata)
-        guard result.status == 0 else {
-            throw HomebrewClient.BrewError.failed(String(decoding: result.output, as: UTF8.self))
-        }
-        return result.output
+        result = try await CommandRunner.run(executable, arguments, timeout: CommandRunner.deadline(for: arguments),
+                                             mergeStandardError: !expectsJSON)
     } catch {
         DiagnosticsStore.shared.record(.error, category: .command, "Homebrew command failed", metadata: [
             "Command": command, "Duration": formattedDiagnosticDuration(since: startedAt), "Error": error.localizedDescription
         ])
         throw error
     }
+    var metadata = ["Command": command, "Exit status": "\(result.status)",
+                    "Duration": formattedDiagnosticDuration(since: startedAt), "Output bytes": "\(result.output.count)"]
+    if result.status != 0 || !expectsJSON {
+        metadata["Output"] = String(decoding: result.output.prefix(1_200), as: UTF8.self)
+    } else if !result.stderr.isEmpty {
+        metadata["Warnings"] = String(decoding: result.stderr.prefix(1_200), as: UTF8.self)
+    }
+    DiagnosticsStore.shared.record(result.status == 0 ? .info : .error, category: .command,
+        "Homebrew command \(result.status == 0 ? "completed" : "failed")", metadata: metadata)
+    guard result.status == 0 else {
+        throw HomebrewClient.BrewError.failed(String(decoding: result.output, as: UTF8.self))
+    }
+    return expectsJSON ? result.stdout : result.output
 }
 
 /// Runs a command that needs the administrator password in a Terminal window
@@ -671,6 +695,20 @@ struct CatalogCask: Decodable, Sendable {
         self.desc = desc
     }
 
+    // Versioned products can differ only by a number.
+    static func matchKey(_ value: String) -> String {
+        value.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    func forEachAlias(_ visit: (String) -> Void) {
+        name.forEach(visit)
+        for path in artifactAppNames {
+            let filename = (path as NSString).lastPathComponent
+            visit((filename as NSString).deletingPathExtension)
+        }
+        visit(token)
+    }
+
     private enum CodingKeys: String, CodingKey {
         case token, name, version, artifacts, desc
         case autoUpdates = "auto_updates"
@@ -690,20 +728,22 @@ struct CatalogCask: Decodable, Sendable {
 
 private struct CatalogArtifact: Decodable {
     let appNames: [String]
+    private enum CodingKeys: String, CodingKey { case app }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if let dictionary = try? container.decode([String: [String]].self) {
-            appNames = dictionary["app"] ?? []
-        } else if let dictionary = try? container.decode([String: String].self),
-                  let app = dictionary["app"] {
-            appNames = [app]
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self), container.contains(.app) else {
+            appNames = []
+            return
+        }
+        if let names = try? container.decode([String].self, forKey: .app) {
+            appNames = names
+        } else if let name = try? container.decode(String.self, forKey: .app) {
+            appNames = [name]
         } else {
             appNames = []
         }
     }
 }
-private func normalize(_ value: String) -> String { value.lowercased().filter(\.isLetter) }
 
 private func packages(from response: InfoResponse, includePrereleases: Bool) -> [HomebrewPackage] {
     let formulae = response.formulae.compactMap { formula -> HomebrewPackage? in

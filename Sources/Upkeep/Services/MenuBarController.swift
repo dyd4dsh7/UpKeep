@@ -137,11 +137,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             menu.addItem(checked)
         }
 
-        let pending = store.pendingUpdateSummaries
+        let pending = store.pendingUpdateSummaries(limit: Self.pendingUpdateLimit)
         if !pending.isEmpty {
             menu.addItem(.separator())
             menu.addItem(.sectionHeader(title: "Pending Updates"))
-            for (index, update) in pending.prefix(Self.pendingUpdateLimit).enumerated() {
+            for (index, update) in pending.enumerated() {
                 let entry = NSMenuItem(title: update.name, action: #selector(showPendingUpdate(_:)), keyEquivalent: "")
                 entry.tag = index
                 entry.toolTip = "Show \(update.name) in Upkeep"
@@ -153,12 +153,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 pendingTargets.append(update.target)
                 menu.addItem(entry)
             }
-            if pending.count > Self.pendingUpdateLimit {
-                let more = pending.count - Self.pendingUpdateLimit
+            let more = store.totalUpdateCount - pending.count
+            if more > 0 {
                 menu.addItem(NSMenuItem(title: "\(more.formatted()) More…", action: #selector(showUpdates), keyEquivalent: ""))
             }
         }
-        if !store.availableBatchUpdateItems.isEmpty {
+        if store.updatePlan.hasBatchItems {
             menu.addItem(.separator())
             let review = NSMenuItem(title: "Update All Recommended…", action: #selector(reviewUpdates), keyEquivalent: "")
             review.isEnabled = !store.isWorking(.unifiedBatch)

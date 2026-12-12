@@ -7,7 +7,10 @@ import Observation
 @MainActor
 @Observable
 final class ItemDescriptionState {
-    private(set) var texts: [String: String] = [:]
+    // The cache owns the strings. Notify rows once per chunk only when
+    // displayed text changes, not when we refresh its timestamp.
+    private var textRevision: UInt64 = 0
+    @ObservationIgnored private let writes = DispatchQueue(label: "Upkeep.ItemDescriptions", qos: .utility)
     @ObservationIgnored private var cache: ItemDescriptionCache?
     @ObservationIgnored private var inFlight: Set<String> = []
     @ObservationIgnored private let describer: any ItemDescribing
@@ -28,27 +31,31 @@ final class ItemDescriptionState {
     func text(for key: String?) -> String? {
         guard let key else { return nil }
         loadCacheIfNeeded()
-        return texts[key]
+        _ = textRevision
+        return cache?.entries[key]?.text
     }
 
     func load(_ requests: [ItemDescriptionRequest]) async {
         loadCacheIfNeeded()
-        let date = now()
         var seen = Set<String>()
-        let pending = requests.filter { request in
-            let key = request.key
-            return seen.insert(key).inserted && !inFlight.contains(key) && cache?.isFresh(key, now: date) != true
-        }
-        guard !pending.isEmpty else { return }
-        let keys = Set(pending.map(\.key))
-        inFlight.formUnion(keys)
-        defer { inFlight.subtract(keys) }
-
         var changed = false
-        for start in stride(from: 0, to: pending.count, by: Self.chunkSize) {
-            guard !Task.isCancelled else { break }
-            let chunk = Array(pending[start..<min(start + Self.chunkSize, pending.count)])
+        var position = requests.startIndex
+        while position < requests.endIndex && !Task.isCancelled {
+            let date = now()
+            var chunk: [ItemDescriptionRequest] = []
+            while position < requests.endIndex && chunk.count < Self.chunkSize {
+                let request = requests[position]
+                position += 1
+                let key = request.key
+                guard seen.insert(key).inserted, cache?.isFresh(key, now: date) != true,
+                      inFlight.insert(key).inserted else { continue }
+                chunk.append(request)
+            }
+            guard !chunk.isEmpty else { break }
+            // Reserve only work we actually started. If a filter cancels this
+            // list, the next list can still request any unstarted items.
             let results = await describer.describe(chunk)
+            for request in chunk { inFlight.remove(request.key) }
             guard !results.isEmpty else { continue }
             changed = true
             apply(results, checkedAt: now())
@@ -57,37 +64,32 @@ final class ItemDescriptionState {
     }
 
     private func apply(_ results: [String: ItemDescriptionLookup], checkedAt: Date) {
-        var cache = cache ?? ItemDescriptionCache()
-        var updated = texts
+        var textChanged = false
         for (key, lookup) in results {
-            switch lookup {
-            case let .found(text):
-                cache.entries[key] = .init(text: text, checkedAt: checkedAt)
-                updated[key] = text
-            case .notFound:
-                cache.entries[key] = .init(text: nil, checkedAt: checkedAt)
-                updated[key] = nil
+            let text: String? = switch lookup {
+            case let .found(value): value
+            case .notFound: nil
             }
+            if cache?.entries[key]?.text != text { textChanged = true }
+            cache?.entries[key] = .init(text: text, checkedAt: checkedAt)
         }
-        self.cache = cache
-        if updated != texts { texts = updated }
+        if textChanged { textRevision &+= 1 }
     }
 
     private func loadCacheIfNeeded() {
         guard cache == nil else { return }
-        let loaded = ItemDescriptionCache.load(from: cacheURL)
-        cache = loaded
-        // Stale descriptions still show while they are checked again.
-        let stored = loaded.entries.compactMapValues(\.text)
-        if !stored.isEmpty { texts = stored }
+        cache = ItemDescriptionCache.load(from: cacheURL)
     }
 
     private func saveCache() {
-        guard var cache else { return }
+        guard let cache, let cacheURL else { return }
         let cutoff = now().addingTimeInterval(-Self.pruneAge)
-        cache.entries = cache.entries.filter { $0.value.checkedAt > cutoff }
-        let url = cacheURL
-        Task.detached(priority: .utility) { cache.save(to: url) }
+        // Finish older snapshots first so a slow write cannot undo a newer one.
+        writes.async {
+            var snapshot = cache
+            snapshot.entries = cache.entries.filter { $0.value.checkedAt > cutoff }
+            snapshot.save(to: cacheURL)
+        }
     }
 }
 
@@ -120,7 +122,7 @@ extension UpkeepStore {
         await descriptions.load(packages.compactMap(ItemDescriptions.request(for:)))
     }
 
-    func loadDescriptions(for apps: [InstalledApp]) async {
+    func loadDescriptions(for apps: some Sequence<InstalledApp>) async {
         await descriptions.load(apps.compactMap { app in
             uninstallingCask(for: app)?.description == nil ? ItemDescriptions.request(for: app) : nil
         })

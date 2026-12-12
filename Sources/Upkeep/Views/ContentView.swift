@@ -8,6 +8,7 @@ struct ContentView: View {
     @UpkeepState private var columnVisibility: NavigationSplitViewVisibility = .all
     @UpkeepState private var sidebarCollapsedForInspector = false
     @UpkeepState private var showingOperations = false
+    @UpkeepState private var migrationApp: InstalledApp?
 
     var body: some View {
         GeometryReader { geometry in
@@ -70,6 +71,10 @@ struct ContentView: View {
                 OperationsToolbarLabel(runningCount: store.updateExecutionState.activities.count)
             }
             .help(operationsHelp)
+        }
+        // A verified replacement can disappear from the filtered list and close its inspector.
+        .sheet(item: $migrationApp) { app in
+            AppleSiliconMigrationView(app: app).environment(\.upkeepStoreReference, store)
         }
         .sheet(isPresented: $showingOperations) {
             OperationCentreView(execution: store.updateExecutionState).environment(\.upkeepStoreReference, store)
@@ -153,15 +158,10 @@ struct ContentView: View {
     @ViewBuilder private var destinationDetail: some View {
         switch store.selection {
         case .updates: UpdatesView()
-        case .allApps: AllAppsView(
-            apps: store.filteredApps,
-            title: "All Apps",
-            systemImage: SidebarDestination.allApps.headerSystemImage
-        )
         case .adoptable: AdoptableView()
         case .homebrewPackages: HomebrewView()
         case .macOSUpdates: MacOSUpdatesView()
-        case .cveChecker: CVECheckerView(packages: store.developerPackages, apps: store.apps, homebrew: store.homebrewPackages, state: store.cveScanState, makeClient: store.makeCVEClient,
+        case .cveChecker: CVECheckerView(state: store.cveScanState, makeClient: store.makeCVEClient,
             reviewUpdates: {
                 store.navigation.searchText = ""
                 store.navigation.selection = .updates
@@ -172,13 +172,9 @@ struct ContentView: View {
         case .duplicates: DuplicatesView()
         case .developerPackages: DeveloperPackagesView()
         case .localModels: LocalModelsView()
-        case .appStore, .testFlight, .setapp, .microsoftAutoUpdate, .steam, .otherUpdaters,
+        case .allApps, .appStore, .testFlight, .setapp, .microsoftAutoUpdate, .steam, .otherUpdaters,
              .sparkle, .homebrewApps, .github, .noSource:
-            AllAppsView(
-                apps: store.applications(for: store.selection).filter { store.searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(store.searchText) },
-                title: store.selection.rawValue,
-                systemImage: store.selection.headerSystemImage
-            )
+            AllAppsView(destination: store.selection)
         }
     }
 
@@ -208,7 +204,7 @@ struct ContentView: View {
     @ViewBuilder private var inspectorContent: some View {
         if isSearching {
             if let app = store.selectedApp {
-                AppDetailView(app: app)
+                AppDetailView(app: app) { migrationApp = app }
             } else if let inspector = store.updateInspectorSelection {
                 updateInspector(inspector)
             }
@@ -222,7 +218,7 @@ struct ContentView: View {
                 LocalModelDetail(model: selectedLocalModel)
             default:
                 if let app = store.selectedApp {
-                    AppDetailView(app: app)
+                    AppDetailView(app: app) { migrationApp = app }
                 } else if let inspector = store.updateInspectorSelection {
                     updateInspector(inspector)
                 }

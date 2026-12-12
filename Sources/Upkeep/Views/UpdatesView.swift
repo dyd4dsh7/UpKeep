@@ -13,13 +13,28 @@ private struct UpdateListSnapshot {
             && developerPackages.isEmpty && models.isEmpty
     }
 
-    var identity: String {
-        let appIDs = applications.map { "app:\($0.app.id)" }
-        let packageIDs = homebrewPackages.map { "homebrew:\($0.id)" }
-        let systemIDs = macOSUpdates.map { "macos:\($0.id)" }
-        let developerIDs = developerPackages.map { "developer:\($0.id)" }
-        let modelIDs = models.map { "model:\($0.id)" }
-        return (appIDs + packageIDs + systemIDs + developerIDs + modelIDs).joined(separator: "|")
+    struct Identity: Equatable {
+        let selectable: [String]
+        let system: [String]
+    }
+    let identity: Identity
+
+    init(applications: [AvailableUpdate], homebrewPackages: [HomebrewPackage], macOSUpdates: [MacOSUpdate],
+         developerPackages: [DeveloperPackage], models: [LocalLLMModel]) {
+        self.applications = applications
+        self.homebrewPackages = homebrewPackages
+        self.macOSUpdates = macOSUpdates
+        self.developerPackages = developerPackages
+        self.models = models
+
+        // Keyboard navigation skips system rows, which open Software Update.
+        var ids = [String]()
+        ids.reserveCapacity(applications.count + homebrewPackages.count + developerPackages.count + models.count)
+        for update in applications { ids.append("app:\(update.app.id)") }
+        for package in homebrewPackages { ids.append(UpdateInspectorSelection.homebrew(package.id).listID) }
+        for package in developerPackages { ids.append(UpdateInspectorSelection.developer(package.id).listID) }
+        for model in models { ids.append(UpdateInspectorSelection.model(model.id).listID) }
+        identity = Identity(selectable: ids, system: macOSUpdates.map(\.id))
     }
 }
 
@@ -27,12 +42,16 @@ struct UpdatesView: View {
     @UpkeepStoreReference private var store
     @EnvironmentObject private var viewState: UpdateViewState
     @FocusState private var updatesFocused: Bool
+    private struct Options: Equatable {
+        let filter: UpdateListFilter
+        let sort: UpdateSortOrder
+        let ascending: Bool
+    }
+    @UpkeepState private var projection = ProjectionCache<UpdateListSnapshot, ListProjectionKey<Options>>()
 
     var body: some View {
         let snapshot = listSnapshot
-        // Resolved once per body; rows compare against it instead of each
-        // re-deriving the sorted application list.
-        let selectedID = selectedItemID(in: snapshot)
+        let selectedID = inspectorID.flatMap { snapshot.identity.selectable.contains($0) ? $0 : nil }
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager measurement keeps selection from correcting estimated
@@ -65,9 +84,16 @@ struct UpdatesView: View {
                 handleReturn(press, snapshot: snapshot, selectedID: selectedID, proxy: proxy)
             }
             .onKeyPress(.escape) {
-                guard selectedID != nil else { return .ignored }
-                selectedUpdateItemID.wrappedValue = nil
+                guard inspectorID != nil else { return .ignored }
+                store.clearInspectorSelection()
                 return .handled
+            }
+        }
+        .onChange(of: viewState.filter) { _, _ in
+            // A source change can hide the row whose primary action is still
+            // visible in the inspector. Keep it open if it remains in the list.
+            if let inspectorID, !snapshot.identity.selectable.contains(inspectorID) {
+                store.clearInspectorSelection()
             }
         }
         .upkeepAnimated(for: snapshot.identity)
@@ -80,10 +106,14 @@ struct UpdatesView: View {
 
     private var queueToolbar: some View {
         HStack(spacing: 10) {
-            Text("Updates by source")
-                .font(.title3.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 12)
+            ViewThatFits(in: .horizontal) {
+                Text("Updates by source")
+                Text("Sources")
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .font(.title3.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
             updateFilterMenu
             updateSortMenu
         }
@@ -100,7 +130,7 @@ struct UpdatesView: View {
                 }
             }
             updateSection("macOS", items: snapshot.macOSUpdates) { update in
-                MacOSUpdateCard(update: update).padding(.horizontal, 8)
+                MacOSUpdateRow(update: update).padding(.horizontal, 8)
             }
             updateSection("Developer Packages", items: snapshot.developerPackages) { package in
                 selectionRow(id: UpdateInspectorSelection.developer(package.id).listID, selectedID: selectedID) {
@@ -157,13 +187,13 @@ struct UpdatesView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                selectedUpdateItemID.wrappedValue = id
+                selectItem(id)
                 updatesFocused = true
             }
             .accessibilityElement(children: .contain)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityAction {
-                selectedUpdateItemID.wrappedValue = id
+                selectItem(id)
                 updatesFocused = true
             }
             .id(id)
@@ -171,30 +201,20 @@ struct UpdatesView: View {
 
     private func moveSelection(_ direction: MoveCommandDirection, snapshot: UpdateListSnapshot, selectedID: String?, proxy: ScrollViewProxy) {
         guard direction == .up || direction == .down else { return }
-        let ids = snapshot.applications.map { "app:\($0.app.id)" }
-            + snapshot.homebrewPackages.map { UpdateInspectorSelection.homebrew($0.id).listID }
-            + snapshot.developerPackages.map { UpdateInspectorSelection.developer($0.id).listID }
-            + snapshot.models.map { UpdateInspectorSelection.model($0.id).listID }
+        let ids = snapshot.identity.selectable
         guard !ids.isEmpty else { return }
         let current = selectedID.flatMap { ids.firstIndex(of: $0) }
         let next = current.map { min(max(0, $0 + (direction == .down ? 1 : -1)), ids.count - 1) }
             ?? (direction == .down ? 0 : ids.count - 1)
-        selectedUpdateItemID.wrappedValue = ids[next]
+        selectItem(ids[next])
         proxy.scrollTo(ids[next])
-    }
-
-    private func keyboardRowIDs(_ snapshot: UpdateListSnapshot) -> [String] {
-        snapshot.applications.map { "app:\($0.app.id)" }
-            + snapshot.homebrewPackages.map { UpdateInspectorSelection.homebrew($0.id).listID }
-            + snapshot.developerPackages.map { UpdateInspectorSelection.developer($0.id).listID }
-            + snapshot.models.map { UpdateInspectorSelection.model($0.id).listID }
     }
 
     private func handleReturn(_ press: KeyPress, snapshot: UpdateListSnapshot, selectedID: String?,
                               proxy: ScrollViewProxy) -> KeyPress.Result {
         guard let selectedID else {
-            guard let first = keyboardRowIDs(snapshot).first else { return .ignored }
-            selectedUpdateItemID.wrappedValue = first
+            guard let first = snapshot.identity.selectable.first else { return .ignored }
+            selectItem(first)
             proxy.scrollTo(first)
             return .handled
         }
@@ -282,83 +302,73 @@ struct UpdatesView: View {
         }
     }
 
-    /// The selected row's list ID, resolved against an already built snapshot.
-    private func selectedItemID(in snapshot: UpdateListSnapshot) -> String? {
-        if let selected = store.selectedApp,
-           snapshot.applications.contains(where: { $0.app.id == selected.id }) {
-            return "app:\(selected.id)"
-        }
+    private var inspectorID: String? {
+        if let selected = store.selectedApp { return "app:\(selected.id)" }
         return store.updateInspectorSelection?.listID
     }
 
-    private var selectedUpdateItemID: Binding<String?> {
-        Binding(
-            get: { selectedItemID(in: listSnapshot) },
-            set: { identifier in
-                guard let identifier else {
-                    store.selectedApp = nil
-                    store.updateInspectorSelection = nil
-                    return
-                }
-                if identifier.hasPrefix("app:") {
-                    let id = String(identifier.dropFirst(4))
-                    store.selectedApp = appUpdates.first { $0.app.id == id }?.app
-                    store.updateInspectorSelection = nil
-                } else if identifier.hasPrefix("homebrew:") {
-                    let id = String(identifier.dropFirst("homebrew:".count))
-                    store.selectedApp = nil
-                    store.selectedPackageID = id
-                    store.updateInspectorSelection = .homebrew(id)
-                } else if identifier.hasPrefix("developer:") {
-                    let id = String(identifier.dropFirst("developer:".count))
-                    store.selectedApp = nil
-                    store.selectedDeveloperPackageID = id
-                    store.updateInspectorSelection = .developer(id)
-                    if let package = store.developerPackages.first(where: { $0.id == id }) {
-                        store.selectedDeveloperVersion = package.latestVersion
-                        Task { await store.loadAvailableVersions(for: package) }
-                    }
-                } else if identifier.hasPrefix("model:") {
-                    let id = String(identifier.dropFirst("model:".count))
-                    store.selectedApp = nil
-                    store.selectedLocalModelID = id
-                    store.updateInspectorSelection = .model(id)
-                }
+    private func selectItem(_ identifier: String) {
+        if identifier.hasPrefix("app:") {
+            let id = String(identifier.dropFirst(4))
+            store.selectedApp = store.library.update(for: id)?.app
+            store.updateInspectorSelection = nil
+        } else if identifier.hasPrefix("homebrew:") {
+            let id = String(identifier.dropFirst("homebrew:".count))
+            store.selectedApp = nil
+            store.selectedPackageID = id
+            store.updateInspectorSelection = .homebrew(id)
+        } else if identifier.hasPrefix("developer:") {
+            let id = String(identifier.dropFirst("developer:".count))
+            store.selectedApp = nil
+            store.selectedDeveloperPackageID = id
+            store.updateInspectorSelection = .developer(id)
+            if let package = store.developerPackage(forID: id) {
+                store.selectedDeveloperVersion = package.latestVersion
+                Task { await store.loadAvailableVersions(for: package) }
             }
-        )
+        } else if identifier.hasPrefix("model:") {
+            let id = String(identifier.dropFirst("model:".count))
+            store.selectedApp = nil
+            store.selectedLocalModelID = id
+            store.updateInspectorSelection = .model(id)
+        }
     }
 
     private var appUpdates: [AvailableUpdate] {
         guard viewState.filter == .all || viewState.filter == .applications else { return [] }
         let updates = store.filteredUpdates
         guard viewState.sortOrder == .recommended else { return updates.sorted { compareUpdates($0, $1) } }
-        // Decorate-sort-undecorate: the risk group is derived once per update
-        // instead of twice per comparison.
-        return updates
-            .map { (update: $0, risk: BatchUpdateItem.application($0).riskGroup.rawValue) }
-            .sorted { left, right in
-                if left.risk != right.risk { return left.risk < right.risk }
-                return left.update.app.name.localizedStandardCompare(right.update.app.name) == .orderedAscending
-            }
-            .map(\.update)
+        // Sort small keys, computing each risk group only once.
+        var keys = updates.indices.map { (index: $0, risk: BatchUpdateItem.application(updates[$0]).riskGroup.rawValue) }
+        keys.sort { left, right in
+            if left.risk != right.risk { return left.risk < right.risk }
+            return updates[left.index].app.name.localizedStandardCompare(updates[right.index].app.name) == .orderedAscending
+        }
+        return keys.map { updates[$0.index] }
     }
 
     private var listSnapshot: UpdateListSnapshot {
-        UpdateListSnapshot(
-            applications: appUpdates,
-            homebrewPackages: filteredPackages,
-            macOSUpdates: systemUpdates,
-            developerPackages: filteredDeveloperPackages,
-            models: filteredModels
-        )
+        // The same inventory and expiry inputs as the store's visible update plan.
+        let options = Options(filter: viewState.filter, sort: viewState.sortOrder, ascending: viewState.sortAscending)
+        let key = ListProjectionKey(generation: store.library.primaryUpdateGeneration,
+            relatedGeneration: store.library.appGeneration, exclusions: store.settings.exclusionCacheRevision,
+            query: store.searchText, filter: options)
+        return projection.values(for: key, expiresAt: store.settings.nextExclusionExpiration) {
+            UpdateListSnapshot(
+                applications: appUpdates,
+                homebrewPackages: filteredPackages,
+                macOSUpdates: systemUpdates,
+                developerPackages: filteredDeveloperPackages,
+                models: filteredModels
+            )
+        }
     }
 
     private var filteredPackages: [HomebrewPackage] {
         guard viewState.filter == .all || viewState.filter == .homebrew else { return [] }
-        let packages = viewState.filter == .all ? store.updatePlan.unrepresentedHomebrewUpdates : store.homebrewPackages
+        let packages = viewState.filter == .all ? store.updatePlan.unrepresentedHomebrewUpdates : store.updatePlan.homebrewUpdates
         return packages.filter {
-            $0.isOutdated && !store.isExcluded($0)
-                && (store.searchText.isEmpty || $0.displayName.localizedCaseInsensitiveContains(store.searchText))
+            store.searchText.isEmpty || $0.displayName.localizedCaseInsensitiveContains(store.searchText)
         }.sorted { comparePackage($0.displayName, $0.installedVersion, $0.currentVersion, "Homebrew", $1.displayName, $1.installedVersion, $1.currentVersion, "Homebrew") }
     }
 
@@ -370,7 +380,7 @@ struct UpdatesView: View {
 
     private var filteredDeveloperPackages: [DeveloperPackage] {
         guard viewState.filter == .all || viewState.filter == .developer else { return [] }
-        return store.developerPackages.filter { $0.isOutdated && !store.isExcluded($0) && (store.searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(store.searchText)) }
+        return store.visibleDeveloperUpdates.filter { store.searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(store.searchText) }
             .sorted { comparePackage($0.name, $0.currentVersion, $0.latestVersion, $0.manager.rawValue, $1.name, $1.currentVersion, $1.latestVersion, $1.manager.rawValue) }
     }
 
@@ -381,12 +391,6 @@ struct UpdatesView: View {
     }
 
     private func compareUpdates(_ left: AvailableUpdate, _ right: AvailableUpdate) -> Bool {
-        if viewState.sortOrder == .recommended {
-            let leftRisk = BatchUpdateItem.application(left).riskGroup.rawValue
-            let rightRisk = BatchUpdateItem.application(right).riskGroup.rawValue
-            if leftRisk != rightRisk { return leftRisk < rightRisk }
-            return left.app.name.localizedStandardCompare(right.app.name) == .orderedAscending
-        }
         if viewState.sortOrder == .installDate || viewState.sortOrder == .recentlyUpdated {
             let leftDate = viewState.sortOrder == .installDate ? left.app.installedAt : left.app.modifiedAt
             let rightDate = viewState.sortOrder == .installDate ? right.app.installedAt : right.app.modifiedAt
@@ -479,47 +483,18 @@ private struct DeveloperUpdateCard: View {
     }
 }
 
-private struct MacOSUpdateCard: View {
-    @UpkeepStoreReference private var store
-    let update: MacOSUpdate
-    var body: some View {
-        StandardItemRow {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12).fill(Color.blue.opacity(0.12))
-                Image(systemName: "apple.logo").font(.title2).foregroundStyle(.blue)
-            }.frame(width: 36, height: 36)
-        } content: {
-            ItemIdentityView(
-                title: update.title,
-                detail: "macOS" + (update.requiresRestart ? " · Restart required" : ""),
-                prereleaseChannel: update.prereleaseChannel
-            )
-        } accessories: {
-            Button { Task { await store.prepareMacOSUpdate(update) } } label: {
-                WorkingActionLabel(
-                    isWorking: store.isWorking(.macOSUpdate(update.id)),
-                    idleTitle: "Open Software Update",
-                    workingTitle: "Opening…"
-                )
-            }
-                .listRowPrimaryAction()
-                .disabled(store.isWorking(.macOSUpdate(update.id)))
-        }
-    }
-}
-
 struct UpdateCard: View {
     @UpkeepStoreReference private var store
     let update: AvailableUpdate
 
     var body: some View {
         StandardItemRow(isSelected: store.selectedApp?.id == update.app.id) {
-            AppIcon(url: update.app.url, size: 36)
+            AppIcon(app: update.app, size: 36)
         } content: {
             ItemIdentityView(
                 title: update.app.name,
                 detail: appUpdateDetail,
-                isRunning: store.isRunning(update.app),
+                isRunning: store.isRunningForDisplay(update.app),
                 prereleaseChannel: update.prereleaseChannel,
                 prereleaseIsInstalled: update.prereleaseIsInstalled,
                 showsIntelWarning: update.app.needsAppleSiliconMigration,

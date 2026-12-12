@@ -6,13 +6,18 @@ extension UpkeepStore {
         guard !isWorking(operation) else { return false }
         switch operation {
         case let .applicationUpdate(id):
-            return updates.contains { $0.id == id && ($0.canInstallDirectly || $0.homebrewToken != nil) && !isExcluded($0) }
+            guard let update = library.update(for: id) else { return false }
+            return (update.canInstallDirectly || update.homebrewToken != nil) && !isExcluded(update)
         case let .homebrewPackage(id):
-            return homebrewPackages.contains { $0.id == id && $0.isOutdated && !isExcluded($0) }
-        case let .homebrewAdoption(id): return adoptableApps.contains { $0.id == id }
+            guard let package = homebrewPackage(forID: id) else { return false }
+            return package.isOutdated && !isExcluded(package)
+        case let .homebrewAdoption(id): return adoptableApp(forID: id) != nil
         case let .developerPackage(id):
-            return developerPackages.contains { $0.id == id && $0.isOutdated && $0.canUpdateAutomatically && !isExcluded($0) }
-        case let .localModel(id): return localModels.contains { $0.id == id && $0.isOutdated && !isExcluded($0) }
+            guard let package = developerPackage(forID: id) else { return false }
+            return package.isOutdated && package.canUpdateAutomatically && !isExcluded(package)
+        case let .localModel(id):
+            guard let model = localModel(forID: id) else { return false }
+            return model.isOutdated && !isExcluded(model)
         default: return false
         }
     }
@@ -21,25 +26,25 @@ extension UpkeepStore {
         guard canRetryOperation(operation) else { return }
         switch operation {
         case let .applicationUpdate(id):
-            if let update = updates.first(where: { $0.id == id }) { await performUpdate(update) }
+            if let update = library.update(for: id) { await performUpdate(update) }
         case let .homebrewPackage(id):
-            if let package = homebrewPackages.first(where: { $0.id == id }) { await updatePackage(package) }
+            if let package = homebrewPackage(forID: id) { await updatePackage(package) }
         case let .homebrewAdoption(id):
-            if let item = adoptableApps.first(where: { $0.id == id }) { await adopt(item) }
+            if let item = adoptableApp(forID: id) { await adopt(item) }
         case let .developerPackage(id):
-            if let package = developerPackages.first(where: { $0.id == id }) { await updateDeveloperPackage(package) }
+            if let package = developerPackage(forID: id) { await updateDeveloperPackage(package) }
         case let .localModel(id):
-            if let model = localModels.first(where: { $0.id == id }) { await updateLocalModel(model) }
+            if let model = localModel(forID: id) { await updateLocalModel(model) }
         default: break
         }
     }
 
     func canCheckOperation(_ operation: OperationID) -> Bool {
         switch operation {
-        case let .applicationUpdate(id), let .homebrewAdoption(id): apps.contains { $0.id == id }
-        case let .homebrewPackage(id): homebrewPackages.contains { $0.id == id }
-        case let .developerPackage(id): developerPackages.contains { $0.id == id }
-        case let .localModel(id): localModels.contains { $0.id == id }
+        case let .applicationUpdate(id), let .homebrewAdoption(id): app(forID: id) != nil
+        case let .homebrewPackage(id): homebrewPackage(forID: id) != nil
+        case let .developerPackage(id): developerPackage(forID: id) != nil
+        case let .localModel(id): localModel(forID: id) != nil
         default: false
         }
     }
@@ -48,15 +53,15 @@ extension UpkeepStore {
         guard !isWorking(operation) else { return }
         switch operation {
         case let .applicationUpdate(id), let .homebrewAdoption(id):
-            if let app = apps.first(where: { $0.id == id }) { await refresh(app) }
+            if let app = app(forID: id) { await refresh(app) }
         case let .homebrewPackage(id):
-            if let package = homebrewPackages.first(where: { $0.id == id }) { await refresh(package) }
+            if let package = homebrewPackage(forID: id) { await refresh(package) }
         case let .developerPackage(id):
-            if let package = developerPackages.first(where: { $0.id == id }) {
+            if let package = developerPackage(forID: id) {
                 await scanDeveloperPackages(manager: package.manager)
             }
         case let .localModel(id):
-            if let model = localModels.first(where: { $0.id == id }) { _ = await scanLocalModels(runtime: model.runtime) }
+            if let model = localModel(forID: id) { _ = await scanLocalModels(runtime: model.runtime) }
         default: break
         }
     }

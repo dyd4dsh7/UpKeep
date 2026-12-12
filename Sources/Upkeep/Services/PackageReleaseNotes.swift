@@ -65,12 +65,16 @@ struct PackageReleaseNotesRequest: Hashable, Sendable {
     }
 }
 
+private let repositoryPattern = try? NSRegularExpression(
+    pattern: #"(?:github\.com[:/]|^github:)([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?(?:[/#?]|$)"#,
+    options: [.caseInsensitive]
+)
+
 /// "git+https://github.com/owner/repo.git", "github:owner/repo" and
 /// "https://github.com/owner/repo/tree/main/packages/x" all name owner/repo.
 func githubRepository(fromURL value: String) -> String? {
     let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    let pattern = #"(?:github\.com[:/]|^github:)([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?(?:[/#?]|$)"#
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+    guard let regex = repositoryPattern,
           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
           let owner = Range(match.range(at: 1), in: text), let repo = Range(match.range(at: 2), in: text)
     else { return nil }
@@ -86,8 +90,9 @@ protocol PackageReleaseNotesProviding: Sendable {
 actor PackageReleaseNotesClient: PackageReleaseNotesProviding {
     typealias Fetch = @Sendable (URL) async -> Data?
     private let fetch: Fetch
-    private var repositories: [PackageReleaseNotesRequest.Source: String?] = [:]
+    private var repositories: [PackageReleaseNotesRequest.Source: String] = [:]
     private var tags: [String: [String]] = [:]
+    private var resetAt = ContinuousClock.now + .seconds(1_800)
 
     struct Release: Decodable, Sendable {
         let tagName: String
@@ -106,24 +111,43 @@ actor PackageReleaseNotesClient: PackageReleaseNotesProviding {
     }
 
     func releaseNotes(for request: PackageReleaseNotesRequest) async -> PackageReleaseNotes? {
-        guard let repository = await repository(for: request.source) else { return nil }
-        // Tag names are small; full release lists can be many megabytes of
-        // download links, so only the matching release is fetched.
+        guard !Task.isCancelled else { return nil }
+        // Long-running menu bar sessions should pick up new tags and release
+        // old registry lookups without retaining every package ever selected.
+        if .now >= resetAt || tags.count >= 128 || repositories.count >= 128 {
+            repositories.removeAll()
+            tags.removeAll()
+            resetAt = .now + .seconds(1_800)
+        }
+        guard let repository = await repository(for: request.source), !Task.isCancelled else { return nil }
         let names = await tagNames(in: repository)
-        var tags = names.first(where: { Self.tag($0, matches: request.version) }).map { [$0] } ?? []
-        tags += Self.candidateTags(for: request.version, from: names).filter { !tags.contains($0) }
-        for tag in tags.prefix(5) {
+        guard !Task.isCancelled else { return nil }
+
+        func fetchRelease(_ tag: String) async -> Release? {
             guard let encoded = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
                   let url = URL(string: "https://api.github.com/repos/\(repository)/releases/tags/\(encoded)"),
-                  let data = await fetch(url),
+                  let data = await fetch(url), !Task.isCancelled,
                   let release = try? JSONDecoder().decode(Release.self, from: data),
-                  release.draft != true else { continue }
-            guard let body = release.body?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty else { return nil }
-            return PackageReleaseNotes(version: request.version,
-                                       notes: ReleaseNotesHTML.markdown(fromMarkdownWithHTML: body),
-                                       url: release.htmlUrl.flatMap(URL.init(string:)))
+                  release.draft != true else { return nil }
+            return release
         }
-        return nil
+
+        // Infer prefixes only if the matching recent tag has no published release.
+        let exact = names.first { Self.tag($0, matches: request.version) }
+        var release: Release?
+        if let exact { release = await fetchRelease(exact) }
+        if release == nil, !Task.isCancelled {
+            for tag in Self.candidateTags(for: request.version, from: names) where tag != exact {
+                guard !Task.isCancelled else { return nil }
+                release = await fetchRelease(tag)
+                if release != nil { break }
+            }
+        }
+        guard let release, let body = release.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !body.isEmpty, !Task.isCancelled else { return nil }
+        return PackageReleaseNotes(version: request.version,
+                                   notes: ReleaseNotesHTML.markdown(fromMarkdownWithHTML: body),
+                                   url: release.htmlUrl.flatMap(URL.init(string:)))
     }
 
     private func tagNames(in repository: String) async -> [String] {
@@ -169,7 +193,7 @@ actor PackageReleaseNotesClient: PackageReleaseNotesProviding {
     private func repository(for source: PackageReleaseNotesRequest.Source) async -> String? {
         if let cached = repositories[source] { return cached }
         let resolved = await resolve(source)
-        repositories[source] = resolved
+        if let resolved { repositories[source] = resolved }
         return resolved
     }
 

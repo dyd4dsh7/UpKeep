@@ -136,37 +136,30 @@ func scanPixiGlobal(_ path: String) async -> ManagerScanResult {
     let rows = parsePixiGlobalList(list.data).flatMap { environment in
         environment.dependencies.map { (environment: environment, dependency: $0) }
     }
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for row in rows {
-            group.addTask {
-                let settings = manifest[row.environment.name] ?? .init()
-                let spec = settings.specs[row.dependency.name] ?? "*"
-                var latest = row.dependency.version
-                var failed = false
-                // A pinned spec cannot move, so only unconstrained dependencies are compared.
-                if spec == "*" {
-                    let channels = settings.channels.isEmpty ? ["conda-forge"] : settings.channels
-                    let search = await captureDeveloperStandardOutput(executable,
-                        ["search", row.dependency.name, "--json", "--platform", pixiPlatform]
-                            + channels.flatMap { ["--channel", $0] })
-                    if search.status == 0, let found = parsePixiSearchLatest(search.data, platform: pixiPlatform) {
-                        latest = found
-                    } else {
-                        failed = true
-                    }
-                }
-                return (DeveloperPackage(
-                    name: row.dependency.name, currentVersion: row.dependency.version, latestVersion: latest,
-                    manager: .pixi, executablePath: path,
-                    registryIdentifier: "\(row.environment.name)/\(row.dependency.name)",
-                    installationContext: row.environment.name == row.dependency.name ? nil : "pixi environment \(row.environment.name)",
-                    canUpdateAutomatically: spec == "*"
-                ), failed)
+    let values = await scanConcurrently(rows) { row in
+        let settings = manifest[row.environment.name] ?? .init()
+        let spec = settings.specs[row.dependency.name] ?? "*"
+        var latest = row.dependency.version
+        var failed = false
+        // A pinned spec cannot move, so only unconstrained dependencies are compared.
+        if spec == "*" {
+            let channels = settings.channels.isEmpty ? ["conda-forge"] : settings.channels
+            let search = await captureDeveloperStandardOutput(executable,
+                ["search", row.dependency.name, "--json", "--platform", pixiPlatform]
+                    + channels.flatMap { ["--channel", $0] })
+            if search.status == 0, let found = parsePixiSearchLatest(search.data, platform: pixiPlatform) {
+                latest = found
+            } else {
+                failed = true
             }
         }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+        return (DeveloperPackage(
+            name: row.dependency.name, currentVersion: row.dependency.version, latestVersion: latest,
+            manager: .pixi, executablePath: path,
+            registryIdentifier: "\(row.environment.name)/\(row.dependency.name)",
+            installationContext: row.environment.name == row.dependency.name ? nil : "pixi environment \(row.environment.name)",
+            canUpdateAutomatically: spec == "*"
+        ), failed)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(manager: .pixi, packages: values.map(\.0),
@@ -212,30 +205,23 @@ func scanKrewPlugins(_ path: String) async -> ManagerScanResult {
     let files = ((try? FileManager.default.contentsOfDirectory(at: receiptsURL, includingPropertiesForKeys: nil)) ?? [])
         .filter { $0.pathExtension == "yaml" }
     let receipts = files.compactMap { (try? String(contentsOf: $0, encoding: .utf8)).flatMap(parseKrewManifest) }
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for receipt in receipts {
-            group.addTask {
-                let latest: String?
-                if receipt.index == "default" {
-                    // The public index is what `kubectl krew update` pulls.
-                    let url = URL(string: "https://raw.githubusercontent.com/kubernetes-sigs/krew-index/master/plugins/\(receipt.name).yaml")
-                    latest = await url.asyncFlatMap { await fetchRegistryData($0) }
-                        .flatMap { String(data: $0, encoding: .utf8) }.flatMap(parseKrewManifest)?.version
-                } else {
-                    let local = root.appendingPathComponent("index/\(receipt.index)/plugins/\(receipt.name).yaml")
-                    latest = (try? String(contentsOf: local, encoding: .utf8)).flatMap(parseKrewManifest)?.version
-                }
-                let identifier = receipt.index == "default" ? receipt.name : "\(receipt.index)/\(receipt.name)"
-                return (DeveloperPackage(
-                    name: receipt.name, currentVersion: receipt.version, latestVersion: latest ?? receipt.version,
-                    manager: .krew, executablePath: path, registryIdentifier: identifier,
-                    installationContext: receipt.index == "default" ? nil : "Index \(receipt.index)"
-                ), latest == nil)
-            }
+    let values = await scanConcurrently(receipts) { receipt in
+        let latest: String?
+        if receipt.index == "default" {
+            // The public index is what `kubectl krew update` pulls.
+            let url = URL(string: "https://raw.githubusercontent.com/kubernetes-sigs/krew-index/master/plugins/\(receipt.name).yaml")
+            latest = await url.asyncFlatMap { await fetchRegistryData($0) }
+                .flatMap { String(data: $0, encoding: .utf8) }.flatMap(parseKrewManifest)?.version
+        } else {
+            let local = root.appendingPathComponent("index/\(receipt.index)/plugins/\(receipt.name).yaml")
+            latest = (try? String(contentsOf: local, encoding: .utf8)).flatMap(parseKrewManifest)?.version
         }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+        let identifier = receipt.index == "default" ? receipt.name : "\(receipt.index)/\(receipt.name)"
+        return (DeveloperPackage(
+            name: receipt.name, currentVersion: receipt.version, latestVersion: latest ?? receipt.version,
+            manager: .krew, executablePath: path, registryIdentifier: identifier,
+            installationContext: receipt.index == "default" ? nil : "Index \(receipt.index)"
+        ), latest == nil)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(manager: .krew, packages: values.map(\.0),
@@ -392,18 +378,11 @@ func scanDartGlobalPackages(_ path: String) async -> ManagerScanResult {
     guard list.status == 0 else {
         return ManagerScanResult(manager: .dart, packages: [], warning: additionalManagerWarning(.dart, "global inventory", list))
     }
-    let values = await withTaskGroup(of: (DeveloperPackage, Bool).self) { group in
-        for (name, version) in parseDartGlobalList(String(decoding: list.data, as: UTF8.self)) {
-            group.addTask {
-                let versions = await pubDevVersions(name)
-                let latest = versions.first { !VersionComparator.isPrerelease($0) } ?? versions.first
-                return (DeveloperPackage(name: name, currentVersion: version, latestVersion: latest ?? version,
-                    manager: .dart, executablePath: path, registryIdentifier: name), versions.isEmpty)
-            }
-        }
-        var output: [(DeveloperPackage, Bool)] = []
-        for await value in group { output.append(value) }
-        return output
+    let values = await scanConcurrently(parseDartGlobalList(String(decoding: list.data, as: UTF8.self))) { name, version in
+        let versions = await pubDevVersions(name)
+        let latest = versions.first { !VersionComparator.isPrerelease($0) } ?? versions.first
+        return (DeveloperPackage(name: name, currentVersion: version, latestVersion: latest ?? version,
+            manager: .dart, executablePath: path, registryIdentifier: name), versions.isEmpty)
     }
     let failures = values.count { $0.1 }
     return ManagerScanResult(manager: .dart, packages: values.map(\.0),

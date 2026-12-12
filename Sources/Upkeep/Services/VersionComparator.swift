@@ -34,6 +34,12 @@ enum VersionComparator {
         compare(candidate, installed) == .orderedDescending
     }
 
+    // Most installed releases contain only ASCII digits and dots. Leave all
+    // qualifiers, non-ASCII numbers and build metadata to the general parser.
+    private static func isDottedNumber(_ value: String) -> Bool {
+        value.utf8.allSatisfy { $0 == 46 || (48...57).contains($0) }
+    }
+
     static func isPrerelease(_ version: String) -> Bool {
         prereleaseChannel(for: version) != nil
     }
@@ -42,6 +48,7 @@ enum VersionComparator {
     /// ("tmux 3.5a", "jpeg 9b"), so a single letter after the last number,
     /// optionally followed by a revision ("_1"), never marks a prerelease there.
     static func isHomebrewPrerelease(_ version: String) -> Bool {
+        if isDottedNumber(version) { return false }
         let release = String(version.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)[0])
         let base = release.replacingOccurrences(of: #"(?<=\d)[A-Za-z](?=(_\d+)?$)"#, with: "",
                                                 options: .regularExpression)
@@ -49,6 +56,7 @@ enum VersionComparator {
     }
 
     static func prereleaseChannel(for version: String) -> PrereleaseChannel? {
+        if isDottedNumber(version) { return nil }
         // Homebrew casks append build metadata after a comma (often a hash).
         // Only the release part describes stability.
         let release = version.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)[0]
@@ -88,7 +96,8 @@ enum VersionComparator {
     }
 
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        compareParsed(parsedVersion(lhs), parsedVersion(rhs))
+        if lhs == rhs { return .orderedSame }
+        return compareParsed(parsedVersion(lhs), parsedVersion(rhs))
     }
 
     private static func compareParsed(_ lhs: ParsedVersion?, _ rhs: ParsedVersion?) -> ComparisonResult {
@@ -166,6 +175,14 @@ enum VersionComparator {
         }
 
         init?(_ rawValue: String) {
+            if isDottedNumber(rawValue) {
+                let numbers = rawValue.split(separator: ".").map { NumericIdentifier(String($0)) }
+                guard !numbers.isEmpty else { return nil }
+                core = numbers
+                postRelease = []
+                prerelease = nil
+                return
+            }
             var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !value.isEmpty else { return nil }
 

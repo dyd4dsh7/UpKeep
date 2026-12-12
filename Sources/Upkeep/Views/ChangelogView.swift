@@ -2,23 +2,16 @@ import SwiftUI
 
 struct ChangelogView: View {
     @UpkeepState private var searchText = ""
-    @UpkeepState private var expandedVersions = Set(UpkeepRelease.all.prefix(1).map(\.id))
-
-    private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        let matches = UpkeepRelease.all.compactMap { release -> (release: UpkeepRelease, changes: [String])? in
-            let changes = matchingChanges(release)
-            return changes.isEmpty ? nil : (release, changes)
-        }
-
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = query.isEmpty ? UpkeepRelease.all : UpkeepRelease.all.compactMap { $0.matching(query) }
         VStack(spacing: 0) {
-            HStack {
-                TextField("Search versions or release notes", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                if !query.isEmpty {
-                    Button("Clear Search") { searchText = "" }
-                }
+            HStack(spacing: 12) {
+                SettingsSearchField(prompt: "Search versions, dates or release notes", text: $searchText)
+                Text(matches.count == 1 ? "1 release" : "\(matches.count) releases")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, UpkeepLayout.pageInset)
             .padding(.vertical, 12)
@@ -26,45 +19,48 @@ struct ChangelogView: View {
 
             if matches.isEmpty {
                 WorkspaceEmptyState("No matching releases", systemImage: "list.bullet.rectangle",
-                    description: Text("Try a version number or a word from the release notes."))
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(matches, id: \.release.id) { match in
-                            releaseCard(match.release, changes: match.changes)
-                        }
-                        Link("Earlier releases are in the full changelog on GitHub",
-                             destination: UpkeepRelease.fullChangelogURL)
-                            .font(.callout)
-                            .padding(.top, 4)
-                    }
-                    .padding(UpkeepLayout.pageInset)
-                }
+                    description: Text("Try a version number, date or word from the release notes."))
             }
+            ReleaseList(releases: matches, query: query)
+        }
+    }
+}
+
+private struct ReleaseList: View {
+    let releases: [UpkeepRelease]
+    let query: String
+    @UpkeepState private var expandedVersions = Set(UpkeepRelease.all.prefix(1).map(\.id))
+
+    var body: some View {
+        if !releases.isEmpty {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(releases) { release in
+                        releaseCard(release)
+                    }
+                    Link("Earlier releases are in the full changelog on GitHub",
+                         destination: UpkeepRelease.fullChangelogURL)
+                        .font(.callout)
+                        .padding(.top, 4)
+                }
+                .padding(.horizontal, UpkeepLayout.pageInset)
+                .padding(.vertical, 14)
+            }
+            .id(query)
         }
     }
 
-    private func matchingChanges(_ release: UpkeepRelease) -> [String] {
-        if query.isEmpty || release.version.localizedCaseInsensitiveContains(query)
-            || release.date.localizedCaseInsensitiveContains(query) {
-            return release.changes
-        }
-        return release.changes.filter { $0.localizedCaseInsensitiveContains(query) }
-    }
-
-    private func releaseCard(_ release: UpkeepRelease, changes: [String]) -> some View {
-        Group {
+    private func releaseCard(_ release: UpkeepRelease) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if query.isEmpty {
                 DisclosureGroup(isExpanded: expansion(for: release.id)) {
-                    changeList(changes)
+                    changeList(release.changes)
                 } label: {
                     releaseHeading(release)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    releaseHeading(release)
-                    changeList(changes)
-                }
+                releaseHeading(release)
+                changeList(release.changes)
             }
         }
         .padding(14)
@@ -83,12 +79,31 @@ struct ChangelogView: View {
 
     private func releaseHeading(_ release: UpkeepRelease) -> some View {
         HStack(spacing: 9) {
-            Text(release.version)
+            highlighted(release.version)
                 .font(.headline.monospacedDigit())
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            Text(release.date).font(.caption).foregroundStyle(.secondary)
+            Text(release.changes.count == 1 ? "1 change" : "\(release.changes.count) changes")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            highlighted(release.date)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 112, alignment: .trailing)
         }
+    }
+
+    private func highlighted(_ value: String) -> Text {
+        guard !query.isEmpty else { return Text(verbatim: value) }
+        var text = AttributedString(value)
+        var start = text.startIndex
+        while let range = text[start...].range(of: query, options: .caseInsensitive, locale: .current),
+              range.upperBound > start {
+            text[range].inlinePresentationIntent = .stronglyEmphasized
+            text[range].backgroundColor = Color.accentColor.opacity(0.16)
+            start = range.upperBound
+        }
+        return Text(text)
     }
 
     private func changeList(_ changes: [String]) -> some View {
@@ -100,7 +115,11 @@ struct ChangelogView: View {
                         .font(.system(size: 5))
                         .foregroundStyle(.tint)
                         .accessibilityHidden(true)
-                    Text(changes[index]).font(.callout)
+                    highlighted(changes[index])
+                        .font(.callout)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -113,6 +132,14 @@ private struct UpkeepRelease: Identifiable {
     let version: String
     let date: String
     let changes: [String]
+
+    func matching(_ query: String) -> UpkeepRelease? {
+        if version.localizedCaseInsensitiveContains(query) || date.localizedCaseInsensitiveContains(query) {
+            return self
+        }
+        let matches = changes.filter { $0.localizedCaseInsensitiveContains(query) }
+        return matches.isEmpty ? nil : UpkeepRelease(version: version, date: date, changes: matches)
+    }
 
     /// The app lists releases from 0.24.0; CHANGELOG.md keeps the full history.
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!

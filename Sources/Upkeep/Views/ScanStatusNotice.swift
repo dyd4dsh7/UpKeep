@@ -118,8 +118,13 @@ struct ScanStatusNotice: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button("Retry") { Task { await store.scan() } }
-                .disabled(store.isScanning)
+            Button("Retry") {
+                Task {
+                    if isMacOS { await store.retryMacOS() }
+                    else { await store.scan() }
+                }
+            }
+            .disabled(store.isScanning || (isMacOS && store.isWorking(.macOSSourceScan)))
         }
     }
 }
