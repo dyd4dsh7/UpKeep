@@ -4,6 +4,11 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.5 — 2026-12-15
+
+- When you uninstall an app and choose to remove its data, Upkeep asks macOS to retry any items it couldn’t move to the Trash because of permissions. It skips files that are already gone.
+- If any data remains, Upkeep confirms the app was uninstalled. Choose **Show in Finder** to review the remaining files and folders.
+
 ## 0.27.4 — 2026-12-12
 
 - **Diagnostics** lets you jump straight to the last completed scan, its warnings or its errors. You can search within the scan and remove the scan filter without losing your search.

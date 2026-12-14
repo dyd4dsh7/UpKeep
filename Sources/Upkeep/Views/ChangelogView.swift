@@ -145,6 +145,10 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.5", date: "15 December 2026", changes: [
+            "When you uninstall an app and choose to remove its data, Upkeep asks macOS to retry any items it couldn’t move to the Trash because of permissions. It skips files that are already gone.",
+            "If any data remains, Upkeep confirms the app was uninstalled. Choose Show in Finder to review the remaining files and folders."
+        ]),
         UpkeepRelease(version: "0.27.4", date: "12 December 2026", changes: [
             "In Diagnostics, select the last scan, its warnings or its errors. You can search within the results.",
             "Press ⌘F in an Operations command log to find a message, then ⌘G to go to the next match.",
