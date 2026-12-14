@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 protocol AppUninstalling: Sendable {
     /// Moves an application bundle to the Trash so the user can still restore
@@ -18,6 +18,7 @@ struct AppDataTrashResult: Sendable {
 extension AppUninstalling {
     func moveDataToTrash(_ urls: [URL]) async -> AppDataTrashResult {
         var result = AppDataTrashResult()
+        var needsPermission: [URL] = []
         for url in urls {
             do {
                 var trashed: NSURL?
@@ -26,13 +27,52 @@ extension AppUninstalling {
                     result.moved.append(TrashedItem(originalPath: url.path, trashPath: trashed.path))
                 }
             } catch {
+                // Quitting the app or uninstalling its cask can remove a cache
+                // between discovery and cleanup. Inaccessible is not missing.
+                if Self.isMissing(url) { continue }
+                switch error {
+                case CocoaError.fileWriteNoPermission, CocoaError.fileReadNoPermission,
+                     POSIXError.EACCES, POSIXError.EPERM:
+                    needsPermission.append(url)
+                    continue
+                default: break
+                }
                 DiagnosticsStore.shared.record(.warning, category: .command, "App data could not be moved to the Trash", metadata: [
                     "Path": url.path, "Error": error.localizedDescription
                 ])
                 result.failed.append(url)
             }
         }
+        guard !needsPermission.isEmpty else { return result }
+
+        // Give macOS one chance to request access. The workspace reports each
+        // Trash destination even on partial success, so Put Back can restore it.
+        let (destinations, failure) = await Self.recycle(needsPermission)
+        for url in needsPermission {
+            if let destination = destinations[url] {
+                result.moved.append(TrashedItem(originalPath: url.path, trashPath: destination.path))
+            } else if !Self.isMissing(url) {
+                result.failed.append(url)
+                DiagnosticsStore.shared.record(.warning, category: .command, "App data could not be moved to the Trash", metadata: [
+                    "Path": url.path, "Error": failure ?? "No Trash destination returned by macOS."
+                ])
+            }
+        }
         return result
+    }
+
+    private static func isMissing(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENOENT
+    }
+
+    @MainActor
+    private static func recycle(_ urls: [URL]) async -> ([URL: URL], String?) {
+        await withCheckedContinuation { continuation in
+            NSWorkspace.shared.recycle(urls) { destinations, error in
+                continuation.resume(returning: (destinations, error?.localizedDescription))
+            }
+        }
     }
 }
 
@@ -52,7 +92,7 @@ enum AppDataLocator {
 
     static func items(for app: InstalledApp, otherApps: [InstalledApp], library: URL = defaultLibrary) -> [Item] {
         guard let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespaces),
-              bundleID.contains("."), !bundleID.contains("/"),
+              bundleID.contains("."), bundleID != ".", bundleID != "..", !bundleID.contains("/"),
               !bundleID.lowercased().hasPrefix("com.apple.")
         else { return [] }
         let others = otherApps.filter { $0.id != app.id && $0.url != app.url }

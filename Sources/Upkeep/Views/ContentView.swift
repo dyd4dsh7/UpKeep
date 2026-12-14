@@ -116,9 +116,19 @@ struct ContentView: View {
             store.completeCVESoftwareNavigation()
             store.completePendingUpdateReveal()
         }
-        .alert("The operation couldn’t be completed", isPresented: Binding(
-            get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } }
-        )) { Button("OK", role: .cancel) {} } message: { Text(store.errorMessage ?? "Unknown error") }
+        .alert(store.scanState.operationAlert?.title ?? "", isPresented: Binding(
+            get: { store.scanState.operationAlert != nil },
+            set: { if !$0 { store.scanState.operationAlert = nil } }
+        ), presenting: store.scanState.operationAlert) { alert in
+            if case let .appUninstalled(_, remaining) = alert {
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(remaining.map(\.url))
+                }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { alert in
+            Text(alert.message)
+        }
     }
 
     private var operationsHelp: String {

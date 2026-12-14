@@ -2272,10 +2272,9 @@ final class UpkeepStore: ObservableObject {
         if !data.isEmpty {
             let result = await dependencies.appUninstaller.moveDataToTrash(data.map(\.url))
             trashed += result.moved
-            let failed = result.failed
-            if !failed.isEmpty {
-                let locations = AppDataLocator.locationSummary(data.filter { failed.contains($0.url) })
-                errorMessage = "\(app.name) was uninstalled, but some of its data in \(locations) could not be moved to the Trash. macOS protects some app data; you can remove it in Finder."
+            let remaining = data.filter { result.failed.contains($0.url) }
+            if !remaining.isEmpty {
+                scanState.operationAlert = .appUninstalled(name: app.name, remaining: remaining)
             }
         }
         await recordUninstall(name: app.name, version: app.installedVersion, build: app.buildVersion, kind: .app,

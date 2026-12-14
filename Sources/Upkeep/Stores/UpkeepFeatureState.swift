@@ -289,6 +289,26 @@ final class UpkeepNavigationState: ObservableObject {
     @ObservationIgnored var pendingUpdateReveal: PendingUpdateTarget?
 }
 
+enum OperationAlert {
+    case failure(String)
+    case appUninstalled(name: String, remaining: [AppDataLocator.Item])
+
+    var title: String {
+        switch self {
+        case .failure: "The operation couldn’t be completed"
+        case let .appUninstalled(name, _): "\(name) was uninstalled"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case let .failure(message): message
+        case let .appUninstalled(_, remaining):
+            "Some data in \(AppDataLocator.locationSummary(remaining)) couldn’t be moved to the Trash. You can review it in Finder."
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class UpkeepScanState: ObservableObject {
@@ -303,7 +323,11 @@ final class UpkeepScanState: ObservableObject {
     var isScanning = false { willSet { objectWillChange.send() } }
     var lastChecked: Date? { willSet { objectWillChange.send() } }
     var nextScheduledCheck: Date? { willSet { objectWillChange.send() } }
-    var errorMessage: String? { willSet { objectWillChange.send() } }
+    var operationAlert: OperationAlert? { willSet { objectWillChange.send() } }
+    var errorMessage: String? {
+        get { operationAlert?.message }
+        set { operationAlert = newValue.map(OperationAlert.failure) }
+    }
     var scanWarnings: [ScanWarning] = [] { willSet { objectWillChange.send() } }
     var failedAppSources: [String: Set<UpdateSource>] = [:] { willSet { objectWillChange.send() } }
     var completedCheckState: UpdateCheckState? { willSet { objectWillChange.send() } }
