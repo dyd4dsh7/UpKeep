@@ -176,13 +176,23 @@ struct DeveloperPackageClient: Sendable {
                 return !managerResults.isEmpty && managerResults.allSatisfy { $0.warning != nil && $0.packages.isEmpty }
             }),
             failedExecutablePaths: Set(results.compactMap { result in
-                result.warning != nil ? result.executablePath : nil
+                // A failed registry lookup doesn't invalidate the installed gem versions.
+                if result.manager == .rubyGems && !result.packages.isEmpty { return nil }
+                return result.warning != nil ? result.executablePath : nil
             }),
             warningManagers: warningManagers
         )
     }
 
     private func includingPrereleaseUpdates(in packages: [DeveloperPackage]) async -> [DeveloperPackage] {
+        // One manager per report. Reuse its Ruby environment across all version lookups.
+        if let first = packages.first, first.manager == .rubyGems {
+            guard let runtime = await RubyGemRuntime.load(first.executablePath) else { return packages }
+            let enriched = await scanConcurrently(packages) { package in
+                await runtime.checkedPackage(package, includePrereleases: true).package
+            }
+            return enriched.sorted(by: ScanResultReconciliation.developerOrder)
+        }
         let passthroughManagers: Set<DeveloperPackageManager> = [.node, .bun, .deno, .yarn, .dockerImages]
         let passthrough = packages.filter { passthroughManagers.contains($0.manager) }
         let grouped = Dictionary(grouping: packages.filter { !passthroughManagers.contains($0.manager) }) {
@@ -233,12 +243,10 @@ struct DeveloperPackageClient: Sendable {
                 files.isEmpty ? nil : version
             }
         case .rubyGems:
-            guard let encoded = package.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                  let url = URL(string: "https://rubygems.org/api/v1/versions/\(encoded).json"),
-                  let data = await registryData(from: url),
-                  let versions = try? JSONDecoder().decode([RubyGemVersion].self, from: data)
-            else { discovered = [] ; break }
-            discovered = versions.map(\.number)
+            guard package.canUpdateAutomatically,
+                  let runtime = await RubyGemRuntime.load(package.executablePath),
+                  runtime.canManage(package) else { return [package.currentVersion] }
+            discovered = await runtime.versions(for: package.name, includePrereleases: includePrereleases) ?? []
         case .cargo:
             guard let encoded = package.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
                   let url = URL(string: "https://crates.io/api/v1/crates/\(encoded)"),
@@ -287,6 +295,9 @@ struct DeveloperPackageClient: Sendable {
         guard package.canUpdateAutomatically else {
             throw ClientError.failed("\(package.name) must be updated manually with \(package.manager.rawValue).")
         }
+        if package.manager == .rubyGems {
+            try await RubyGemRuntime.checkInstall(package, version: version)
+        }
         switch try DeveloperPackageInstallAdapters.plan(for: package, version: version) {
         case .node:
             try await installNode(version: version, executablePath: package.executablePath)
@@ -299,6 +310,9 @@ struct DeveloperPackageClient: Sendable {
             )
             guard result.status == 0 else {
                 let output = String(data: result.data, encoding: .utf8)
+                if package.manager == .rubyGems, let output {
+                    throw ClientError.failed(rubyGemFailure(output, fallback: failureMessage))
+                }
                 throw ClientError.failed(output?.isEmpty == false ? output! : failureMessage)
             }
         }
@@ -668,21 +682,30 @@ func scanPython(_ path: String) async -> ManagerScanResult {
 
 func scanGems(_ path: String) async -> ManagerScanResult {
     let executable = URL(fileURLWithPath: path)
+    async let environment = RubyGemRuntime.load(path)
     let (installedResult, outdatedResult, _) = await DeveloperOutdatedCache.shared.inventoryAndOutdated(
-        key: "rubygems|\(path)",
-        inventory: { await captureDeveloperCommandAsync(executable, ["list", "--local"]) },
-        outdated: { await captureDeveloperCommandAsync(executable, ["outdated"]) },
+        key: "rubygems-stdout|\(path)",
+        inventory: { await captureDeveloperStandardOutput(executable, ["list", "--local"]) },
+        outdated: { await captureDeveloperStandardOutput(executable, ["outdated"]) },
         isCacheable: { inventory, outdated in inventory.status == 0 && outdated.status == 0 }
     )
     guard installedResult.status == 0 else { return failedManagerScan(.rubyGems, command: "inventory", result: installedResult) }
     let installedOutput = String(data: installedResult.data, encoding: .utf8) ?? ""
-    let outdatedOutput = String(data: outdatedResult.data, encoding: .utf8) ?? ""
+    let outdatedOutput = outdatedResult.status == 0 ? String(decoding: outdatedResult.data, as: UTF8.self) : ""
     let packages = DeveloperInventoryParsers.parseGemInventory(installedOutput, outdatedOutput: outdatedOutput, executablePath: path)
-    return ManagerScanResult(
-        manager: .rubyGems,
-        packages: packages,
-        warning: outdatedResult.status == 0 ? nil : commandWarning(.rubyGems, command: "outdated check", result: outdatedResult)
-    )
+    guard let runtime = await environment else {
+        return ManagerScanResult(manager: .rubyGems, packages: [], warning: "RubyGems could not identify the active Ruby installation.")
+    }
+    let checked = await scanConcurrently(packages) { package in
+        await runtime.checkedPackage(package)
+    }
+    var warning: String?
+    if outdatedResult.status != 0 {
+        warning = commandWarning(.rubyGems, command: "outdated check", result: outdatedResult)
+    } else if checked.contains(where: \.unverified) {
+        warning = "RubyGems could not confirm compatibility for some updates. Refresh RubyGems to retry."
+    }
+    return ManagerScanResult(manager: .rubyGems, packages: checked.map(\.package), warning: warning)
 }
 
 
@@ -1700,7 +1723,6 @@ private struct PyPIResponse: Decodable {
     struct Info: Decodable { let version: String? }
     struct ReleaseFile: Decodable {}
 }
-private struct RubyGemVersion: Decodable { let number: String }
 private struct NodeRelease: Decodable { let version: String }
 private struct GitHubReleaseVersion: Decodable {
     let tagName: String
@@ -1940,7 +1962,7 @@ private struct NPMEnginesDocument: Decodable {
     }
 }
 
-private func registryData(from url: URL) async -> Data? {
+func registryData(from url: URL) async -> Data? {
     var request = URLRequest(url: url)
     request.timeoutInterval = 20
     request.setValue("Upkeep/0.9", forHTTPHeaderField: "User-Agent")

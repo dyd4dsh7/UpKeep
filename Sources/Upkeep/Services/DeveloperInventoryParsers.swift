@@ -4,7 +4,8 @@ import Foundation
 enum DeveloperInventoryParsers {
     static func parseGemInventory(_ installedOutput: String, outdatedOutput: String, executablePath: String) -> [DeveloperPackage] {
         let outdated = parseGemOutdated(outdatedOutput)
-        let regex = try? NSRegularExpression(pattern: #"^(.+?)\s+\((?:default:\s*)?([^,\)]+)"#, options: .anchorsMatchLines)
+        // Native gems can include a platform suffix, e.g. "prism (2.3.0 arm64-darwin, …)".
+        let regex = try? NSRegularExpression(pattern: #"^([\w.-]+)\s+\((?:default:\s*)?([0-9][\w.-]*)[\s,)]"#)
         return installedOutput.split(separator: "\n").compactMap { line -> DeveloperPackage? in
             let value = String(line)
             guard let match = regex?.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),

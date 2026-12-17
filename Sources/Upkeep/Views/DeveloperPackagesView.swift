@@ -322,6 +322,9 @@ struct DeveloperPackageRow: View, Equatable {
     }
 
     static func rowDetail(for package: DeveloperPackage, description: String?, isRepeatedName: Bool) -> String {
+        if package.manager == .rubyGems, !package.canUpdateAutomatically, let context = package.installationContext {
+            return context
+        }
         let folder = URL(fileURLWithPath: package.executablePath).deletingLastPathComponent().path
         let parts: [String?]
         switch (description, isRepeatedName, package.installationContext) {
@@ -390,7 +393,9 @@ private struct DeveloperPackageDetailContent: View {
                 InspectorSection(title: "Installation") {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                         GridRow { label("Installed"); Text(package.currentVersion).monospacedDigit() }
-                        GridRow { label("Latest"); Text(package.latestVersion).monospacedDigit().foregroundStyle(package.isOutdated ? .blue : .primary) }
+                        if package.manager != .rubyGems || package.canUpdateAutomatically {
+                            GridRow { label("Latest"); Text(package.latestVersion).monospacedDigit().foregroundStyle(package.isOutdated ? .blue : .primary) }
+                        }
                         GridRow { label("Manager"); Text(package.manager.rawValue) }
                         if let context = package.installationContext { GridRow { label("Installation"); Text(context) } }
                         GridRow { label("Executable"); Text(package.executablePath).lineLimit(2).textSelection(.enabled) }

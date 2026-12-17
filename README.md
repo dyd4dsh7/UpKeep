@@ -282,7 +282,10 @@ opam packages follow your last `opam update`. pyenv and rbenv versions are
 grouped by release line (Python 3.12, Ruby 3.4) and offered the newest patch the
 tool can install; the new patch is installed beside the old one, which you can
 then remove. RubyGems checks the Ruby rbenv or Homebrew provides before macOS's
-own. npm is offered the newest release that supports the Node.js beside it. A
+own. For macOS’s built-in Ruby, Upkeep lists system gems as read-only and
+updates gems installed in your user folder. With rubygems.org as the sole
+source, Upkeep checks each release’s Ruby, RubyGems and platform requirements.
+npm is offered the newest release that supports the Node.js beside it. A
 simulator runtime is offered an update only when it is a beta or release
 candidate for the version the selected Xcode now ships; the update downloads the
 matching runtime with `xcodebuild -downloadPlatform`. MacPorts warns when its

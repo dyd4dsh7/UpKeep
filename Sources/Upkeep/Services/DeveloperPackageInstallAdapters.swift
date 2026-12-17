@@ -189,6 +189,13 @@ enum DeveloperPackageInstallAdapters {
 /// updates go to the user's gem folder. Other Rubies (Homebrew, rbenv) own a
 /// writable gem folder, and installing there keeps their gem commands current.
 func rubyGemInstallArguments(for package: DeveloperPackage, version: String) -> [String] {
-    let arguments = ["install", package.name, "--version", version]
-    return package.executablePath == "/usr/bin/gem" ? arguments + ["--user-install"] : arguments
+    var arguments = ["install", package.name, "--version", version]
+    if package.executablePath == "/usr/bin/gem" { arguments.append("--user-install") }
+    if package.name == "psych" {
+        let prefixes = ["/opt/homebrew/opt/libyaml", "/usr/local/opt/libyaml"]
+        if let prefix = prefixes.first(where: { FileManager.default.isReadableFile(atPath: $0 + "/include/yaml.h") }) {
+            arguments += ["--", "--with-libyaml-dir=\(prefix)"]
+        }
+    }
+    return arguments
 }

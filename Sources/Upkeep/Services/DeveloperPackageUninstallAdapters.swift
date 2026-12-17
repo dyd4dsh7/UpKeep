@@ -120,6 +120,7 @@ enum DeveloperPackageUninstallAdapters {
         case .python:
             return command(package, ["-m", "pip", "uninstall", "--yes", package.name])
         case .rubyGems:
+            guard package.canUpdateAutomatically else { throw AdapterError.unsupportedPackage(package.name) }
             return command(package, ["uninstall", package.name, "--version", package.currentVersion, "--executables"])
         case .rustup:
             return command(package, ["toolchain", "uninstall", identifier])
