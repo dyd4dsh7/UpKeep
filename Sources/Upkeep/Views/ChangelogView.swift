@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.8", date: "18 December 2026", changes: [
+            "Fixed a false failure after successful Node.js updates through nvm. Upkeep now checks the new version’s executable and records the update in History."
+        ]),
         UpkeepRelease(version: "0.27.7", date: "18 December 2026", changes: [
             "Fixed an issue that could leave Upkeep waiting for you to quit manually during a self-update. Once the download is verified, Upkeep closes an idle Review Updates sheet and waits for you to finish with any other blocking dialogs before restarting automatically."
         ]),
