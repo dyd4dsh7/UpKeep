@@ -69,6 +69,9 @@ struct BatchUpdateSheet: View {
         .frame(minWidth: 680, idealWidth: 720, minHeight: 420, idealHeight: items.count <= 2 ? 420 : 560)
         .upkeepWorkspaceAppearance()
         .interactiveDismissDisabled(state.isRunning)
+        .onReceive(NotificationCenter.default.publisher(for: SelfUpdateController.willRelaunch)) { _ in
+            if !state.isRunning { dismiss() }
+        }
     }
 
     private func header(count: Int) -> some View {

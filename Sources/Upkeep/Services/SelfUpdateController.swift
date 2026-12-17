@@ -6,6 +6,7 @@ import UserNotifications
 @MainActor
 final class SelfUpdateController: ObservableObject {
     static let shared = SelfUpdateController()
+    static let willRelaunch = Notification.Name("Upkeep.selfUpdateWillRelaunch")
 
     enum Phase: Equatable {
         case idle
@@ -130,6 +131,8 @@ final class SelfUpdateController: ObservableObject {
         do {
             try SelfUpdate.checkReplaceable()
             let staged = try await SelfUpdate.stage(release)
+            await prepareForRelaunch()
+            try Task.checkCancellation()
             guard !isBusy() else {
                 phase = .available(release)
                 presentFailure("Another update started. Install the Upkeep update when it finishes.")
@@ -146,6 +149,23 @@ final class SelfUpdateController: ObservableObject {
                                            metadata: ["To": release.version, "Error": error.localizedDescription])
             presentFailure(error.localizedDescription)
         }
+    }
+
+    /// AppKit refuses to terminate while a blocking sheet is attached. Let idle
+    /// reviews dismiss and other sheets finish before starting the helper's timeout.
+    private func prepareForRelaunch() async {
+        guard !isBusy(), hasBlockingSheet else { return }
+        let center = NotificationCenter.default
+        let sheetEnded = center.notifications(named: NSWindow.didEndSheetNotification).map { _ in () }
+        center.post(name: Self.willRelaunch, object: self)
+        guard hasBlockingSheet else { return }
+        for await _ in sheetEnded {
+            if !hasBlockingSheet { return }
+        }
+    }
+
+    private var hasBlockingSheet: Bool {
+        NSApp.windows.contains { $0.attachedSheet?.preventsApplicationTerminationWhenModal == true }
     }
 
     #if DEBUG
