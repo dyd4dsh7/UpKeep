@@ -145,6 +145,10 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.9", date: "18 December 2026", changes: [
+            "Upkeep now marks gems supplied by macOS as read-only. When rubygems.org is your only gem source, Upkeep checks Ruby, RubyGems and platform requirements before offering or installing a release.",
+            "When building psych, Upkeep looks for Homebrew’s libyaml headers. RubyGems errors now highlight the cause in Update Results."
+        ]),
         UpkeepRelease(version: "0.27.8", date: "18 December 2026", changes: [
             "Fixed a false failure after successful Node.js updates through nvm. Upkeep now checks the new version’s executable and records the update in History."
         ]),

@@ -4,6 +4,11 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.9 — 2026-12-18
+
+- Upkeep now marks gems supplied by macOS as read-only. When rubygems.org is your only gem source, Upkeep checks Ruby, RubyGems and platform requirements before offering or installing a release.
+- When building psych, Upkeep looks for Homebrew’s libyaml headers. RubyGems errors now highlight the cause in Update Results.
+
 ## 0.27.8 — 2026-12-18
 
 - Fixed a false failure after successful Node.js updates through nvm. Upkeep now checks the new version’s executable and records the update in History.
