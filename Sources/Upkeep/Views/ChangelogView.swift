@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.7", date: "18 December 2026", changes: [
+            "Fixed an issue that could leave Upkeep waiting for you to quit manually during a self-update. Once the download is verified, Upkeep closes an idle Review Updates sheet and waits for you to finish with any other blocking dialogs before restarting automatically."
+        ]),
         UpkeepRelease(version: "0.27.6", date: "18 December 2026", changes: [
             "Fixed an issue where Finder information on apps such as Vitals could block an update. Upkeep still checks both apps’ signatures and confirms they come from the same publisher.",
             "Update Results now shows app icons and the requested version for failed updates. A warning icon distinguishes partial success from a batch where every update failed.",
