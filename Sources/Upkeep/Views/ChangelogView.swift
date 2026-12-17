@@ -145,6 +145,11 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.6", date: "18 December 2026", changes: [
+            "Fixed an issue where Finder information on apps such as Vitals could block an update. Upkeep still checks both apps’ signatures and confirms they come from the same publisher.",
+            "Update Results now shows app icons and the requested version for failed updates. A warning icon distinguishes partial success from a batch where every update failed.",
+            "If a signature check fails, Upkeep tells you whether the problem is with the installed app or the download and suggests what to do next."
+        ]),
         UpkeepRelease(version: "0.27.5", date: "15 December 2026", changes: [
             "When you uninstall an app and choose to remove its data, Upkeep asks macOS to retry any items it couldn’t move to the Trash because of permissions. It skips files that are already gone.",
             "If any data remains, Upkeep confirms the app was uninstalled. Choose Show in Finder to review the remaining files and folders."

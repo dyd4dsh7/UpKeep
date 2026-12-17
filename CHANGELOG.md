@@ -4,6 +4,12 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.6 — 2026-12-18
+
+- Fixed an issue where Finder information on apps such as Vitals could block an update. Upkeep still checks both apps’ signatures and confirms they come from the same publisher.
+- **Update Results** now shows app icons and the requested version for failed updates. A warning icon distinguishes partial success from a batch where every update failed.
+- If a signature check fails, Upkeep tells you whether the problem is with the installed app or the download and suggests what to do next.
+
 ## 0.27.5 — 2026-12-15
 
 - When you uninstall an app and choose to remove its data, Upkeep asks macOS to retry any items it couldn’t move to the Trash because of permissions. It skips files that are already gone.
