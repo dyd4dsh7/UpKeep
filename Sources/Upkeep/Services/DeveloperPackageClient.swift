@@ -15,6 +15,21 @@ struct DeveloperPackageClient: Sendable {
                 || (!failedExecutablePaths.isEmpty && warningManagers.values.contains { $0.contains(manager) })
         }
 
+        func observedPackage(afterUpdating original: DeveloperPackage, to version: String) -> DeveloperPackage? {
+            guard !failedManagers.contains(original.manager),
+                  !failedExecutablePaths.contains(original.executablePath) else { return nil }
+            if let existing = packages.first(where: { $0.id == original.id }) {
+                return failedExecutablePaths.contains(existing.executablePath) ? nil : existing
+            }
+
+            // nvm removes the old version directory, changing both the executable path and package ID.
+            guard original.manager == .node, let root = nvmDirectory(for: original.executablePath) else { return nil }
+            let target = version.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            let path = "\(root)/versions/node/v\(target)/bin/node"
+            guard !failedExecutablePaths.contains(path) else { return nil }
+            return packages.first { $0.manager == .node && $0.executablePath == path && $0.currentVersion == target }
+        }
+
         var scanWarnings: [ScanWarning] {
             warnings.map { ScanWarning(source: .developerPackages,
                 itemNames: warningManagers[$0]?.map(\.rawValue) ?? [], message: $0) }

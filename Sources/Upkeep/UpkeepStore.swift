@@ -2077,14 +2077,16 @@ final class UpkeepStore: ObservableObject {
             includePrereleases: settings.includePrereleaseUpdates)
         scanState.revision &+= 1
         scanState.sourceRevisions["developer|\(package.manager.rawValue)"] = scanState.revision
-        let targetFailed = report.failedManagers.contains(package.manager)
-            || report.failedExecutablePaths.contains(package.executablePath)
         settings.recordSourceAttempt("developer|\(package.manager.rawValue)", at: Date(),
             failure: report.failedManagers.isEmpty && report.failedExecutablePaths.isEmpty ? nil : "Some packages could not be verified.")
         applyDeveloperResults(report, for: [package.manager])
-        guard !targetFailed, let observed = report.packages.first(where: { $0.id == package.id }) else {
+        guard let observed = report.observedPackage(afterUpdating: package, to: selectedVersion) else {
             errorMessage = commandError ?? "The command finished, but \(package.name)'s installed version could not be verified. Refresh its manager before retrying."
             return false
+        }
+        if observed.id != package.id {
+            if selectedDeveloperPackageID == package.id { selectedDeveloperPackageID = observed.id }
+            if updateInspectorSelection == .developer(package.id) { updateInspectorSelection = .developer(observed.id) }
         }
         recordOperationVerification(observed.currentVersion != package.currentVersion ? .verified : .unchanged,
                                     for: operationID, commandError: commandError,
