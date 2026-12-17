@@ -66,7 +66,7 @@ struct BatchUpdateSheet: View {
             .upkeepAnimated(for: state.summary != nil, animation: UpkeepMotion.quick)
             footer(selected: selected, running: running)
         }
-        .frame(minWidth: 680, idealWidth: 800, minHeight: 420, idealHeight: 560)
+        .frame(minWidth: 680, idealWidth: 720, minHeight: 420, idealHeight: items.count <= 2 ? 420 : 560)
         .upkeepWorkspaceAppearance()
         .interactiveDismissDisabled(state.isRunning)
     }
@@ -304,13 +304,25 @@ struct BatchUpdateSheet: View {
                 ForEach(indices, id: \.self) { index in
                     let result = summary.results[index]
                     Divider()
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(result.item.name).font(.callout.weight(.semibold))
-                        Text(result.detail).font(.callout).foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        if let warning = result.warning {
-                            Label(warning, systemImage: "exclamationmark.triangle")
-                                .font(.caption).foregroundStyle(UpkeepColors.warning(in: colorScheme))
+                    HStack(alignment: .top, spacing: 10) {
+                        BatchItemIcon(item: result.item)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(result.item.name).font(.callout.weight(.semibold))
+                                if outcome == .failed {
+                                    Spacer(minLength: 8)
+                                    Text("Requested \(result.item.displayedVersion)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(result.detail).font(.callout).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let warning = result.warning {
+                                Label(warning, systemImage: "exclamationmark.triangle")
+                                    .font(.caption).foregroundStyle(UpkeepColors.warning(in: colorScheme))
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -440,7 +452,9 @@ struct BatchUpdateSheet: View {
     private var headerIcon: String {
         if let summary = state.summary {
             if summary.results.isEmpty { return "clock.arrow.circlepath" }
-            if summary.failedCount > 0 { return resultIcon(.failed) }
+            if summary.failedCount > 0 {
+                return summary.failedCount == summary.results.count ? resultIcon(.failed) : "exclamationmark.triangle.fill"
+            }
             if summary.notStartedCount > 0 { return resultIcon(.notStarted) }
             return resultIcon(summary.openedCount > 0 ? .opened : .updated)
         }
@@ -449,6 +463,7 @@ struct BatchUpdateSheet: View {
 
     private var headerColor: Color {
         guard let summary = state.summary, !summary.results.isEmpty else { return .accentColor }
+        if summary.failedCount == summary.results.count { return resultColor(.failed) }
         if summary.failedCount > 0 { return UpkeepColors.warning(in: colorScheme) }
         if summary.notStartedCount > 0 { return resultColor(.notStarted) }
         return resultColor(summary.openedCount > 0 ? .opened : .updated)
@@ -563,7 +578,7 @@ private struct BatchReviewRow: View {
                 .toggleStyle(.checkbox)
                 .fixedSize()
                 .accessibilityLabel(item.name)
-            itemIcon
+            BatchItemIcon(item: item)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Text(item.name).fontWeight(.semibold)
@@ -574,7 +589,7 @@ private struct BatchReviewRow: View {
                 Text(item.actionDescription).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            VersionTransitionView(current: item.currentVersion, latest: displayedVersion)
+            VersionTransitionView(current: item.currentVersion, latest: item.displayedVersion)
             Color.clear.frame(width: 16, height: 16)
                 .overlay {
                     if item.opensExternalUpdater {
@@ -588,11 +603,6 @@ private struct BatchReviewRow: View {
         .padding(.vertical, 5)
     }
 
-    private var displayedVersion: String {
-        if case let .application(update) = item { return update.displayAvailableVersion }
-        return item.availableVersion
-    }
-
     private var isAppRunning: Bool {
         switch item {
         case let .application(update):
@@ -603,8 +613,19 @@ private struct BatchReviewRow: View {
             false
         }
     }
+}
 
-    @ViewBuilder private var itemIcon: some View {
+private extension BatchUpdateItem {
+    var displayedVersion: String {
+        if case let .application(update) = self { return update.displayAvailableVersion }
+        return availableVersion
+    }
+}
+
+private struct BatchItemIcon: View {
+    let item: BatchUpdateItem
+
+    var body: some View {
         switch item {
         case let .application(update): AppIcon(app: update.app, size: 34)
         case .homebrew: PackageSourceIcon(name: "homebrew", size: 34)

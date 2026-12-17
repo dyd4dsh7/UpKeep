@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 protocol DirectAppInstalling: Sendable {
@@ -146,7 +147,7 @@ struct DirectAppInstaller: DirectAppInstalling, Sendable {
         return match
     }
 
-    private func validate(_ replacement: URL, for update: AvailableUpdate) async throws {
+    private func validate(_ replacement: URL, for update: AvailableUpdate) async throws -> FileManager.ItemReplacementOptions {
         guard let bundle = Bundle(url: replacement),
               bundle.bundleIdentifier == update.app.bundleIdentifier
         else { throw InstallError.bundleIdentifierMismatch }
@@ -155,12 +156,41 @@ struct DirectAppInstaller: DirectAppInstalling, Sendable {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         try Self.validateVersion(version: version, build: build, update: update)
         try AppCompatibility.current.validateBundle(at: replacement)
-        try await run("/usr/bin/codesign", ["--verify", "--strict", replacement.path])
-        try await run("/usr/bin/codesign", ["--verify", "--strict", update.app.url.path])
-        let replacementIdentity = try await signingIdentity(for: replacement)
-        let installedIdentity = try await signingIdentity(for: update.app.url)
-        guard replacementIdentity == installedIdentity else {
+        let replacementIdentity = try await verifiedIdentity(of: replacement, isInstalled: false)
+        let installedIdentity = try await verifiedIdentity(of: update.app.url, isInstalled: true)
+        guard replacementIdentity.publisher == installedIdentity.publisher else {
             throw InstallError.signingIdentityMismatch
+        }
+        // Default replacement transfers the old FinderInfo back onto the verified app.
+        return installedIdentity.removedFinderInfo ? .usingNewMetadataOnly : []
+    }
+
+    private func verifiedIdentity(of app: URL, isInstalled: Bool) async throws -> (publisher: String, removedFinderInfo: Bool) {
+        let finderInfo = "com.apple.FinderInfo"
+        let hasFinderInfo = getxattr(app.path, finderInfo, nil, 0, 0, XATTR_NOFOLLOW) > 0
+        var target = app
+        defer {
+            if target != app { try? FileManager.default.removeItem(at: target) }
+        }
+        // Disk images can carry Finder window settings on the bundle itself.
+        // Only remove that attribute on a copy, without following links.
+        if hasFinderInfo {
+            if isInstalled {
+                target = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("Upkeep-Verify-\(UUID().uuidString).app")
+                do { try FileManager.default.copyItem(at: app, to: target) }
+                catch { throw InstallError.verificationCopyFailed }
+            }
+            guard removexattr(target.path, finderInfo, XATTR_NOFOLLOW) == 0 else {
+                throw InstallError.finderInfoRemovalFailed
+            }
+        }
+        do {
+            try await run("/usr/bin/codesign", ["--verify", "--strict", target.path])
+            return (try await signingIdentity(for: target), hasFinderInfo)
+        } catch InstallError.commandFailed {
+            try Task.checkCancellation()
+            throw InstallError.signatureVerificationFailed(isInstalled: isInstalled)
         }
     }
 
@@ -176,16 +206,17 @@ struct DirectAppInstaller: DirectAppInstalling, Sendable {
         let staged = installed.deletingLastPathComponent()
             .appendingPathComponent(".Upkeep-\(UUID().uuidString)-\(installed.lastPathComponent)")
         defer { try? fileManager.removeItem(at: staged) }
+        var options: FileManager.ItemReplacementOptions = []
         do {
             try await StagedReplacementTransaction.performAsync(
                 replacement: replacement,
                 staged: staged,
                 installed: installed,
                 copy: { try fileManager.copyItem(at: $0, to: $1) },
-                validate: { try await validate($0, for: update) },
+                validate: { options = try await validate($0, for: update) },
                 replace: {
                     try cancellation?.check()
-                    _ = try fileManager.replaceItemAt($0, withItemAt: $1)
+                    _ = try fileManager.replaceItemAt($0, withItemAt: $1, options: options)
                 }
             )
         } catch let error as InstallError {
@@ -239,6 +270,9 @@ struct DirectAppInstaller: DirectAppInstalling, Sendable {
         case versionMismatch
         case missingSigningIdentity
         case signingIdentityMismatch
+        case verificationCopyFailed
+        case finderInfoRemovalFailed
+        case signatureVerificationFailed(isInstalled: Bool)
         case commandFailed(String)
         case couldNotReplace(String)
 
@@ -262,6 +296,14 @@ struct DirectAppInstaller: DirectAppInstalling, Sendable {
                 "The app publisher’s signing identity could not be verified."
             case .signingIdentityMismatch:
                 "The downloaded app was signed by a different publisher."
+            case .verificationCopyFailed:
+                "Upkeep couldn’t copy the installed app for verification. Check available disk space and file permissions, then try again."
+            case .finderInfoRemovalFailed:
+                "Finder information blocked verification. Your app is unchanged. Try updating from the publisher’s website."
+            case .signatureVerificationFailed(isInstalled: true):
+                "Upkeep couldn’t verify the installed app’s signature. Reinstall the app from its publisher before updating."
+            case .signatureVerificationFailed(isInstalled: false):
+                "Upkeep couldn’t verify the update’s signature. Your app is unchanged. Check for updates in the app or on the publisher’s website."
             case let .commandFailed(message):
                 "The downloaded update could not be verified or unpacked: \(message)"
             case let .couldNotReplace(message):
