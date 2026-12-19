@@ -125,8 +125,19 @@ struct DeveloperPackageClient: Sendable {
             for (manager, entries) in targets {
                 let paths = entries.map { $0.1 }
                 group.addTask {
-                    let results = await scanConcurrently(paths) { path in
+                    var results = await scanConcurrently(paths) { path in
                         await scanDeveloperTarget(manager: manager, path: path, defaultNode: defaultNode)
+                    }
+                    if manager == .pnpm {
+                        // The same global inventory can come from several Node installations.
+                        // managerReport keeps the last copy, so put healthy, preferred launchers last.
+                        let corepackPaths = Set(paths.filter(pnpmUsesCorepack))
+                        func priority(_ result: ManagerScanResult) -> (Int, Int, Int) {
+                            let path = result.executablePath ?? ""
+                            return (result.warning == nil ? 1 : 0, corepackPaths.contains(path) ? 0 : 1,
+                                    -(paths.firstIndex(of: path) ?? paths.count))
+                        }
+                        results.sort { priority($0) < priority($1) }
                     }
                     return (manager, await managerReport(results: results, manager: manager, includePrereleases: includePrereleases))
                 }
@@ -619,6 +630,10 @@ func scanNPM(_ path: String) async -> ManagerScanResult {
     )
 }
 
+private func pnpmUsesCorepack(_ path: String) -> Bool {
+    URL(fileURLWithPath: path).resolvingSymlinksInPath().path.contains("/node_modules/corepack/")
+}
+
 func scanPNPM(_ path: String) async -> ManagerScanResult {
     async let installedCommand = captureDeveloperCommandAsync(
         URL(fileURLWithPath: path), ["list", "-g", "--depth=0", "--json"]
@@ -634,10 +649,13 @@ func scanPNPM(_ path: String) async -> ManagerScanResult {
     let installed = pnpmInstalledPackages(roots)
     let context = roots.lazy.compactMap(\.path).first.map { pnpmGlobalContext($0) }
         ?? nvmInstallationContext(for: path)
+    // Corepack can manage global packages but refuses pnpm self-update.
+    let usesCorepack = pnpmUsesCorepack(path)
     let packages = installed.map { name, version in
         DeveloperPackage(
             name: name, currentVersion: version, latestVersion: outdated?[name]?.latest ?? version,
-            manager: .pnpm, executablePath: path, installationContext: context
+            manager: .pnpm, executablePath: path, installationContext: context,
+            canUpdateAutomatically: name != "pnpm" || !usesCorepack
         )
     }
     return ManagerScanResult(
@@ -1440,6 +1458,10 @@ private func nvmDefaultExecutable(candidates: [String]) -> String? {
 
 private func nodeToolExecutables(named name: String, defaultNode: String?, nvmBins: [URL], fnmBins: [URL]) -> [String] {
     var candidates: [String] = []
+    if name == "pnpm" {
+        let home = pnpmHomeDirectory(CommandRunner.commandEnvironment(ProcessInfo.processInfo.environment))
+        candidates += ["\(home)/bin/pnpm", "\(home)/pnpm"]
+    }
     if let defaultNode {
         candidates.append(URL(fileURLWithPath: defaultNode).deletingLastPathComponent().appendingPathComponent(name).path)
     }
@@ -1573,6 +1595,11 @@ func developerNodeRuntimePath(for executable: URL,
     return nil
 }
 
+private func pnpmHomeDirectory(_ environment: [String: String]) -> String {
+    let home = environment["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
+    return environment["PNPM_HOME"] ?? "\(home)/Library/pnpm"
+}
+
 func developerCommandEnvironment(
     for executable: URL,
     base: [String: String] = ProcessInfo.processInfo.environment
@@ -1580,7 +1607,7 @@ func developerCommandEnvironment(
     var environment = CommandRunner.commandEnvironment(base)
     let executableDirectory = executable.deletingLastPathComponent().standardizedFileURL.path
     let homeDirectory = environment["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
-    let pnpmHome = environment["PNPM_HOME"] ?? "\(homeDirectory)/Library/pnpm"
+    let pnpmHome = pnpmHomeDirectory(environment)
     let fallbackDirectories = [
         executableDirectory,
         "\(pnpmHome)/bin",

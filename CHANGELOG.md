@@ -4,6 +4,10 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.10 — 2026-12-20
+
+- Fixed a pnpm update failure when several Node.js installations share the same global packages. Upkeep now prefers the standalone pnpm launcher and skips automatic self-updates through Corepack.
+
 ## 0.27.9 — 2026-12-18
 
 - Upkeep now marks gems supplied by macOS as read-only. When rubygems.org is your only gem source, Upkeep checks Ruby, RubyGems and platform requirements before offering or installing a release.
