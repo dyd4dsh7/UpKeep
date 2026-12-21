@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.27.11", date: "22 December 2026", changes: [
+            "Upkeep now checks for Claude Desktop updates and shows a newer version already downloaded on your Mac, even when Claude’s public release feed is behind."
+        ]),
         UpkeepRelease(version: "0.27.10", date: "20 December 2026", changes: [
             "Fixed a pnpm update failure when several Node.js installations share the same global packages. Upkeep now prefers the standalone pnpm launcher and skips automatic self-updates through Corepack."
         ]),

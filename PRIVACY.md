@@ -18,7 +18,8 @@ feeds and Electron update servers, GitHub, Mozilla, Google's Chrome version
 service (which receives only the platform and release channel), the Microsoft
 Edge, JetBrains, Zoom, Slack, and 1Password release services (which receive only
 a product code or platform), Microsoft AutoUpdate's public update manifests
-(which receive an app ID and channel), Claude Code's release service, Homebrew,
+(which receive an app ID and channel), Claude Desktop and Claude Code release
+services, Homebrew,
 language package registries (including pub.dev, the Krew plugin index on GitHub,
 Flutter's release list, SDKMAN!'s version service, and the Google Cloud CLI
 release channel), Apple's simulator runtime list, editor extension
@@ -32,6 +33,10 @@ manage their own authentication and storage. Tools Upkeep runs to check for
 updates contact their own services under your settings for that tool; for
 example, `az extension list-available` reads Microsoft's extension index and
 follows your Azure CLI telemetry setting.
+
+For installed copies of Claude Desktop, Upkeep reads the local ShipIt update
+request and the downloaded app's bundle ID and version. These details stay on
+your Mac. Claude handles installation.
 
 To show what each item is, Upkeep looks up a one-line description for the apps,
 packages, and models it lists. Package names go to their registry (for example

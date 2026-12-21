@@ -933,6 +933,9 @@ struct AppDetailView: View {
 
     private var primaryDescription: String {
         guard let update else { return statusDescription }
+        if app.vendorUpdateProduct == .claude, update.requiresInAppInstallation {
+            return "Restart Claude once the update has downloaded."
+        }
         return update.requiresInAppInstallation
             ? "Open \(app.name) to install this update."
             : "Available through \(update.source.rawValue)"

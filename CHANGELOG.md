@@ -4,6 +4,10 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.27.11 — 2026-12-22
+
+- Upkeep now checks for Claude Desktop updates and shows a newer version already downloaded on your Mac, even when Claude’s public release feed is behind.
+
 ## 0.27.10 — 2026-12-20
 
 - Fixed a pnpm update failure when several Node.js installations share the same global packages. Upkeep now prefers the standalone pnpm launcher and skips automatic self-updates through Corepack.

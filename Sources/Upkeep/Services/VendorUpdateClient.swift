@@ -8,6 +8,7 @@ enum VendorUpdateProduct: Hashable, Sendable {
     case zoom
     case slack
     case onePassword
+    case claude
     case microsoftAutoUpdate(MicrosoftAutoUpdateRegistration)
 
     static func product(bundleIdentifier: String?) -> VendorUpdateProduct? {
@@ -21,6 +22,7 @@ enum VendorUpdateProduct: Hashable, Sendable {
         case "us.zoom.xos": return .zoom
         case "com.tinyspeck.slackmacgap": return .slack
         case "com.1password.1password": return .onePassword
+        case "com.anthropic.claudefordesktop": return .claude
         default: return nil
         }
     }
@@ -48,6 +50,7 @@ enum VendorUpdateProduct: Hashable, Sendable {
         case .zoom: "Zoom"
         case .slack: "Slack"
         case .onePassword: "1Password"
+        case .claude: "Claude Desktop"
         case .microsoftAutoUpdate: "Microsoft AutoUpdate"
         }
     }
@@ -109,8 +112,24 @@ struct VendorUpdateClient: Sendable {
 
     func update(for app: InstalledApp, product: VendorUpdateProduct) async throws -> AvailableUpdate? {
         do {
-            guard let release = try await latestRelease(for: product, app: app),
-                  Self.isNewer(release, than: app, product: product)
+            let release: VendorRelease?
+            if product == .claude, let downloaded = Self.downloadedClaudeVersion(for: app) {
+                // Claude's rollout can lead the public feed. A failed feed check
+                // must not hide an update already waiting on this Mac.
+                guard let published = try? await latestRelease(for: product, app: app),
+                      VersionComparator.isNewer(published.version, than: downloaded) else {
+                    try Task.checkCancellation()
+                    return AvailableUpdate(
+                        app: app, availableVersion: downloaded, source: .developer,
+                        releaseNotes: "Claude has downloaded this update. It’s ready to install.",
+                        actionURL: nil, homebrewToken: nil, requiresInAppInstallation: true
+                    )
+                }
+                release = published
+            } else {
+                release = try await latestRelease(for: product, app: app)
+            }
+            guard let release, Self.isNewer(release, than: app, product: product)
             else { return nil }
             if case let .microsoftAutoUpdate(registration) = product {
                 // AutoUpdate installs the update; the build number confirms it afterwards.
@@ -153,7 +172,7 @@ struct VendorUpdateClient: Sendable {
                 return VersionComparator.isNewer(numericBuild(build), than: numericBuild(installed))
             }
             return VersionComparator.isNewer(release.version, than: app.installedVersion)
-        case .edge, .slack, .onePassword:
+        case .edge, .slack, .onePassword, .claude:
             return VersionComparator.isNewer(release.version, than: app.installedVersion)
         }
     }
@@ -182,6 +201,9 @@ struct VendorUpdateClient: Sendable {
         case .onePassword:
             let url = URL(string: "https://releases.1password.com/mac/stable/index.xml")!
             return try Self.onePasswordRelease(from: await fetch(url, key: "1password-mac-stable"))
+        case .claude:
+            let url = URL(string: "https://downloads.claude.ai/releases/darwin/universal/RELEASES.json")!
+            return try Self.claudeRelease(from: await fetch(url, key: "claude-mac-universal"))
         case let .microsoftAutoUpdate(registration):
             guard let url = registration.manifestURL else { return nil }
             return try Self.microsoftAutoUpdateRelease(
@@ -198,6 +220,49 @@ struct VendorUpdateClient: Sendable {
     }
 
     // MARK: - Parsers
+
+    /// ShipItState.plist is JSON. Only the active request identifies the
+    /// download for this copy of Claude. Old update folders can remain on disk.
+    private static func downloadedClaudeVersion(for app: InstalledApp) -> String? {
+        struct Request: Decodable {
+            let bundleIdentifier: String
+            let targetBundleURL: URL
+            let updateBundleURL: URL
+        }
+        let cache = URL.cachesDirectory.appendingPathComponent("com.anthropic.claudefordesktop.ShipIt")
+            .resolvingSymlinksInPath()
+        guard let data = try? Data(contentsOf: cache.appendingPathComponent("ShipItState.plist")),
+              let request = try? JSONDecoder().decode(Request.self, from: data),
+              request.bundleIdentifier == app.bundleIdentifier,
+              request.targetBundleURL.isFileURL, request.updateBundleURL.isFileURL,
+              (request.updateBundleURL.host() ?? "").isEmpty,
+              request.targetBundleURL.standardizedFileURL.path == app.url.standardizedFileURL.path
+        else { return nil }
+
+        let bundle = request.updateBundleURL.resolvingSymlinksInPath()
+        let folder = bundle.deletingLastPathComponent()
+        let info = bundle.appendingPathComponent("Contents/Info.plist")
+        guard folder.deletingLastPathComponent().path == cache.path,
+              folder.lastPathComponent.hasPrefix("update."), bundle.pathExtension == "app",
+              info.resolvingSymlinksInPath().path == info.path,
+              let contents = try? Data(contentsOf: info),
+              let metadata = try? PropertyListSerialization.propertyList(from: contents, format: nil) as? [String: Any],
+              metadata["CFBundleIdentifier"] as? String == request.bundleIdentifier,
+              let version = metadata["CFBundleShortVersionString"] as? String,
+              version.wholeMatch(of: /[0-9]+(?:\.[0-9]+)+/) != nil,
+              VersionComparator.isNewer(version, than: app.installedVersion)
+        else { return nil }
+        return version
+    }
+
+    static func claudeRelease(from data: Data) throws -> VendorRelease {
+        struct Manifest: Decodable { let currentRelease: String }
+        let version = try JSONDecoder().decode(Manifest.self, from: data).currentRelease
+        guard version.range(of: #"^[0-9]+(?:\.[0-9]+)+$"#, options: .regularExpression) != nil else {
+            throw UpdateSourceError.malformedData("Claude Desktop did not return a release version.")
+        }
+        return VendorRelease(version: version, build: nil)
+    }
 
     static func jetBrainsRelease(from data: Data, code: String, installedBuild: String?) throws -> VendorRelease? {
         struct Release: Decodable { let version: String; let build: String? }
