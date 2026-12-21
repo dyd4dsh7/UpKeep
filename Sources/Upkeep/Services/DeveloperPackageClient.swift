@@ -78,7 +78,18 @@ struct DeveloperPackageClient: Sendable {
         appendDetected(.uv, named: "uv", extra: [homePath(".local/bin/uv")], enabledManagers: enabledManagers, to: &tools)
         appendDetected(.pipx, named: "pipx", extra: [homePath(".local/bin/pipx")], enabledManagers: enabledManagers, to: &tools)
         appendDetected(.python, named: "python3", extra: ["/usr/bin/python3"], enabledManagers: enabledManagers, to: &tools)
-        appendDetected(.rubyGems, named: "gem", extra: rubyGemExecutableCandidates(), enabledManagers: enabledManagers, to: &tools)
+        if enabledManagers.contains(.rubyGems),
+           let gem = executable(named: "gem", extra: rubyGemExecutableCandidates()) {
+            tools.append((.rubyGems, gem))
+            // A newer Ruby does not take ownership of the user's macOS Ruby gems.
+            let systemGem = "/usr/bin/gem"
+            if URL(fileURLWithPath: gem).resolvingSymlinksInPath().path != systemGem,
+               FileManager.default.isExecutableFile(atPath: systemGem),
+               FileManager.default.fileExists(atPath: homePath(".gem/ruby")),
+               await RubyGemRuntime.load(systemGem)?.hasUserGems == true {
+                tools.append((.rubyGems, systemGem))
+            }
+        }
         appendDetected(.rustup, named: "rustup", extra: [homePath(".cargo/bin/rustup")], enabledManagers: enabledManagers, to: &tools)
         appendDetected(.cargo, named: "cargo", extra: [homePath(".cargo/bin/cargo")], enabledManagers: enabledManagers, to: &tools)
         appendDetected(.githubCLI, named: "gh", extra: [], enabledManagers: enabledManagers, to: &tools)
@@ -113,6 +124,7 @@ struct DeveloperPackageClient: Sendable {
         if enabledManagers.contains(.googleCloud), let gcloud = googleCloudExecutable() { tools.append((.googleCloud, gcloud)) }
         appendDetected(.azureCLI, named: "az", extra: [], enabledManagers: enabledManagers, to: &tools)
         if enabledManagers.contains(.xcodeSimulators), let xcrun = xcodeSimulatorExecutable() { tools.append((.xcodeSimulators, xcrun)) }
+        if enabledManagers.contains(.androidSDK), let android = AndroidSDK.executable { tools.append((.androidSDK, android)) }
 
         var seenTargets = Set<String>()
         tools = tools.filter { seenTargets.insert("\($0.0.rawValue):\($0.1)").inserted }
@@ -169,7 +181,11 @@ struct DeveloperPackageClient: Sendable {
                                includePrereleases: Bool) async -> Report {
         var packagesByID: [String: DeveloperPackage] = [:]
         for result in results {
-            for package in result.packages { packagesByID[package.id] = package }
+            for package in result.packages {
+                // Include only user installations when the system Ruby is secondary.
+                if manager == .rubyGems, results.count > 1, !package.canUpdateAutomatically { continue }
+                packagesByID[package.id] = package
+            }
         }
         let packages = includePrereleases
             ? await includingPrereleaseUpdates(in: Array(packagesByID.values))
@@ -196,15 +212,21 @@ struct DeveloperPackageClient: Sendable {
     }
 
     private func includingPrereleaseUpdates(in packages: [DeveloperPackage]) async -> [DeveloperPackage] {
-        // One manager per report. Reuse its Ruby environment across all version lookups.
+        // Each Ruby has its own compatibility, registry and ownership rules.
         if let first = packages.first, first.manager == .rubyGems {
-            guard let runtime = await RubyGemRuntime.load(first.executablePath) else { return packages }
-            let enriched = await scanConcurrently(packages) { package in
-                await runtime.checkedPackage(package, includePrereleases: true).package
+            var enriched: [DeveloperPackage] = []
+            for (path, gems) in Dictionary(grouping: packages, by: \.executablePath) {
+                guard let runtime = await RubyGemRuntime.load(path) else {
+                    enriched += gems
+                    continue
+                }
+                enriched += await scanConcurrently(gems) { package in
+                    await runtime.checkedPackage(package, includePrereleases: true).package
+                }
             }
             return enriched.sorted(by: ScanResultReconciliation.developerOrder)
         }
-        let passthroughManagers: Set<DeveloperPackageManager> = [.node, .bun, .deno, .yarn, .dockerImages]
+        let passthroughManagers: Set<DeveloperPackageManager> = [.node, .bun, .deno, .yarn, .dockerImages, .androidSDK]
         let passthrough = packages.filter { passthroughManagers.contains($0.manager) }
         let grouped = Dictionary(grouping: packages.filter { !passthroughManagers.contains($0.manager) }) {
             "\($0.manager.rawValue):\($0.registryIdentifier ?? $0.name)"
@@ -281,7 +303,7 @@ struct DeveloperPackageClient: Sendable {
         case .dart:
             discovered = await pubDevVersions(package.registryIdentifier ?? package.name)
         case .pixi, .krew, .juliaup, .opam, .poetry, .flutter, .ghcup, .swiftly, .conda, .sdkman, .claudeCode, .nvm,
-             .pyenv, .rbenv, .googleCloud, .azureCLI, .xcodeSimulators:
+             .pyenv, .rbenv, .googleCloud, .azureCLI, .xcodeSimulators, .androidSDK:
             discovered = [package.currentVersion, package.latestVersion]
         case .githubCLI:
             discovered = await latestPublisherReleaseVersions(repository: package.registryIdentifier ?? package.name)
@@ -752,14 +774,14 @@ func scanCargo(_ path: String) async -> ManagerScanResult {
 }
 
 func scanVSCodeExtensions(_ path: String) async -> ManagerScanResult {
-    let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["--list-extensions", "--show-versions"])
-    guard result.status == 0 else { return failedManagerScan(.vsCode, command: "inventory", result: result) }
-    let installed = DeveloperInventoryParsers.parseExtensionInventory(result.data)
     let context = editorName(for: path)
     guard let gallery = EditorExtensionGallery.forEditorCLI(path) else {
         return ManagerScanResult(manager: .vsCode, packages: [],
-            warning: "\(context) has no extension gallery configured, so its extensions were not checked.")
+            warning: "\(context) has no supported public gallery. Use the editor to check extensions.")
     }
+    let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["--list-extensions", "--show-versions"])
+    guard result.status == 0 else { return failedManagerScan(.vsCode, command: "inventory", result: result) }
+    let installed = DeveloperInventoryParsers.parseExtensionInventory(result.data)
     // One gallery query covers every extension; per-extension requests
     // remain the fallback for anything the batch does not return.
     let batched = await visualStudioMarketplaceVersions(extensionIDs: installed.map(\.0), gallery: gallery)
@@ -775,7 +797,8 @@ func scanVSCodeExtensions(_ path: String) async -> ManagerScanResult {
             manager: .vsCode,
             executablePath: path,
             registryIdentifier: identifier,
-            installationContext: context
+            installationContext: context,
+            extensionGallery: gallery
         ), versions.isEmpty)
     }
     let failures = values.count { $0.1 }
@@ -1254,9 +1277,8 @@ private func executableCandidates(named name: String, extra: [String]) -> [Strin
         .filter { seen.insert($0).inserted && FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-/// VS Code and its forks, with each app's bundled CLI. Names and CLI paths
-/// were read from the shipped apps. Windsurf was renamed Devin Desktop and
-/// keeps its bundle ID, so both app names are listed.
+/// The command-line executable bundled with each editor is independent of
+/// any agent CLI of the same name on PATH. Windsurf was renamed Devin.
 private let editorApplications: [(app: String, cli: String, name: String)] = [
     ("Visual Studio Code.app", "code", "VS Code"),
     ("Visual Studio Code - Insiders.app", "code", "VS Code Insiders"),
@@ -1265,16 +1287,50 @@ private let editorApplications: [(app: String, cli: String, name: String)] = [
     ("VSCodium - Insiders.app", "codium-insiders", "VSCodium Insiders"),
     ("Windsurf.app", "windsurf", "Windsurf"),
     ("Devin.app", "devin-desktop", "Devin"),
-    ("Devin - Next.app", "devin-desktop-next", "Devin Next")
+    ("Devin - Next.app", "devin-desktop-next", "Devin Next"),
+    ("Grok Build.app", "code", "Grok Build"),
+    ("Antigravity IDE.app", "antigravity-ide", "Antigravity IDE"),
+    ("Kiro.app", "code", "Kiro"),
+    ("Positron.app", "code", "Positron"),
+    ("RSCode.app", "code", "RSCode")
 ]
 
-private func editorCLIs() -> [String] {
-    let candidates = editorApplications.flatMap { editor in
-        let relative = "\(editor.app)/Contents/Resources/app/bin/\(editor.cli)"
-        return ["/Applications/\(relative)", homePath("Applications/\(relative)")]
+private let editorBundleIDs = [
+    "Grok Build.app": "com.todesktop.230313mzl4w4u92",
+    "Antigravity IDE.app": "com.google.antigravity-ide",
+    "Kiro.app": "dev.kiro.desktop",
+    "Positron.app": "co.posit.positron",
+    "RSCode.app": "com.rokartur.rscode"
+]
+
+/// Some forks also ship agent or terminal launchers. Only use the editor
+/// command when this installation actually includes the extension commands.
+private func supportsEditorExtensions(_ path: String, bundleID: String) -> Bool {
+    let launcher = URL(fileURLWithPath: path)
+    let resources = launcher.deletingLastPathComponent().deletingLastPathComponent()
+    let contents = resources.deletingLastPathComponent().deletingLastPathComponent()
+    let cli = resources.appendingPathComponent("out/cli.js")
+    guard let info = try? Data(contentsOf: contents.appendingPathComponent("Info.plist")),
+          let plist = try? PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any],
+          (plist["CFBundleIdentifier"] as? String)?.lowercased() == bundleID,
+          let launcherSize = try? launcher.resourceValues(forKeys: [.fileSizeKey]).fileSize, launcherSize <= 262_144,
+          let source = try? String(contentsOf: launcher, encoding: .utf8), source.contains("out/cli.js"),
+          let size = try? cli.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8_388_608,
+          let code = try? Data(contentsOf: cli, options: .mappedIfSafe) else { return false }
+    return ["list-extensions", "show-versions", "install-extension", "uninstall-extension"].allSatisfy {
+        code.range(of: Data($0.utf8)) != nil
     }
-    var seen = Set<String>()
-    return candidates.filter { seen.insert($0).inserted && FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+private func editorCLIs() -> [String] {
+    editorApplications.flatMap { editor in
+        let relative = "\(editor.app)/Contents/Resources/app/bin/\(editor.cli)"
+        return ["/Applications/\(relative)", homePath("Applications/\(relative)")].filter { path in
+            guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+            guard let bundleID = editorBundleIDs[editor.app] else { return true }
+            return supportsEditorExtensions(path, bundleID: bundleID)
+        }
+    }
 }
 
 func editorName(for path: String) -> String {
@@ -1285,7 +1341,7 @@ func editorName(for path: String) -> String {
 /// VS Code forks use different galleries (Open VSX, Cursor's, Windsurf's) with
 /// different versions, so checking the wrong one reports updates the editor
 /// cannot install.
-struct EditorExtensionGallery: Equatable, Sendable {
+struct EditorExtensionGallery: Hashable, Sendable {
     let serviceURL: URL
     let itemURL: URL?
 
@@ -1298,7 +1354,14 @@ struct EditorExtensionGallery: Equatable, Sendable {
     static func forEditorCLI(_ path: String) -> EditorExtensionGallery? {
         let product = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("product.json")
-        if let data = try? Data(contentsOf: product), let gallery = parse(productJSON: data) { return gallery }
+        // A managed registry can be internal. Don't send that editor's list of
+        // extensions to its public default or try to authenticate to a proxy.
+        if let app = editorBundleIDs.first(where: { path.contains("/\($0.key)/") }),
+           CFPreferencesCopyAppValue("ExtensionGalleryServiceUrl" as CFString, app.value as CFString) != nil {
+            return nil
+        }
+        if let size = try? product.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 2_000_000,
+           let data = try? Data(contentsOf: product), let gallery = parse(productJSON: data) { return gallery }
         // Microsoft's VS Code builds always use its marketplace.
         return path.contains("/Visual Studio Code") ? visualStudioMarketplace : nil
     }
@@ -1308,12 +1371,16 @@ struct EditorExtensionGallery: Equatable, Sendable {
             struct Gallery: Decodable { let serviceUrl: String?; let itemUrl: String? }
             let extensionsGallery: Gallery?
         }
+        func endpoint(_ string: String) -> URL? {
+            guard let url = URL(string: string), url.scheme?.lowercased() == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil,
+                  url.query == nil, url.fragment == nil else { return nil }
+            return url
+        }
         guard let gallery = (try? JSONDecoder().decode(Product.self, from: data))?.extensionsGallery,
-              let service = gallery.serviceUrl.flatMap(URL.init(string:)),
-              service.scheme?.lowercased() == "https", service.host?.isEmpty == false
+              let service = gallery.serviceUrl.flatMap(endpoint)
         else { return nil }
-        let item = gallery.itemUrl.flatMap(URL.init(string:)).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
-        return EditorExtensionGallery(serviceURL: service, itemURL: item)
+        return EditorExtensionGallery(serviceURL: service, itemURL: gallery.itemUrl.flatMap(endpoint))
     }
 
     var queryURL: URL { serviceURL.appendingPathComponent("extensionquery") }
@@ -2056,7 +2123,6 @@ func visualStudioMarketplaceVersions(
     let ids = Array(Set(extensionIDs.map { $0.lowercased() })).sorted()
     guard !ids.isEmpty else { return [:] }
     let url = gallery.queryURL
-    let host = gallery.serviceURL.host ?? "gallery"
     var output: [String: [String]] = [:]
     for chunk in stride(from: 0, to: ids.count, by: 50).map({ Array(ids[$0..<min($0 + 50, ids.count)]) }) {
         guard let body = try? JSONSerialization.data(withJSONObject: [
@@ -2074,7 +2140,7 @@ func visualStudioMarketplaceVersions(
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json;api-version=7.2-preview.1", forHTTPHeaderField: "Accept")
         request.setValue("Upkeep/0.9", forHTTPHeaderField: "User-Agent")
-        guard let data = await RegistryRequestCache.shared.data(for: request, key: "VSCode-batch:\(host):\(chunk.joined(separator: ","))") else { continue }
+        guard let data = await RegistryRequestCache.shared.data(for: request, key: "VSCode-batch:\(url.absoluteString):\(chunk.joined(separator: ","))") else { continue }
         output.merge(parseVisualStudioMarketplaceBatch(data), uniquingKeysWith: { first, _ in first })
     }
     return output
@@ -2115,9 +2181,9 @@ private func visualStudioMarketplaceVersions(extensionID: String, gallery: Edito
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("application/json;api-version=7.2-preview.1", forHTTPHeaderField: "Accept")
     request.setValue("Upkeep/0.9", forHTTPHeaderField: "User-Agent")
-    guard let data = await RegistryRequestCache.shared.data(for: request, key: "VSCode:\(gallery.serviceURL.host ?? ""):\(extensionID.lowercased())"),
-          let root = try? JSONDecoder().decode(VSMarketplaceResponse.self, from: data) else { return [] }
-    return compatibleMarketplaceVersions(root.results.flatMap(\.extensions).flatMap(\.versions))
+    guard let data = await RegistryRequestCache.shared.data(for: request, key: "VSCode:\(url.absoluteString):\(extensionID.lowercased())")
+    else { return [] }
+    return parseVisualStudioMarketplaceBatch(data)[extensionID.lowercased()] ?? []
 }
 
 private func goModuleVersions(module: String) async -> [String] {

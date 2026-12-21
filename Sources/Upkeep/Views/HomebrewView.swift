@@ -162,6 +162,7 @@ struct HomebrewView: View {
             .tag(package.id)
         }
         .upkeepContentList()
+        .id(store.homebrewFilter)
     }
 
     private var packageSnapshot: InventorySnapshot<HomebrewPackage> {
@@ -249,7 +250,9 @@ private struct PackageRow: View, Equatable {
             if isUnmapped {
                 Image(systemName: "questionmark.diamond.fill")
                     .foregroundStyle(.orange)
-                    .help("No matching app bundle was found. This may be a command-line or non-GUI cask.")
+                    .help(package.appArtifactNames.isEmpty
+                        ? "Homebrew lists this cask without a matching app bundle."
+                        : "Homebrew has an installation record, but Upkeep couldn’t find the expected app.")
                     .accessibilityLabel("Unmapped Homebrew cask")
             }
             UpdateVersionAccessory(
@@ -316,6 +319,8 @@ private struct PackageRow: View, Equatable {
         } else if package.kind == .cask {
             details.append("May require password")
         }
+        if isUnmapped, !package.appArtifactNames.isEmpty { details.insert("App not found", at: 0) }
+        if package.isCommandLineCask { details.insert("Command line", at: 0) }
         return details.joined(separator: " · ")
     }
 
@@ -352,6 +357,10 @@ struct PackageDetail: View {
                         InspectorVersionChip(current: package.installedVersion,
                                              latest: package.isOutdated ? package.currentVersion : nil)
                         InfoChip(text: package.kind.rawValue, tint: .orange)
+                        if package.isCommandLineCask { InfoChip(text: "Command line") }
+                        if installedApp == nil, !package.appArtifactNames.isEmpty {
+                            InfoChip(text: "App not found", systemImage: "questionmark.diamond.fill", tint: .orange)
+                        }
                         if package.isDependency { InfoChip(text: "Dependency") }
                         if package.isPinned {
                             InfoChip(text: "Pinned", systemImage: "pin.fill", tint: .blue)

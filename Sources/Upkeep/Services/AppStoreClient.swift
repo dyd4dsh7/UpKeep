@@ -8,7 +8,7 @@ struct AppStoreClient: Sendable {
     func update(for app: InstalledApp) async throws -> AvailableUpdate? {
         guard app.updateManagement == .appStore, let bundleID = app.bundleIdentifier else { return nil }
         do {
-            let results = try await lookup(bundleIDs: [bundleID])
+            let results = try await lookup(bundleIDs: [bundleID], platform: app.isWrappedIOSApp ? .mobile : .mac)
             return Self.update(for: app, lookupResult: results[Self.lookupKey(bundleID)])
         } catch { throw UpdateSourceError(error) }
     }
@@ -26,21 +26,23 @@ struct AppStoreClient: Sendable {
                 outcomes[app.id] = .success(nil)
             }
         }
-        let chunks = stride(from: 0, to: eligible.count, by: Self.lookupBatchSize).map {
-            Array(eligible[$0..<min($0 + Self.lookupBatchSize, eligible.count)])
-        }
         await withTaskGroup(of: [(String, Swift.Result<AvailableUpdate?, any Error>)].self) { group in
-            for chunk in chunks {
-                group.addTask {
-                    let bundleIDs = Array(Set(chunk.map(\.bundleID))).sorted()
-                    do {
-                        let results = try await lookup(bundleIDs: bundleIDs)
-                        return chunk.map { entry in
-                            (entry.app.id, .success(Self.update(for: entry.app, lookupResult: results[Self.lookupKey(entry.bundleID)])))
+            // A universal purchase can have different Mac and iOS versions under one ID.
+            for (wrapped, apps) in Dictionary(grouping: eligible, by: { $0.app.isWrappedIOSApp }) {
+                for start in stride(from: 0, to: apps.count, by: Self.lookupBatchSize) {
+                    let chunk = apps[start..<min(start + Self.lookupBatchSize, apps.count)]
+                    group.addTask {
+                        let bundleIDs = Array(Set(chunk.map(\.bundleID))).sorted()
+                        do {
+                            let results = try await lookup(bundleIDs: bundleIDs, platform: wrapped ? .mobile : .mac)
+                            return chunk.map { entry in
+                                let result = results[Self.lookupKey(entry.bundleID)]
+                                return (entry.app.id, .success(Self.update(for: entry.app, lookupResult: result)))
+                            }
+                        } catch {
+                            let failure = UpdateSourceError(error)
+                            return chunk.map { ($0.app.id, .failure(failure)) }
                         }
-                    } catch {
-                        let failure = UpdateSourceError(error)
-                        return chunk.map { ($0.app.id, .failure(failure)) }
                     }
                 }
             }
@@ -55,7 +57,9 @@ struct AppStoreClient: Sendable {
     /// an update for one installed app. `nil` means the bundle ID was not in
     /// the lookup response.
     static func update(for app: InstalledApp, lookupResult result: LookupResult?) -> AvailableUpdate? {
-        guard let result, VersionComparator.isNewer(result.version, than: app.installedVersion) else { return nil }
+        guard let result, let id = app.bundleIdentifier, result.bundleId?.lowercased() == lookupKey(id),
+              app.isWrappedIOSApp || AppCompatibility.current.permits(minimum: result.minimumOsVersion),
+              VersionComparator.isNewer(result.version, than: app.installedVersion) else { return nil }
         return AvailableUpdate(
             app: app,
             availableVersion: result.version,
@@ -74,57 +78,69 @@ struct AppStoreClient: Sendable {
         Locale.current.region?.identifier.lowercased()
     }
 
-    /// The Mac listing comes first. For a universal purchase such as TestFlight,
-    /// `macSoftware` can return the iPhone build's newer version, which the Mac
-    /// App Store never offers. iPhone and iPad apps running on the Mac have no
-    /// Mac listing, so IDs missing from the first lookup try `macSoftware`.
-    static let lookupEntities = ["desktopSoftware", "macSoftware"]
+    enum Platform: String {
+        case mac = "desktopSoftware"
+        case mobile = "software"
+    }
 
-    /// Looks up bundle IDs and returns results keyed by `lookupKey(bundleId)`.
-    /// A bundle ID missing from the response is absent from the dictionary.
+    /// Descriptions may use either platform. Updates use only the installed one.
     func lookup(bundleIDs: [String]) async throws -> [String: LookupResult] {
         var results: [String: LookupResult] = [:]
         var remaining = bundleIDs
-        for entity in Self.lookupEntities where !remaining.isEmpty {
-            let found = try await lookup(bundleIDs: remaining, entity: entity)
+        for platform in [Platform.mac, .mobile] where !remaining.isEmpty {
+            let found = try await lookup(bundleIDs: remaining, platform: platform)
             results.merge(found) { first, _ in first }
             remaining = remaining.filter { results[Self.lookupKey($0)] == nil }
         }
         return results
     }
 
-    private func lookup(bundleIDs: [String], entity: String) async throws -> [String: LookupResult] {
+    func lookup(bundleIDs: [String], platform: Platform) async throws -> [String: LookupResult] {
         guard !bundleIDs.isEmpty else { return [:] }
-        var components = URLComponents(string: "https://itunes.apple.com/lookup")
-        components?.queryItems = [
-            URLQueryItem(name: "bundleId", value: bundleIDs.joined(separator: ",")),
-            URLQueryItem(name: "entity", value: entity)
-        ] + (Self.storefrontCountry.map { [URLQueryItem(name: "country", value: $0)] } ?? [])
-        guard let url = components?.url else { return [:] }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
-        request.setValue("Upkeep/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, http) = try await PublisherHTTPClient.data(for: request)
-        guard 200..<300 ~= http.statusCode else { throw UpdateSourceError.httpStatus(http.statusCode) }
-        return try Self.decodeLookup(data, requestedBundleIDs: bundleIDs)
+        let data = try await request(items: [.init(name: "bundleId", value: bundleIDs.joined(separator: ","))],
+                                     platform: platform)
+        return try Self.decodeLookup(data, requestedBundleIDs: bundleIDs, platform: platform)
     }
 
-    static func decodeLookup(_ data: Data, requestedBundleIDs: [String]) throws -> [String: LookupResult] {
-        let lookup: LookupResponse
-        do { lookup = try JSONDecoder().decode(LookupResponse.self, from: data) }
-        catch { throw UpdateSourceError.malformedData(error.localizedDescription) }
-        // A single-ID lookup historically used the first result regardless of
-        // the echoed bundle ID; keep that behaviour.
-        if requestedBundleIDs.count == 1 {
-            return lookup.results.first.map { [lookupKey(requestedBundleIDs[0]): $0] } ?? [:]
+    func request(path: String = "lookup", items: [URLQueryItem], platform: Platform = .mac,
+                 publicChart: Bool = false) async throws -> Data {
+        var components = URLComponents(string: "https://itunes.apple.com/" + path)
+        components?.queryItems = items + [
+            URLQueryItem(name: "entity", value: platform.rawValue),
+            URLQueryItem(name: "country", value: Self.storefrontCountry ?? "us")
+        ]
+        // A literal '+' (e.g. C++) must survive form-style decoding.
+        if let query = components?.percentEncodedQuery {
+            components?.percentEncodedQuery = query.replacingOccurrences(of: "+", with: "%2B")
         }
+        guard let url = components?.url else { throw UpdateSourceError.invalidResponse }
+        return try await fetch(url, publicChart: publicChart)
+    }
+
+    func fetch(_ url: URL, publicChart: Bool) async throws -> Data {
+        guard publicChart else { return try await PublisherHTTPClient.data(from: url) }
+        return try await PublisherResponseCache.shared.data(for: url.absoluteString, maximumAge: 15 * 60) {
+            try await PublisherHTTPClient.data(from: url)
+        }
+    }
+
+    static func decodeLookup(_ data: Data, requestedBundleIDs: [String],
+                             platform: Platform? = nil) throws -> [String: LookupResult] {
+        let requested = Set(requestedBundleIDs.map(lookupKey))
         var results: [String: LookupResult] = [:]
-        for result in lookup.results {
+        for result in try decodeResults(data) {
+            // Select the platform before deduplicating a universal purchase.
+            if let platform, result.platform != platform { continue }
             guard let bundleID = result.bundleId else { continue }
             let key = lookupKey(bundleID)
-            if results[key] == nil { results[key] = result }
+            if requested.contains(key), results[key] == nil { results[key] = result }
         }
         return results
+    }
+
+    static func decodeResults(_ data: Data) throws -> [LookupResult] {
+        do { return try JSONDecoder().decode(LookupResponse.self, from: data).results }
+        catch { throw UpdateSourceError.malformedData(error.localizedDescription) }
     }
 
     private struct LookupResponse: Decodable {
@@ -137,5 +153,23 @@ struct AppStoreClient: Sendable {
         let releaseNotes: String?
         let trackViewUrl: String?
         var description: String? = nil
+        var trackId: Int64?
+        var trackName: String?
+        var artistName: String?
+        var price: Double?
+        var minimumOsVersion: String?
+        var kind: String?
+        var supportedDevices: [String]?
+
+        var platform: Platform? {
+            if kind == "mac-software" { return .mac }
+            guard kind == "software", let supportedDevices else { return nil }
+            // Some iOS records also list the Mac. The desktop result for a
+            // universal purchase can list a companion Apple Watch as well.
+            if supportedDevices.contains(where: { $0.hasPrefix("iPhone") || $0.hasPrefix("iPad") || $0.hasPrefix("iPod") }) {
+                return .mobile
+            }
+            return supportedDevices.contains("MacDesktop-MacDesktop") ? .mac : nil
+        }
     }
 }

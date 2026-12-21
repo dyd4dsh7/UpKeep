@@ -38,6 +38,16 @@ struct GitHubClient: Sendable {
         guard let repository = app.githubRepository else { return nil }
 
         do {
+            if let product = app.fallbackGitHubProduct {
+                let intel = app.architecture == .intel || !AppArchitectureInspector.isAppleSilicon
+                let release = try await product.latestRelease(intel: intel)
+                guard VersionComparator.isNewer(release.version, than: app.installedVersion) else { return nil }
+                return AvailableUpdate(
+                    app: app, availableVersion: release.version, source: .github,
+                    releaseNotes: "The publisher lists a Mac release of \(product.name) on GitHub.",
+                    actionURL: release.page, homebrewToken: nil, requiresInAppInstallation: app.hasBuiltInUpdater
+                )
+            }
             let releases = try await fetchReleases(repository: repository)
             let release = Self.newestRelease(
                 in: releases,
@@ -78,11 +88,12 @@ struct GitHubClient: Sendable {
     static func cachedReleases<Item: Codable & Sendable>(
         at url: URL,
         key: String,
+        maximumAge: TimeInterval = 30 * 60,
         missingIsEmpty: Bool = false,
         compact: @Sendable @escaping ([Item]) -> [Item] = { $0 }
     ) async throws -> [Item] {
         let data = try await PublisherResponseCache.shared.revalidatedData(
-            for: key, maximumAge: 30 * 60
+            for: key, maximumAge: maximumAge
         ) { expired in
             var request = URLRequest(url: url)
             // Only send a validator when its cached body is still decodable.

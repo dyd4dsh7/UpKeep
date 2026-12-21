@@ -71,7 +71,6 @@ final class UpkeepLibraryState: ObservableObject {
     private var updateIndexByAppID: [String: Int] = [:]
     private var homebrewIndexByID: [String: Int] = [:]
     private var caskIndexByProductName: [String: Int] = [:]
-    private var homebrewNameVariants: [String: Set<String>] = [:]
     private var adoptableIndexByID: [String: Int] = [:]
     private var developerIndexByID: [String: Int] = [:]
     private var localModelIndexByID: [String: Int] = [:]
@@ -139,18 +138,13 @@ final class UpkeepLibraryState: ObservableObject {
             if let update {
                 detected.formUnion(update.candidates.lazy.map(\.source))
             }
-            if app.updateManagement == .appStore { detected.insert(.appStore) }
-            if app.updateManagement == .microsoftAutoUpdate, app.usesDeveloperUpdateService { detected.insert(.developer) }
+            detected.formUnion(enabledAppUpdateSources(for: app, checkAppStore: true, checkSparkle: true,
+                                                        checkGitHub: true).map(\.source))
             if !casks.isEmpty {
-                let names = appNames[app.name] ?? homebrewProductNameVariants(app.name)
+                let names = appNames[app.id] ?? app.homebrewMatchKeys
                 if names.contains(where: { casks[$0] != nil }) { detected.insert(.homebrew) }
             }
-            if app.updateManagement == .direct {
-                if app.usesDeveloperUpdateService { detected.insert(.developer) }
-                if app.sparkleFeedURL != nil { detected.insert(.sparkle) }
-                if app.githubRepository != nil { detected.insert(.github) }
-            }
-            let preferredOrder: [UpdateSource] = [.appStore, .homebrew, .developer, .sparkle, .github]
+            let preferredOrder: [UpdateSource] = [.appStore, .homebrew, .developer, .sparkle, .github, .catalog]
             let ordered = preferredOrder.filter(detected.contains)
             guard let primary = update?.source else { return ordered }
             return [primary] + ordered.filter { $0 != primary }
@@ -162,20 +156,18 @@ final class UpkeepLibraryState: ObservableObject {
                      appNames: appNameVariants, casks: caskIndexByProductName)
     }
 
-    func homebrewPackage(forAppNamed name: String) -> HomebrewPackage? {
+    func homebrewPackage(for app: InstalledApp) -> HomebrewPackage? {
         guard !caskIndexByProductName.isEmpty else { return nil }
-        return (appNameVariants[name] ?? Self.productNameVariants(name))
+        return (appNameVariants[app.id] ?? app.homebrewMatchKeys)
             .lazy.compactMap { self.caskIndexByProductName[$0] }
             .min()
             .map { homebrewPackages[$0] }
     }
 
     func app(for package: HomebrewPackage) -> InstalledApp? {
-        (homebrewNameVariants[package.displayName] ?? Self.productNameVariants(package.displayName))
-            .union(homebrewNameVariants[package.token] ?? Self.productNameVariants(package.token))
-            .union(package.appMatchNames)
+        package.appMatchNames.sorted()
             .lazy.compactMap { self.appIndexByProductName[$0] }
-            .min()
+            .first
             .map { apps[$0] }
     }
 
@@ -191,8 +183,8 @@ final class UpkeepLibraryState: ObservableObject {
         appIndexByProductName.removeAll(keepingCapacity: true)
         appNameVariants.removeAll(keepingCapacity: true)
         for (index, app) in apps.enumerated() {
-            let variants = appNameVariants[app.name] ?? Self.productNameVariants(app.name)
-            appNameVariants[app.name] = variants
+            let variants = app.homebrewMatchKeys
+            appNameVariants[app.id] = variants
             for name in variants where appIndexByProductName[name] == nil {
                 appIndexByProductName[name] = index
             }
@@ -206,17 +198,8 @@ final class UpkeepLibraryState: ObservableObject {
     private func rebuildHomebrewLookups() {
         homebrewIndexByID = Self.firstIndices(in: homebrewPackages, by: \.id)
         caskIndexByProductName.removeAll(keepingCapacity: true)
-        // Retain only names in the current inventory, keeping memory bounded and
-        // allowing lookups of external snapshots to fall back to normalization.
-        homebrewNameVariants.removeAll(keepingCapacity: true)
         for (index, package) in homebrewPackages.enumerated() where package.kind == .cask {
-            let displayNames = homebrewNameVariants[package.displayName]
-                ?? Self.productNameVariants(package.displayName)
-            homebrewNameVariants[package.displayName] = displayNames
-            let tokenNames = homebrewNameVariants[package.token] ?? Self.productNameVariants(package.token)
-            homebrewNameVariants[package.token] = tokenNames
-            let names = displayNames.union(tokenNames).union(package.appMatchNames)
-            for name in names where caskIndexByProductName[name] == nil {
+            for name in package.appMatchNames where caskIndexByProductName[name] == nil {
                 caskIndexByProductName[name] = index
             }
         }
@@ -234,9 +217,6 @@ final class UpkeepLibraryState: ObservableObject {
         localModelIndexByID = Self.firstIndices(in: localModels, by: \.id)
     }
 
-    private static func productNameVariants(_ value: String) -> Set<String> {
-        homebrewProductNameVariants(value)
-    }
 }
 
 @MainActor
@@ -332,6 +312,7 @@ final class UpkeepScanState: ObservableObject {
     var failedAppSources: [String: Set<UpdateSource>] = [:] { willSet { objectWillChange.send() } }
     var completedCheckState: UpdateCheckState? { willSet { objectWillChange.send() } }
     var macOSStatus: ScanStatus? { willSet { objectWillChange.send() } }
+    var homebrewInventoryStatus: ScanStatus?
 
     init(lastChecked: Date?) {
         self.lastChecked = lastChecked

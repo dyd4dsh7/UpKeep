@@ -15,7 +15,7 @@ actor GitHubAPIAccess {
         let isSignedIn: Bool
 
         var errorDescription: String? {
-            let time = resetsAt.formatted(date: .omitted, time: .shortened)
+            let time = resetsAt.formatted(date: .omitted, time: .standard)
             return isSignedIn
                 ? "GitHub’s hourly limit was reached. Checks resume at \(time)."
                 : "GitHub’s hourly limit for checks without signing in was reached. Checks resume at \(time). Sign in with the GitHub CLI (gh auth login) to raise the limit."
@@ -63,20 +63,30 @@ actor GitHubAPIAccess {
         return authorized
     }
 
-    /// Notes an exhausted limit or a rejected token from a GitHub API response.
-    func record(_ response: HTTPURLResponse, for request: URLRequest) {
-        guard Self.isAPIRequest(request) else { return }
+    /// Report the reset time on the request that hit the limit as well as
+    /// later checks. A successful response can use the last remaining request.
+    @discardableResult
+    func record(_ response: HTTPURLResponse, for request: URLRequest) -> RateLimited? {
+        guard Self.isAPIRequest(request) else { return nil }
         switch response.statusCode {
         case 401 where request.value(forHTTPHeaderField: "Authorization") != nil:
             // An expired or revoked token: carry on without it until gh is asked again.
             token = nil
             tokenCheckedAt = now()
         case 403, 429:
-            guard let resetsAt = Self.rateLimitReset(response) else { return }
-            limitedUntil = resetsAt
+            guard let resetsAt = Self.rateLimitReset(response), resetsAt > now() else { return nil }
+            let until = max(limitedUntil ?? resetsAt, resetsAt)
+            limitedUntil = until
+            return RateLimited(resetsAt: until, isSignedIn: request.value(forHTTPHeaderField: "Authorization") != nil)
+        case 200...299, 304:
+            if response.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0",
+               let resetsAt = Self.rateLimitReset(response), resetsAt > now() {
+                limitedUntil = max(limitedUntil ?? resetsAt, resetsAt)
+            }
         default:
             break
         }
+        return nil
     }
 
     var isRateLimited: Bool { limitedUntil.map { $0 > now() } ?? false }
@@ -124,16 +134,16 @@ actor GitHubAPIAccess {
 
 /// github.com/owner/repo/releases/latest redirects to the newest stable
 /// release's tag. Unlike the API, it does not count against the hourly limit.
+func githubLatestReleasePage(repository: String) async throws -> URL {
+    guard let url = URL(string: "https://github.com/\(repository)/releases/latest"),
+          let page = try await PublisherHTTPClient.headers(from: url).url,
+          page.host?.lowercased() == "github.com" else { throw PublisherHTTPClient.HTTPError.invalidDestination }
+    return page
+}
+
 func githubLatestReleaseTag(repository: String) async -> String? {
-    guard let url = URL(string: "https://github.com/\(repository)/releases/latest") else { return nil }
-    var request = URLRequest(url: url)
-    request.httpMethod = "HEAD"
-    request.timeoutInterval = 15
-    request.setValue("Upkeep/1.0", forHTTPHeaderField: "User-Agent")
-    guard let (_, response) = try? await PublisherHTTPClient.data(for: request, maximumBytes: 1_024 * 1_024),
-          200..<300 ~= response.statusCode,
-          let path = response.url?.path else { return nil }
-    return githubReleaseTag(fromPath: path)
+    guard let page = try? await githubLatestReleasePage(repository: repository) else { return nil }
+    return githubReleaseTag(fromPath: page.path)
 }
 
 func githubReleaseTag(fromPath path: String) -> String? {

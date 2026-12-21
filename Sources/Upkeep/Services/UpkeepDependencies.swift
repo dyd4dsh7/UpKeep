@@ -229,7 +229,8 @@ extension HomebrewClient: HomebrewScanning {
         catalog: [CatalogCask],
         excluding packages: [HomebrewPackage]
     ) -> [AdoptableApp] {
-        Self.adoptableApps(from: apps, catalog: catalog, excluding: packages)
+        guard Self.brewURL != nil else { return [] }
+        return Self.adoptableApps(from: apps, catalog: catalog, excluding: packages)
     }
 }
 extension MacOSUpdateClient: MacOSUpdateScanning {}

@@ -13,13 +13,38 @@ sources you enable, checks send app identifiers, repository names, package names
 and version queries, or model identifiers/digests to the relevant service.
 Those services also receive normal connection metadata such as your IP address.
 
+**Settings › Sources › Browse Catalog** can check public releases for apps
+you haven't installed. Publisher and Homebrew searches filter the lists on
+your Mac. A publisher check contacts the matching channels, including enabled
+Sparkle or GitHub entries. A normal scan only requests publisher updates for
+installed items. Homebrew catalog lookups fetch a shared public list and
+compare app filenames and bundle IDs on your Mac. Opening **Formulae** or
+running the `formulae` export fetches Homebrew Core's public index on demand.
+Upkeep caches the filtered listings for six hours. These lookups send neither
+your installed app list nor your search terms to Homebrew. Fleet, IntuneBrew,
+Installomator and Installomator Metadata were used to review public catalog
+entries during development. Upkeep doesn't query those services.
+
+Opening **App Store** in the catalog, switching charts or clearing the
+search field requests the selected regional Mac chart and the Mac listings
+for its public IDs. Apple receives the category and the free or paid selection.
+Submitting a search sends the name, bundle ID or numeric app ID and your
+region to Apple. For an App Store link, Upkeep extracts the numeric ID
+locally. It doesn't request the pasted URL or forward its query string.
+Upkeep doesn't save a catalog search history or cache App Store searches.
+
+The `--catalog` CSV export uses the same public release services, search
+filters and response caches. It sends output to the terminal and includes
+no local app inventory. An unfiltered publisher export contacts all enabled
+channels. It uses GitHub CLI sign-in only when that setting is saved as on.
+
 Examples include Apple App Store and Software Update services, developer Sparkle
 feeds and Electron update servers, GitHub, Mozilla, Google's Chrome version
 service (which receives only the platform and release channel), the Microsoft
-Edge, JetBrains, Zoom, Slack, and 1Password release services (which receive only
-a product code or platform), Microsoft AutoUpdate's public update manifests
+Edge, JetBrains, Zoom, Slack and 1Password release services, Microsoft AutoUpdate's public update manifests
 (which receive an app ID and channel), Claude Desktop and Claude Code release
-services, Homebrew,
+services, Docker Desktop and Discord release manifests, the Ports and Thincast
+download pages, WhatsApp and Tailscale update feeds, Homebrew,
 language package registries (including pub.dev, the Krew plugin index on GitHub,
 Flutter's release list, SDKMAN!'s version service, and the Google Cloud CLI
 release channel), Apple's simulator runtime list, editor extension
@@ -34,14 +59,65 @@ updates contact their own services under your settings for that tool; for
 example, `az extension list-available` reads Microsoft's extension index and
 follows your Azure CLI telemetry setting.
 
+Upkeep reads local channel preferences for standalone Tailscale, Thincast and
+OneDrive. Microsoft AutoUpdate registrations provide the app ID and channel.
+Custom company manifests stay with Microsoft AutoUpdate. Upkeep checks
+OneDrive's public update manifests, Dropbox's public desktop build notices
+and Google's Drive for desktop release notes. It doesn't read synced files.
+
+For Steam, Upkeep checks the active client channel, local package records
+and the executable's size and modification date. It reads Valve's corresponding
+public Mac client manifest. The client check sends no account or game data.
+Mozilla and Zen channel and build information comes from files inside the app.
+For Defold, Upkeep reads the editor version, channel and release host from
+the app's configuration. It checks only the official Defold release service.
+WhatsApp's configuration comes from the app bundle. Public Electron and
+Squirrel.Mac manifests can also be hosted on Amazon S3, DigitalOcean Spaces
+or Cloudflare R2. Upkeep reads versions and Mac archive names. It never
+downloads an installer during a catalog search.
+
+Upkeep also reads public release pages and download directory listings.
+For example, it selects the matching macOS section on Titanium Software's
+website and checks for the appropriate Mac file in MKVToolNix's release
+directory. It selects the operating system and processor locally for these checks.
+
+For some publishers the Mac version appears in a download filename. Upkeep
+requests only HTTP headers from the publisher and its download hosts. It
+keeps the version in the response cache for up to 30 minutes. The manual
+update link opens a predefined publisher website. Temporary download URLs
+and their query strings are discarded.
+
+For GitHub apps with predictable Mac filenames, Upkeep requests headers for
+the repository's latest release and the expected archive on that tag. This
+can contact GitHub's release asset host. Upkeep caches the confirmed tag
+for up to an hour. The update link goes to the public release page.
+
 For installed copies of Claude Desktop, Upkeep reads the local ShipIt update
 request and the downloaded app's bundle ID and version. These details stay on
 your Mac. Claude handles installation.
 
+Tauri release checks read public update metadata from the publisher, GitHub
+Releases or CrabNebula. They select the Mac architecture locally or include
+it in the request. GitKraken also receives the Darwin kernel's major version.
+Unclutter receives the macOS version to choose the correct release. The
+1Password beta check sends the macOS version, processor type and beta channel
+to the vendor's public updater. These requests include no account details.
+Rogue Amoeba checks send the app identifier, macOS major and minor version
+and a fixed version for the selected edition. Bare Bones publishes the
+editions together, so Upkeep selects the matching major version locally.
+
+To choose the Positron release channel, Upkeep reads its bundled product
+version and the local `update.positron.channel` preference. The editor
+settings file stays on this Mac.
+
+Android SDK checks use the installed Android CLI to list components and contact Google's
+SDK repositories under the CLI's settings. Upkeep reads the CLI release version
+for your Mac's architecture from `dl.google.com`. The SDK path stays local.
+
 To show what each item is, Upkeep looks up a one-line description for the apps,
 packages, and models it lists. Package names go to their registry (for example
 npm, PyPI, RubyGems, crates.io, pub.dev, Packagist, Anaconda, NuGet, Docker Hub,
-the Visual Studio Marketplace, and GitHub for GitHub CLI extensions and Go tools),
+the editor's extension gallery, and GitHub for GitHub CLI extensions and Go tools),
 model repository names go to Hugging Face, App Store bundle identifiers go to
 Apple's App Store lookup, and Steam app IDs go to the Steam store. Descriptions are
 cached in `~/Library/Caches/Upkeep/item-descriptions.json` for up to 30 days.
@@ -119,10 +195,14 @@ update keeps the previous version in `Self Update Backup` in the same folder.
 
 Upkeep caches results in `~/Library/Caches/` to speed up later checks. It reuses
 developer inventory fingerprints and outdated package results for up to 30 minutes,
-macOS update and installer lists for up to six hours, publisher feeds and release
-details for up to 30 minutes, and Docker's official image list for up to a day.
+macOS update and installer lists for up to six hours, Mac App Store charts
+and their listings for up to 15 minutes, and Docker's official image list for up
+to a day. Publisher feeds and release details are reused for up to 30 minutes.
+GitHub release metadata for checks of specific Mac archives is reused for up
+to an hour to reduce requests against GitHub's hourly limit.
 Upkeep reuses a compressed copy of Homebrew's public cask names, versions,
-app names, update flags and descriptions for up to six hours.
+app targets, bundle identifiers, platform eligibility, update flags and
+descriptions for up to six hours.
 
 Upkeep can ask GitHub to confirm that an older cached release list is still current.
 Upkeep compresses large publisher responses when this saves at least 10% of

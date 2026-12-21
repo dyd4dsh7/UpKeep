@@ -30,13 +30,12 @@ enum DeveloperInventoryParsers {
 
     static func parseExtensionInventory(_ data: Data) -> [String: String] {
         let output = String(data: data, encoding: .utf8) ?? ""
-        return output.split(separator: "\n").reduce(into: [:]) { values, line in
-            guard let separator = line.lastIndex(of: "@") else { return }
-            let name = String(line[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = String(line)
-            let textSeparator = text.index(text.startIndex, offsetBy: line.distance(from: line.startIndex, to: separator))
-            let version = String(text[text.index(after: textSeparator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty, !version.isEmpty { values[name] = version }
+        return output.split(whereSeparator: \.isNewline).reduce(into: [:]) { values, line in
+            // Don't send unrelated CLI output containing an @ to a gallery.
+            guard let item = line.trimmingCharacters(in: .whitespaces)
+                .wholeMatch(of: /([A-Za-z0-9_][A-Za-z0-9_-]*\.[A-Za-z0-9_][A-Za-z0-9_.-]*)@([0-9]+(?:\.[0-9]+)+(?:[-+][A-Za-z0-9.+-]+)?)/)
+            else { return }
+            values[String(item.1)] = String(item.2)
         }
     }
 

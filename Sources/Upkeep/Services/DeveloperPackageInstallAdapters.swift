@@ -143,6 +143,12 @@ enum DeveloperPackageInstallAdapters {
         .googleCloud: adapter { command($0, ["components", "update", "--version=\($1)", "--quiet"], "Google Cloud CLI update failed") },
         .azureCLI: adapter { command($0, ["extension", "add", "--name", $0.registryIdentifier ?? $0.name, "--version", $1,
                                           "--upgrade", "--yes"], "Azure CLI extension update failed") },
+        .androidSDK: adapter { package, version in
+            guard version == package.latestVersion, package.isOutdated else {
+                throw AdapterError.latestVersionOnly(package.name)
+            }
+            return command(package, try AndroidSDK.updateArguments(for: package), "Android update failed")
+        },
         // Downloads the runtime that matches the selected Xcode's SDK, which is
         // the build Upkeep offers.
         .xcodeSimulators: adapter { package, _ in

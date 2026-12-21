@@ -385,7 +385,7 @@ final class UpkeepStore: ObservableObject {
                 case .requested: !package.isDependency
                 case .dependencies: package.isDependency
                 case .casks: package.kind == .cask
-                case .unmapped: package.kind == .cask && matchingApp(for: package) == nil
+                case .unmapped: isUnmapped(package)
                 }
             }
             return matching(scoped, name: { $0.displayName })
@@ -465,15 +465,14 @@ final class UpkeepStore: ObservableObject {
         case .microsoftAutoUpdate: app.updateManagement == .microsoftAutoUpdate
         case .steam: app.updateManagement == .steam
         case .otherUpdaters:
-            [.adobeCreativeCloud, .jetBrainsToolbox, .spotify, .discord, .epicGames, .tailscale, .claudeCode]
+            [.adobeCreativeCloud, .jetBrainsToolbox, .spotify, .discord, .epicGames, .tailscale, .thincast, .claudeCode]
                 .contains(app.updateManagement)
-        case .sparkle: app.updateManagement == .direct && app.sparkleFeedURL != nil
+        case .sparkle: sources(for: app).contains(.sparkle)
         case .homebrewApps: homebrewPackage(for: app) != nil
-        case .github: app.updateManagement == .direct && app.githubRepository != nil
+        case .github: sources(for: app).contains(.github)
         case .noSource:
-            sources(for: app).isEmpty
-                && !app.updateManagement.isExternallyManaged
-                && !app.hasBuiltInUpdater
+            // An embedded framework alone doesn't tell us where to check.
+            !app.updateManagement.isExternallyManaged && sources(for: app).isEmpty
         default: false
         }
     }
@@ -780,6 +779,7 @@ final class UpkeepStore: ObservableObject {
         recordScanFreshness(report, settings: scanSettings, protecting: protectedKeys)
         scanState.completedCheckState = UpdateCheckState.completed(report: report, settings: scanSettings)
         scanState.macOSStatus = report.macOSUpdatesStatus
+        scanState.homebrewInventoryStatus = report.homebrewInventoryStatus
         scanState.failedAppSources = report.failedAppSources
         apps = report.apps
         for app in apps {
@@ -819,6 +819,9 @@ final class UpkeepStore: ObservableObject {
             else if report.homebrewCatalogStatus == .disabled { nextAdoptable = [] }
         }
         homebrewPackages = preservingOwnedHomebrewPackages(nextPackages, after: revision)
+        if let selectedApp, let current = library.app(forID: selectedApp.id), selectedApp != current {
+            self.selectedApp = current
+        }
         let registeredCasks = Set(homebrewPackages.lazy.filter { $0.kind == .cask }.map(\.token))
         adoptableApps = nextAdoptable.filter { !registeredCasks.contains($0.caskToken) }
         let nextSystem = ScanResultReconciliation.macOS(report, previous: macOSUpdates,
@@ -848,8 +851,7 @@ final class UpkeepStore: ObservableObject {
             guard !UpdateSource.allCases.contains(where: {
                 protectedKeys.contains("app|\(app.id)|\($0.rawValue)")
             }) else { return false }
-            let sources = enabledAppUpdateSources(for: app, checkAppStore: scanSettings.checkAppStore,
-                checkSparkle: scanSettings.checkSparkle, checkGitHub: scanSettings.checkGitHub)
+            let sources = enabledAppUpdateSources(for: app, settings: scanSettings)
             return !sources.isEmpty && (report.failedAppSources[app.id] ?? []).isEmpty
         }
         settings.recordChecks(
@@ -974,29 +976,52 @@ final class UpkeepStore: ObservableObject {
             scanState.sourceRevisions["app|\(app.id)|\(source.rawValue)"] = scanState.revision
         }
 
-        let refreshedApp = await dependencies.applicationDiscovery.discover(at: app.url) ?? app
+        var refreshedApp = await dependencies.applicationDiscovery.discover(at: app.url) ?? app
         guard !isAppRefreshSuperseded(app.id, revision: revision) else { return }
-        if let index = apps.firstIndex(where: { $0.id == app.id }) { apps[index] = refreshedApp }
-        if selectedApp?.id == app.id { selectedApp = refreshedApp }
+        let allowCatalog = settings.checkHomebrew && !needsHomebrewInventory && homebrewPackage(for: refreshedApp) == nil
+        refreshedApp.catalogRelease = allowCatalog && app.catalogRelease?.matches(refreshedApp) == true ? app.catalogRelease : nil
+        if refreshedApp.updateManagement == .macOS {
+            replaceApp(app, with: refreshedApp)
+            if settings.checkMacOS, sourceFilter == nil { await scanMacOSSource(.updates) }
+            return
+        }
 
         var scanSettings = settings.scanSettings
         scanSettings.appSourceFilter = sourceFilter
+        if !allowCatalog {
+            scanSettings.appSourceFilter = (sourceFilter ?? Set(UpdateSource.allCases)).subtracting([.catalog])
+        }
         let report = await dependencies.scanner.scan(app: refreshedApp, settings: scanSettings)
         guard !isAppRefreshSuperseded(app.id, revision: revision) else { return }
+        // The cask may be registered under another name, or an inventory
+        // refresh may have finished while the catalog was being fetched.
+        refreshedApp.catalogRelease = report.catalogRelease.flatMap { release in
+            guard settings.checkHomebrew, !needsHomebrewInventory, homebrewPackage(for: refreshedApp) == nil,
+                  !homebrewPackages.contains(where: { $0.kind == .cask && $0.token == release.token }) else { return nil }
+            return release
+        }
+        if let index = apps.firstIndex(where: { $0.id == app.id }), apps[index] != refreshedApp { apps[index] = refreshedApp }
+        if selectedApp?.id == app.id, selectedApp != refreshedApp { selectedApp = refreshedApp }
         let checkedAt = Date()
         recordAppSourceChecks(app: refreshedApp, settings: scanSettings, failed: report.failedSources, warnings: report.warnings, at: checkedAt)
-        let enabledSources = enabledUpdateSources(for: refreshedApp).filter { sourceFilter?.contains($0) ?? true }
+        var enabledSources = enabledUpdateSources(for: refreshedApp).filter { sourceFilter?.contains($0) ?? true }
+        if (app.catalogRelease != nil && (sourceFilter?.contains(.catalog) ?? true)) || report.failedSources.contains(.catalog) {
+            enabledSources.insert(.catalog)
+        }
         let remainingFailures = sourceFilter == nil ? report.failedSources
             : (scanState.failedAppSources[app.id] ?? []).subtracting(enabledSources).union(report.failedSources)
         scanState.failedAppSources[app.id] = remainingFailures.isEmpty ? nil : remainingFailures
         var candidates = (updates.first(where: { $0.app.id == app.id })?.candidates ?? [])
             .filter { $0.isNewer(than: refreshedApp) }
         candidates.removeAll { candidate in
-            candidate.source != .homebrew
+            if candidate.source == .catalog && refreshedApp.catalogRelease == nil { return true }
+            return candidate.source != .homebrew
                 && enabledSources.contains(candidate.source)
                 && !report.failedSources.contains(candidate.source)
         }
-        candidates.append(contentsOf: report.updates.flatMap(\.candidates))
+        candidates.append(contentsOf: report.updates.flatMap(\.candidates).filter {
+            $0.source != .catalog || refreshedApp.catalogRelease != nil
+        })
 
         if let existingPackage = homebrewPackage(for: refreshedApp), settings.checkHomebrew,
            sourceFilter?.contains(.homebrew) ?? true {
@@ -1008,7 +1033,8 @@ final class UpkeepStore: ObservableObject {
                 ) {
                     replaceHomebrewPackage(refreshedPackage)
                     candidates.removeAll { $0.source == .homebrew && !$0.requiresHomebrewAdoption }
-                    if refreshedPackage.reconciled(with: refreshedApp).isOutdated {
+                    if UpdateScanner.allowsHomebrewCandidate(for: refreshedApp),
+                       refreshedPackage.reconciled(with: refreshedApp).isOutdated {
                         candidates.append(UpdateCandidate(
                             availableVersion: refreshedPackage.currentVersion,
                             source: .homebrew,
@@ -1037,22 +1063,14 @@ final class UpkeepStore: ObservableObject {
         if !candidates.isEmpty { updates.append(AvailableUpdate(app: refreshedApp, candidates: candidates)) }
         updates.sort { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
 
-        let affectedSources = Set(enabledSources.map { source in
-            switch source {
-            case .appStore: ScanWarningSource.appStore.rawValue
-            case .developer: ScanWarningSource.developer.rawValue
-            case .sparkle: ScanWarningSource.sparkle.rawValue
-            case .github: ScanWarningSource.github.rawValue
-            case .homebrew: ScanWarningSource.homebrew.rawValue
-            }
-        })
-        for source in enabledSources.map(\.warningSource) {
+        let affectedSources = Set(enabledSources.map(\.warningSource))
+        for source in affectedSources {
             scanWarnings = reconcileSourceWarnings(existing: scanWarnings,
                 fresh: report.warnings.filter { $0.source == source }, source: source,
                 checkedName: app.name, checkedID: app.id)
         }
-        scanWarnings.append(contentsOf: report.warnings.filter { !affectedSources.contains($0.source.rawValue) })
-        if sourceFilter == nil && !enabledSources.isEmpty && report.failedSources.isEmpty {
+        scanWarnings.append(contentsOf: report.warnings.filter { !affectedSources.contains($0.source) })
+        if sourceFilter == nil && !enabledUpdateSources(for: refreshedApp).isEmpty && report.failedSources.isEmpty {
             settings.recordCheck(for: exclusionKey(for: refreshedApp), at: checkedAt)
         }
         refreshDiagnostics()
@@ -1131,31 +1149,76 @@ final class UpkeepStore: ObservableObject {
         if let updates { scanState.macOSStatus = updates }
         if warnings != scanWarnings {
             scanWarnings = warnings
-            if warnings.isEmpty, scanState.completedCheckState != nil,
-               !scanState.failedAppSources.values.contains(where: { !$0.isEmpty }) {
-                scanState.completedCheckState = .complete
-            }
+            finishRecoveredCheck()
         }
         settings.recordSourceAttempts(attempts, at: attempt)
     }
 
+    private func finishRecoveredCheck() {
+        if scanWarnings.isEmpty, scanState.completedCheckState != nil,
+           !scanState.failedAppSources.values.contains(where: { !$0.isEmpty }) {
+            scanState.completedCheckState = .complete
+        }
+    }
+
+    private var needsHomebrewInventory: Bool {
+        scanState.homebrewInventoryStatus != .succeeded && HomebrewClient.brewURL != nil
+    }
+
     func scanHomebrewCatalog() async {
+        await refreshHomebrewChecks(inventory: false)
+    }
+
+    func scanHomebrewInventory() async {
+        defer { refreshCVEsAutomatically() }
+        await refreshHomebrewChecks(inventory: true)
+    }
+
+    /// A catalog retry first has to know which casks are already installed.
+    /// Recover both checks together when a previous inventory was unavailable.
+    private func refreshHomebrewChecks(inventory: Bool) async {
         await mutationCoordinator.withAccess(to: [.packageEnvironment("homebrew")], otherwise: ()) {
-            guard !self.isScanning, !self.isWorking(.homebrewCatalogScan) else { return }
+            guard self.settings.checkHomebrew, !self.isScanning, !self.isWorking(.homebrewCatalogScan),
+                  !self.isWorking(.homebrewInventoryScan) else { return }
+            let fullRevision = self.scanState.latestFullRevision
+            let needsInventory = self.needsHomebrewInventory
+            if inventory || needsInventory {
+                self.updateExecutionState.activeOperations.insert(.homebrewInventoryScan)
+                defer { self.updateExecutionState.activeOperations.remove(.homebrewInventoryScan) }
+                let attempt = Date()
+                do {
+                    let packages = try await self.dependencies.scanner.homebrewInventory(includePrereleases: self.settings.includePrereleaseUpdates)
+                    guard self.settings.checkHomebrew, self.scanState.latestFullRevision == fullRevision else { return }
+                    self.scanState.homebrewInventoryStatus = .succeeded
+                    self.reconcileHomebrewInventory(packages)
+                    self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Installed packages:") }
+                    self.settings.recordSourceAttempt("homebrew.inventory", at: attempt)
+                } catch {
+                    guard self.settings.checkHomebrew, self.scanState.latestFullRevision == fullRevision else { return }
+                    self.scanState.homebrewInventoryStatus = .failed
+                    self.settings.recordSourceAttempt("homebrew.inventory", at: attempt, failure: error.localizedDescription)
+                    self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Installed packages:") }
+                    self.scanWarnings.append(ScanWarning(source: .homebrew, message: "Installed packages: \(error.localizedDescription)"))
+                    self.errorMessage = "Could not refresh Homebrew inventory: \(error.localizedDescription)"
+                    return
+                }
+            }
+            if inventory && !needsInventory {
+                self.finishRecoveredCheck()
+                return
+            }
             self.updateExecutionState.activeOperations.insert(.homebrewCatalogScan)
             defer { self.updateExecutionState.activeOperations.remove(.homebrewCatalogScan) }
-            let fullRevision = self.scanState.latestFullRevision
             let attempt = Date()
             do {
                 let catalog = try await self.dependencies.scanner.homebrewCatalog()
-                guard self.scanState.latestFullRevision == fullRevision else { return }
-                let includePrereleases = self.settings.scanSettings.includePrereleaseUpdates
-                self.adoptableApps = HomebrewClient.adoptableApps(from: self.apps, catalog: catalog, excluding: self.homebrewPackages)
-                    .filter { includePrereleases || !VersionComparator.isPrerelease($0.caskVersion) }
+                guard self.settings.checkHomebrew, self.scanState.latestFullRevision == fullRevision else { return }
+                self.applyAppCatalog(catalog, at: attempt)
                 self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Cask catalog:") }
+                self.finishRecoveredCheck()
                 self.settings.recordSourceAttempt("homebrew.catalog", at: attempt)
             } catch {
-                guard self.scanState.latestFullRevision == fullRevision else { return }
+                guard self.settings.checkHomebrew, self.scanState.latestFullRevision == fullRevision else { return }
                 self.settings.recordSourceAttempt("homebrew.catalog", at: attempt, failure: error.localizedDescription)
                 self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Cask catalog:") }
                 self.scanWarnings.append(ScanWarning(source: .homebrew, message: "Cask catalog: \(error.localizedDescription)"))
@@ -1164,28 +1227,42 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
-    func scanHomebrewInventory() async {
-        defer { refreshCVEsAutomatically() }
-        await mutationCoordinator.withAccess(to: [.packageEnvironment("homebrew")], otherwise: ()) {
-            guard !self.isScanning, !self.isWorking(.homebrewInventoryScan) else { return }
-            self.updateExecutionState.activeOperations.insert(.homebrewInventoryScan)
-            defer { self.updateExecutionState.activeOperations.remove(.homebrewInventoryScan) }
-            let fullRevision = self.scanState.latestFullRevision
-            let attempt = Date()
-            do {
-                let packages = try await self.dependencies.scanner.homebrewInventory(includePrereleases: self.settings.includePrereleaseUpdates)
-                guard self.scanState.latestFullRevision == fullRevision else { return }
-                self.reconcileHomebrewInventory(packages)
-                self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Installed packages:") }
-                self.settings.recordSourceAttempt("homebrew.inventory", at: attempt)
-            } catch {
-                guard self.scanState.latestFullRevision == fullRevision else { return }
-                self.settings.recordSourceAttempt("homebrew.inventory", at: attempt, failure: error.localizedDescription)
-                self.scanWarnings.removeAll { $0.source == .homebrew && $0.message.hasPrefix("Installed packages:") }
-                self.scanWarnings.append(ScanWarning(source: .homebrew, message: "Installed packages: \(error.localizedDescription)"))
-                self.errorMessage = "Could not refresh Homebrew inventory: \(error.localizedDescription)"
-            }
+    /// A retry in Check Health must replace the same advisories and adoption
+    /// choices as a full scan, without discarding unrelated publisher results.
+    private func applyAppCatalog(_ catalog: [CatalogCask], at date: Date) {
+        let next = AppReleaseCatalog(catalog).matching(apps, excluding: homebrewPackages)
+        if next != apps { apps = next }
+        if let selectedApp, let current = library.app(forID: selectedApp.id), selectedApp != current {
+            self.selectedApp = current
         }
+        let options = settings.scanSettings
+        adoptableApps = options.includeAdvancedSources && HomebrewClient.brewURL != nil
+            ? HomebrewClient.adoptableApps(from: apps, catalog: catalog, excluding: homebrewPackages)
+                .filter { options.includePrereleaseUpdates || !VersionComparator.isPrerelease($0.caskVersion) }
+            : []
+        var attempts: [String: String] = [:]
+        var checked: [String] = []
+        updates = apps.compactMap { app in
+            var candidates = library.update(for: app.id)?.candidates.filter {
+                $0.source != .catalog && !$0.requiresHomebrewAdoption
+            } ?? []
+            if scanState.failedAppSources[app.id]?.remove(.catalog) != nil {
+                if scanState.failedAppSources[app.id]?.isEmpty == true { scanState.failedAppSources[app.id] = nil }
+                attempts["app|\(app.id)|\(UpdateSource.catalog.rawValue)"] = ""
+            }
+            if let listing = app.catalogRelease {
+                attempts["app|\(app.id)|\(UpdateSource.catalog.rawValue)"] = ""
+                checked.append(exclusionKey(for: app))
+                if let update = listing.update(for: app) { candidates += update.candidates }
+            }
+            if !isHomebrewAdoptionIgnored(app), let update = adoptableApp(for: app)?.update {
+                candidates += update.candidates
+            }
+            return candidates.isEmpty ? nil : AvailableUpdate(app: app, candidates: candidates)
+        }
+        settings.recordSourceAttempts(attempts, at: date)
+        settings.recordChecks(for: checked, at: date)
+        scanWarnings.removeAll { $0.source == .catalog }
     }
 
     private func reconcileHomebrewInventory(_ packages: [HomebrewPackage]) {
@@ -1193,9 +1270,10 @@ final class UpkeepStore: ObservableObject {
             guard package.kind == .cask, let app = matchingApp(for: package) else { return package }
             return package.reconciled(with: app)
         }
+        removeOwnedCatalogMatches()
         var byApp: [String: AvailableUpdate] = [:]
         for update in updates {
-            let retained = update.candidates.filter { $0.source != .homebrew }
+            let retained = update.candidates.filter { $0.source != .homebrew || $0.requiresHomebrewAdoption }
             if !retained.isEmpty { byApp[update.app.id] = AvailableUpdate(app: update.app, candidates: retained) }
         }
         for package in homebrewPackages where package.kind == .cask && package.isOutdated {
@@ -1208,6 +1286,26 @@ final class UpkeepStore: ObservableObject {
         updates = byApp.values.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
         let installedTokens = Set(homebrewPackages.filter { $0.kind == .cask }.map(\.token))
         adoptableApps.removeAll { installedTokens.contains($0.caskToken) }
+    }
+
+    private func removeOwnedCatalogMatches() {
+        let tokens = Set(homebrewPackages.lazy.filter { $0.kind == .cask }.map(\.token))
+        let claimed = apps.filter { app in
+            guard let release = app.catalogRelease else { return false }
+            return tokens.contains(release.token) || homebrewPackage(for: app) != nil
+        }
+        for var app in claimed {
+            app.catalogRelease = nil
+            library.reconcileVerifiedApp(app)
+            if selectedApp?.id == app.id { selectedApp = app }
+        }
+        updates = updates.compactMap { update in
+            let retained = update.candidates.filter {
+                if $0.requiresHomebrewAdoption, let token = $0.homebrewToken { return !tokens.contains(token) }
+                return $0.source != .catalog || update.app.catalogRelease != nil
+            }
+            return retained.isEmpty ? nil : AvailableUpdate(app: update.app, candidates: retained)
+        }
     }
 
     func refresh(_ package: HomebrewPackage) async {
@@ -1969,6 +2067,8 @@ final class UpkeepStore: ObservableObject {
             target = fileManager.fileExists(atPath: installed.path) ? installed : app.url
         case .tailscale:
             target = app.url
+        case .thincast:
+            target = VendorUpdateProduct.thincast.downloadPage
         case .claudeCode:
             target = URL(string: "https://code.claude.com/docs/en/setup")
         case .macOS:
@@ -2813,6 +2913,8 @@ final class UpkeepStore: ObservableObject {
                         outcome: .opened,
                         detail: update.requiresInAppInstallation
                             ? "Opened \(update.app.name). Complete the update with its built-in updater."
+                            : update.source == .catalog
+                            ? "Opened the Homebrew listing. Review this release with the developer."
                             : "Opened \(update.source.openedPlace). Complete the update there."
                     )
                 }
@@ -3354,11 +3456,11 @@ final class UpkeepStore: ObservableObject {
     }
 
     func isUnmapped(_ package: HomebrewPackage) -> Bool {
-        package.kind == .cask && matchingApp(for: package) == nil
+        package.kind == .cask && !package.isCommandLineCask && matchingApp(for: package) == nil
     }
 
     func homebrewPackage(for app: InstalledApp) -> HomebrewPackage? {
-        library.homebrewPackage(forAppNamed: app.name)
+        library.homebrewPackage(for: app)
     }
 
     func homebrewPackageApp(for package: HomebrewPackage) -> InstalledApp? {
@@ -3366,7 +3468,7 @@ final class UpkeepStore: ObservableObject {
     }
 
     func isRefreshing(_ app: InstalledApp) -> Bool {
-        isWorking(.applicationRefresh(app.id))
+        isWorking(.applicationRefresh(app.id)) || (app.updateManagement == .macOS && isWorking(.macOSSourceScan))
     }
 
     func isRefreshing(_ package: HomebrewPackage) -> Bool {
@@ -3379,7 +3481,8 @@ final class UpkeepStore: ObservableObject {
     }
 
     func lastChecked(for app: InstalledApp) -> Date? {
-        settings.lastChecked(for: exclusionKey(for: app))
+        if app.updateManagement == .macOS { return settings.sourceCheckFreshness["macos.updates"]?.lastSuccess }
+        return settings.lastChecked(for: exclusionKey(for: app))
     }
 
     func lastChecked(for package: HomebrewPackage) -> Date? {
@@ -3466,12 +3569,7 @@ final class UpkeepStore: ObservableObject {
     }
 
     private func enabledUpdateSources(for app: InstalledApp) -> Set<UpdateSource> {
-        Set(enabledAppUpdateSources(
-            for: app,
-            checkAppStore: settings.checkAppStore,
-            checkSparkle: settings.checkSparkle,
-            checkGitHub: settings.checkGitHub
-        ).map(\.source))
+        Set(enabledAppUpdateSources(for: app, settings: settings.scanSettings).map(\.source))
     }
 
     private func replaceHomebrewPackage(_ package: HomebrewPackage) {
@@ -3486,6 +3584,7 @@ final class UpkeepStore: ObservableObject {
         homebrewPackages.sort {
             $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
         }
+        if package.kind == .cask { removeOwnedCatalogMatches() }
     }
 
     private func preservingOwnedHomebrewPackages(_ fresh: [HomebrewPackage], after revision: UInt64) -> [HomebrewPackage] {

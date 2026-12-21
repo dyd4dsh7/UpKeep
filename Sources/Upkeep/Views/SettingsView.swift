@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Environment(\.openWindow) private var openWindow
     @UpkeepState private var notificationsDenied = false
     @UpkeepState private var confirmingRestoreAll = false
+    @UpkeepState private var showingAppCatalog = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -276,7 +277,7 @@ struct SettingsView: View {
         Form {
             Section {
                 sourceToggle(
-                    "Mac App Store", "Installed app updates from Apple.",
+                    "Mac App Store", "Installed app updates and catalog searches from Apple.",
                     "bag", $settings.checkAppStore
                 )
                 sourceToggle(
@@ -292,12 +293,25 @@ struct SettingsView: View {
                     "Raises GitHub’s limit from 60 to 5,000 checks an hour. Upkeep reads it with gh auth token and sends it only to api.github.com.",
                     "person.badge.key", $settings.useGitHubCLISignIn
                 )
+                SettingsOptionRow(title: "App Catalog",
+                                  detail: "Look up Mac releases, including apps you haven’t installed.",
+                                  systemImage: "books.vertical") {
+                    Button("Browse Catalog…") { showingAppCatalog = true }
+                }
+                .sheet(isPresented: $showingAppCatalog) {
+                    AppCatalogView(
+                        showsHomebrew: settings.checkHomebrew,
+                        showsAppStore: settings.checkAppStore,
+                        publisherListings: PublisherListing.listings(includingSparkle: settings.checkSparkle,
+                                                                     includingGitHub: settings.checkGitHub)
+                    )
+                }
             } header: {
                 Text("Application Sources")
             }
             Section {
                 sourceToggle(
-                    "Homebrew", "Installed apps and requested packages.",
+                    "Homebrew", "Installed packages and catalog checks for apps without a release feed.",
                     "shippingbox", $settings.checkHomebrew
                 )
                 if settings.sidebarViewMode == .advanced {
@@ -494,6 +508,7 @@ struct SettingsView: View {
     private var developer: some View {
         let query = managerSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let managers = DeveloperPackageManager.allCases.filter { query.isEmpty || $0.rawValue.localizedCaseInsensitiveContains(query) }
+        let enabled = managers.filter { settings.isManagerEnabled($0) }
         let detected = Set(store.installedDeveloperManagers)
         return Form {
             Section("Inventory") {
@@ -518,10 +533,11 @@ struct SettingsView: View {
             } header: {
                 Text("Package Managers")
             } footer: {
-                SettingsFooter("Upkeep only runs managers it finds on this Mac. Turn one off to skip it during checks.")
+                SettingsFooter("Upkeep looks for enabled managers on the next check. Turn one off to skip it.")
             }
-            managerSection("Found on This Mac", managers.filter { detected.contains($0) }, detected: true)
-            managerSection("Not Found", managers.filter { !detected.contains($0) }, detected: false)
+            managerSection("Found on This Mac", enabled.filter { detected.contains($0) }, detected: true)
+            managerSection("Turned Off", managers.filter { !settings.isManagerEnabled($0) }, detected: false)
+            managerSection("Not Detected", enabled.filter { !detected.contains($0) }, detected: false)
         }
         .formStyle(.grouped)
     }

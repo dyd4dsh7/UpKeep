@@ -2,6 +2,17 @@ import AppKit
 import SwiftUI
 
 @main
+enum UpkeepLauncher {
+    @MainActor
+    static func main() async {
+        if CommandLine.arguments.dropFirst().first == "--catalog" {
+            let status = await AppCatalogExport.run(Array(CommandLine.arguments.dropFirst(2)))
+            exit(status)
+        }
+        UpkeepApp.main()
+    }
+}
+
 struct UpkeepApp: App {
     @NSApplicationDelegateAdaptor(UpkeepAppDelegate.self) private var appDelegate
     @StateObject private var settings: AppSettings

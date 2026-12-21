@@ -49,10 +49,17 @@ extension BatchUpdateItem {
         if case let .application(update) = self, update.availablePrereleaseChannel != nil {
             return .prerelease
         }
+        if case let .application(update) = self, update.app.updateManagement == .steam {
+            // Steam publishes a build timestamp, not a major version.
+            return .manual
+        }
         if case let .model(model) = self, model.prereleaseChannel != nil { return .prerelease }
         if VersionComparator.isPrerelease(availableVersion) { return .prerelease }
         if case .developer = self { return .developer }
-        if case let .homebrew(package) = self, package.isDependency { return .dependency }
+        if case let .homebrew(package) = self {
+            if package.isDependency { return .dependency }
+            if package.isCommandLineCask { return .developer }
+        }
         if UpdatePlan.isMajorVersionChange(from: currentVersion, to: availableVersion) { return .major }
 
         switch self {

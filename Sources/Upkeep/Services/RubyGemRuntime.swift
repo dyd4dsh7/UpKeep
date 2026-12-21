@@ -8,6 +8,7 @@ struct RubyGemRuntime: Sendable {
     private let platform: String
     private let systemUserSpecs: Set<String>?
     private let usesPublicRegistry: Bool
+    var hasUserGems: Bool { systemUserSpecs?.contains { $0.hasSuffix(".gemspec") } == true }
 
     static func load(_ path: String) async -> Self? {
         // The full environment can contain authenticated source URLs. Keep it out of operation logs.

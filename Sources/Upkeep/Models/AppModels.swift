@@ -11,7 +11,10 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     /// Operations always resolve the current bundle path before acting.
     let discoveredPath: String
     let sparkleFeedURL: URL?
+    let fallbackAppcast: PublicAppcast?
     let githubRepository: String?
+    let fallbackGitHubProduct: GitHubMacProduct?
+    let hasUnresolvedUpdateChannel: Bool
     let hasAppStoreReceipt: Bool
     let updateManagement: AppUpdateManagement
     let hasBuiltInUpdater: Bool
@@ -19,9 +22,11 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     let mozillaUpdateChannel: MozillaUpdateChannel?
     let chromiumUpdateChannel: ChromiumUpdateChannel?
     let braveUpdateChannel: BraveUpdateChannel?
-    /// `latest-mac.yml` for Electron apps using electron-updater's generic provider.
+    /// The channel's Mac manifest for electron-updater.
     let electronUpdateFeedURL: URL?
     let vendorUpdateProduct: VendorUpdateProduct?
+    /// Resolved after discovery, once installed casks are known.
+    var catalogRelease: CatalogRelease?
     /// An iPhone or iPad app running on Apple silicon, wrapped in a Mac bundle.
     let isWrappedIOSApp: Bool
     let steamAppID: String?
@@ -33,7 +38,21 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     var needsAppleSiliconMigration: Bool {
         architecture.needsMigration(onAppleSilicon: AppArchitectureInspector.isAppleSilicon)
     }
-    var prereleaseChannel: PrereleaseChannel? { VersionComparator.prereleaseChannel(for: installedVersion) }
+    /// A translated cask must not replace a native, universal or unknown build.
+    var canMatchRosettaCask: Bool {
+        architecture == .intel && architectures.contains("x86_64")
+    }
+    var prereleaseChannel: PrereleaseChannel? {
+        vendorUpdateProduct?.prereleaseChannel ?? fallbackAppcast?.channel ?? browserPrereleaseChannel
+            ?? VersionComparator.prereleaseChannel(for: installedVersion)
+    }
+    var browserPrereleaseChannel: PrereleaseChannel? {
+        if mozillaUpdateChannel == .nightly || chromiumUpdateChannel == .canary || braveUpdateChannel == .nightly { return .nightly }
+        if chromiumUpdateChannel == .dev || braveUpdateChannel == .dev { return .development }
+        if mozillaUpdateChannel == .beta || mozillaUpdateChannel == .developerEdition
+            || chromiumUpdateChannel == .beta || braveUpdateChannel == .beta { return .beta }
+        return nil
+    }
     /// Checked through a publisher's own version service (the `.developer` source).
     var usesDeveloperUpdateService: Bool {
         mozillaUpdateChannel != nil || chromiumUpdateChannel != nil
@@ -48,7 +67,10 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
         buildVersion: String?,
         url: URL,
         sparkleFeedURL: URL?,
+        fallbackAppcast: PublicAppcast? = nil,
         githubRepository: String?,
+        fallbackGitHubProduct: GitHubMacProduct? = nil,
+        hasUnresolvedUpdateChannel: Bool = false,
         hasAppStoreReceipt: Bool,
         updateManagement: AppUpdateManagement? = nil,
         hasBuiltInUpdater: Bool? = nil,
@@ -74,13 +96,16 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
         self.url = url
         self.discoveredPath = discoveredPath ?? url.resolvingSymlinksInPath().standardizedFileURL.path
         self.sparkleFeedURL = sparkleFeedURL
+        self.fallbackAppcast = fallbackAppcast
         self.githubRepository = githubRepository
+        self.fallbackGitHubProduct = fallbackGitHubProduct
+        self.hasUnresolvedUpdateChannel = hasUnresolvedUpdateChannel
         self.hasAppStoreReceipt = hasAppStoreReceipt
         self.updateManagement = updateManagement ?? (hasAppStoreReceipt ? .appStore : .direct)
         self.hasBuiltInUpdater = hasBuiltInUpdater ?? (
             sparkleFeedURL != nil || mozillaUpdateChannel != nil
                 || chromiumUpdateChannel != nil || braveUpdateChannel != nil
-                || electronUpdateFeedURL != nil || vendorUpdateProduct != nil
+                || electronUpdateFeedURL != nil || vendorUpdateProduct?.usesBuiltInUpdater == true
         )
         self.mozillaUpdateProduct = mozillaUpdateChannel == nil
             ? nil
@@ -111,8 +136,12 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     /// `brew install --adopt` only adopts the bundle at the cask's target in
     /// `/Applications`. Elsewhere it installs a second copy instead.
     var allowsHomebrewAdoption: Bool {
-        updateManagement == .direct && !isWrappedIOSApp
+        updateManagement == .direct && !isWrappedIOSApp && !hasAppStoreReceipt && !hasUnresolvedUpdateChannel
             && url.standardizedFileURL.deletingLastPathComponent().path == "/Applications"
+    }
+
+    var homebrewMatchKeys: Set<String> {
+        homebrewProductNameVariants(name).union([url.standardizedFileURL.path])
     }
 
     func replacingGitHubRepository(_ repository: String?) -> InstalledApp {
@@ -123,7 +152,9 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
             buildVersion: buildVersion,
             url: url,
             sparkleFeedURL: sparkleFeedURL,
+            fallbackAppcast: fallbackAppcast,
             githubRepository: repository,
+            hasUnresolvedUpdateChannel: hasUnresolvedUpdateChannel,
             hasAppStoreReceipt: hasAppStoreReceipt,
             updateManagement: updateManagement,
             hasBuiltInUpdater: hasBuiltInUpdater,
@@ -151,6 +182,7 @@ enum MozillaUpdateProduct: String, Hashable, Sendable {
 
 enum MozillaUpdateChannel: String, Hashable, Sendable {
     case release
+    case beta
     case developerEdition
     case nightly
     case esr
@@ -183,6 +215,7 @@ enum AppUpdateManagement: String, Codable, Hashable, Sendable {
     case discord = "Discord"
     case epicGames = "Epic Games"
     case tailscale = "Tailscale"
+    case thincast = "Thincast Client"
     case claudeCode = "Claude Code"
     case macOS = "macOS"
 
@@ -190,7 +223,7 @@ enum AppUpdateManagement: String, Codable, Hashable, Sendable {
         switch self {
         case .testFlight, .setapp, .microsoftAutoUpdate, .steam,
              .adobeCreativeCloud, .jetBrainsToolbox, .spotify, .discord, .epicGames,
-             .tailscale, .claudeCode, .macOS:
+             .tailscale, .thincast, .claudeCode, .macOS:
             true
         case .direct, .appStore: false
         }
@@ -208,6 +241,7 @@ enum AppUpdateManagement: String, Codable, Hashable, Sendable {
         case .discord: "Open Discord"
         case .epicGames: "Open Epic Games"
         case .tailscale: "Open Tailscale"
+        case .thincast: "Open Thincast Downloads"
         case .claudeCode: "Open Claude Code Docs"
         case .macOS: "Open Software Update"
         case .appStore: "Open App Store"
@@ -227,6 +261,7 @@ enum AppUpdateManagement: String, Codable, Hashable, Sendable {
         case .discord: "bubble.left.and.bubble.right.fill"
         case .epicGames: "gamecontroller.fill"
         case .tailscale: "network"
+        case .thincast: "desktopcomputer"
         case .claudeCode: "terminal.fill"
         case .macOS: "gear.badge"
         case .appStore: "storefront.fill"
@@ -246,6 +281,7 @@ enum AppUpdateManagement: String, Codable, Hashable, Sendable {
         case .discord: "Discord manages updates through its built-in updater."
         case .epicGames: "This app or game is managed by Epic Games Launcher."
         case .tailscale: "This standalone edition uses Tailscale’s built-in updater."
+        case .thincast: "One Thincast Client installer updates Remote Desktop, RD WebAccess and the updater together."
         case .claudeCode: "Claude Code creates this helper and keeps it with the Claude Code command-line tool."
         case .macOS: "This Apple app is updated as part of macOS."
         case .appStore: "This app is updated through the Mac App Store."
@@ -279,6 +315,7 @@ enum ReleaseVerification: String, Hashable, Sendable {
     case publisherFeed = "Publisher feed"
     case sparkleSignature = "Sparkle signature declared"
     case repositoryMatch = "Repository matched"
+    case catalogMatch = "Catalog match"
 }
 
 enum UpdateSource: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -287,6 +324,7 @@ enum UpdateSource: String, Codable, CaseIterable, Identifiable, Sendable {
     case sparkle = "Sparkle"
     case homebrew = "Homebrew"
     case github = "GitHub"
+    case catalog = "App Catalog"
 
     var id: Self { self }
 
@@ -297,6 +335,7 @@ enum UpdateSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .sparkle: "Developer-published update feed"
         case .homebrew: "Homebrew-managed package"
         case .github: "Matched GitHub repository"
+        case .catalog: "Bundle ID and filename matched in the Homebrew catalog"
         }
     }
 
@@ -308,6 +347,7 @@ enum UpdateSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .developer, .sparkle: "the developer’s download page"
         case .homebrew: "Homebrew"
         case .github: "the GitHub release page"
+        case .catalog: "the Homebrew catalog listing"
         }
     }
 }
@@ -370,6 +410,7 @@ struct UpdateCandidate: Identifiable, Hashable, Sendable {
         case .developer: .publisherFeed
         case .sparkle: .publisherFeed
         case .github: .repositoryMatch
+        case .catalog: .catalogMatch
         }
     }
 
@@ -389,9 +430,10 @@ struct UpdateCandidate: Identifiable, Hashable, Sendable {
         return switch source {
         case .homebrew: "Update"
         case .appStore: usesMacAppStoreCLI ? "Update" : "Open App Store"
-        case .developer: "Open App"
+        case .developer: actionURL?.scheme == "https" ? "View Download" : "Open App"
         case .sparkle: "Download"
         case .github: "View Release"
+        case .catalog: "View Listing"
         }
     }
 }
@@ -489,10 +531,11 @@ struct AvailableUpdate: Identifiable, Hashable, Sendable {
     private static func sourceRank(_ candidate: UpdateCandidate) -> Int {
         switch candidate.source {
         case .appStore: 0
-        case .homebrew: candidate.requiresHomebrewAdoption ? 5 : 1
+        case .homebrew: candidate.requiresHomebrewAdoption ? 6 : 1
         case .developer: 2
         case .sparkle: 3
         case .github: 4
+        case .catalog: 5
         }
     }
 
@@ -534,9 +577,10 @@ struct AvailableUpdate: Identifiable, Hashable, Sendable {
         return switch source {
         case .homebrew: "Install with Homebrew"
         case .appStore: primaryCandidate.usesMacAppStoreCLI ? "Install with mas in Terminal (asks for your password)" : "Open in the App Store"
-        case .developer: "Open the app's built-in updater"
+        case .developer: actionURL?.scheme == "https" ? "Open the developer’s download page" : "Open the app's built-in updater"
         case .sparkle: "Open the developer download"
         case .github: "Open the GitHub release"
+        case .catalog: "Review the version on Homebrew’s website"
         }
     }
 }
@@ -588,7 +632,7 @@ enum BatchUpdateItem: Identifiable, Hashable, Sendable {
         case let .application(update): update.actionDescription
         case let .homebrew(package): "Upgrade \(package.kind.rawValue.lowercased()) with Homebrew"
         case let .developer(package):
-            package.canUpdateAutomatically ? "Install with \(package.manager.rawValue)" : "Open \(package.manager.rawValue) to finish updating"
+            package.canUpdateAutomatically ? "Install with \(package.managerLabel)" : "Open \(package.manager.rawValue) to finish updating"
         case let .model(model): "Pull with \(model.runtime.rawValue)"
         }
     }
@@ -691,6 +735,7 @@ enum ScanStatus: Equatable, Sendable {
 }
 
 enum ScanWarningSource: String, Codable, Sendable {
+    case catalog = "App Catalog"
     case appStore = "App Store"
     case developer = "Developer"
     case sparkle = "Sparkle"
@@ -890,7 +935,8 @@ enum HomebrewPackageKind: String, Codable, Sendable {
 
 /// "Docker Desktop", "docker-desktop" and "Docker" all name the same product.
 func homebrewProductNameVariants(_ value: String) -> Set<String> {
-    let normalized = value.lowercased().filter(\.isLetter)
+    let normalized = value.lowercased().filter { $0.isLetter || $0.isNumber }
+    guard !normalized.isEmpty else { return [] }
     var values: Set<String> = [normalized]
     for suffix in ["desktop", "app"] where normalized.hasSuffix(suffix) && normalized.count > suffix.count {
         values.insert(String(normalized.dropLast(suffix.count)))
@@ -905,7 +951,8 @@ extension HomebrewPackage {
             homepage: package.homepage, license: package.license, installedVersion: package.installedVersion,
             currentVersion: package.currentVersion, kind: package.kind, isOutdated: false,
             isDependency: package.isDependency, dependencies: package.dependencies, versionScheme: package.versionScheme,
-            tap: package.tap, autoUpdates: package.autoUpdates, appArtifactNames: package.appArtifactNames, isPinned: true)
+            tap: package.tap, autoUpdates: package.autoUpdates, appArtifactNames: package.appArtifactNames,
+            isCommandLineCask: package.isCommandLineCask, isPinned: true)
     }
 }
 
@@ -933,6 +980,8 @@ struct HomebrewPackage: Identifiable, Hashable, Sendable {
     var autoUpdates = false
     /// App bundles the cask installs, such as `Docker.app` for docker-desktop.
     var appArtifactNames: [String] = []
+    /// Casks such as copilot-cli install executables without an app bundle.
+    var isCommandLineCask = false
     /// The version in Homebrew's receipt, kept when `installedVersion` is
     /// replaced with the app's own version, so reconciling twice agrees.
     var homebrewRecordedVersion: String? = nil
@@ -940,11 +989,12 @@ struct HomebrewPackage: Identifiable, Hashable, Sendable {
     /// skips it, so Upkeep shows it as current.
     var isPinned = false
 
-    /// Cask names, token and app bundle names, normalized for matching apps.
+    /// A known bundle destination takes precedence over similar product names.
+    /// Only casks without a declared app target need the legacy name lookup.
     var appMatchNames: Set<String> {
-        guard kind == .cask else { return [] }
-        return ([displayName, token] + appArtifactNames.map { ($0 as NSString).deletingPathExtension })
-            .reduce(into: Set<String>()) { $0.formUnion(homebrewProductNameVariants($1)) }
+        guard kind == .cask, !isCommandLineCask else { return [] }
+        if !appArtifactNames.isEmpty { return Set(appArtifactNames.map(homebrewAppTarget)) }
+        return homebrewProductNameVariants(displayName).union(homebrewProductNameVariants(token))
     }
     var exclusionVersion: String {
         versionScheme == 0 ? currentVersion : "scheme:\(versionScheme)|\(currentVersion)"
@@ -977,6 +1027,15 @@ struct AdoptableApp: Identifiable, Hashable, Sendable {
     let caskToken: String
     let caskVersion: String
     var prereleaseChannel: PrereleaseChannel? { VersionComparator.prereleaseChannel(for: caskVersion) }
+
+    var update: AvailableUpdate? {
+        guard UpdateScanner.caskIsNewer(caskVersion, than: app, token: caskToken) else { return nil }
+        return AvailableUpdate(
+            app: app, availableVersion: caskVersion, source: .homebrew,
+            releaseNotes: "A newer version is available from Homebrew. Updating will move this app under Homebrew management.",
+            actionURL: nil, homebrewToken: caskToken, requiresHomebrewAdoption: true
+        )
+    }
 }
 
 struct MacOSUpdate: Identifiable, Hashable, Sendable {
@@ -1112,6 +1171,7 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
     case googleCloud = "Google Cloud CLI"
     case azureCLI = "Azure CLI Extensions"
     case xcodeSimulators = "Xcode Simulator Runtimes"
+    case androidSDK = "Android SDK"
     var id: Self { self }
     /// Docker images change by content digest, and SDKMAN identifiers carry a
     /// vendor suffix ("21.0.5-tem") that reads like a prerelease. Their
@@ -1124,7 +1184,7 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
         case .vsCode, .uv, .pipx, .python, .rubyGems, .rustup, .cargo,
              .githubCLI, .go, .composer, .dotnet, .macPorts, .nix, .mise, .asdf, .dockerImages,
              .pixi, .krew, .juliaup, .opam, .dart, .poetry, .flutter, .ghcup, .swiftly, .conda, .sdkman, .claudeCode, .nvm,
-             .pyenv, .rbenv, .googleCloud, .azureCLI, .xcodeSimulators: false
+             .pyenv, .rbenv, .googleCloud, .azureCLI, .xcodeSimulators, .androidSDK: false
         }
     }
     var assetName: String {
@@ -1171,6 +1231,7 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
         case .googleCloud: "googlecloud"
         case .azureCLI: "azure"
         case .xcodeSimulators: "xcode"
+        case .androidSDK: "android"
         }
     }
     var packageLabel: String {
@@ -1214,6 +1275,7 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
         case .googleCloud: "Cloud command-line tools"
         case .azureCLI: "Azure CLI extension"
         case .xcodeSimulators: "Simulator runtime"
+        case .androidSDK: "Android development tool"
         }
     }
     var homepage: URL? {
@@ -1260,6 +1322,7 @@ enum DeveloperPackageManager: String, Codable, CaseIterable, Identifiable, Senda
         case .googleCloud: URL(string: "https://cloud.google.com/sdk")
         case .azureCLI: URL(string: "https://learn.microsoft.com/cli/azure/azure-cli-extensions-list")
         case .xcodeSimulators: URL(string: "https://developer.apple.com/documentation/xcode/installing-additional-simulator-runtimes")
+        case .androidSDK: URL(string: "https://developer.android.com/cli")
         }
     }
 }
@@ -1275,6 +1338,22 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
     let registryIdentifier: String?
     let installationContext: String?
     let canUpdateAutomatically: Bool
+    let extensionGallery: EditorExtensionGallery?
+
+    /// Keep the executable path as the identity even when two Rubies have
+    /// the same gem. Human-readable labels must not change saved exclusions.
+    var installationLabel: String? {
+        guard manager == .rubyGems, installationContext == nil else { return installationContext }
+        if executablePath == "/usr/bin/gem" { return "macOS Ruby (user)" }
+        if executablePath.contains("/opt/ruby/") || executablePath == "/opt/homebrew/bin/gem" {
+            return "Homebrew Ruby"
+        }
+        return (executablePath as NSString).deletingLastPathComponent
+    }
+
+    var managerLabel: String {
+        [manager.rawValue, installationLabel].compactMap { $0 }.joined(separator: " · ")
+    }
 
     init(
         name: String,
@@ -1284,9 +1363,16 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
         executablePath: String,
         registryIdentifier: String? = nil,
         installationContext: String? = nil,
-        canUpdateAutomatically: Bool = true
+        canUpdateAutomatically: Bool = true,
+        extensionGallery: EditorExtensionGallery? = nil
     ) {
-        id = "\(manager.rawValue):\(name):\(installationContext ?? executablePath)"
+        // Android can change the descriptive title between releases.
+        // Its package path stays the same across an update.
+        if manager == .androidSDK, let registryIdentifier {
+            id = "\(manager.rawValue):\(registryIdentifier):\(executablePath)"
+        } else {
+            id = "\(manager.rawValue):\(name):\(installationContext ?? executablePath)"
+        }
         isOutdated = latestVersion != currentVersion &&
             (manager.comparesExactVersions || VersionComparator.isNewer(latestVersion, than: currentVersion))
         self.name = name
@@ -1297,6 +1383,7 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
         self.registryIdentifier = registryIdentifier
         self.installationContext = installationContext
         self.canUpdateAutomatically = canUpdateAutomatically
+        self.extensionGallery = extensionGallery
     }
 
     var availablePrereleaseChannel: PrereleaseChannel? {
@@ -1321,7 +1408,8 @@ struct DeveloperPackage: Identifiable, Hashable, Sendable {
             executablePath: executablePath,
             registryIdentifier: registryIdentifier,
             installationContext: installationContext,
-            canUpdateAutomatically: canUpdateAutomatically
+            canUpdateAutomatically: canUpdateAutomatically,
+            extensionGallery: extensionGallery
         )
     }
 }

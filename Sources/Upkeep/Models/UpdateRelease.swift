@@ -19,7 +19,7 @@ extension HomebrewPackage {
         // Homebrew reports auto-updating casks as current unless run with
         // --greedy, and its recorded version is stale once the app updates
         // itself. Compare the catalog with the app actually installed.
-        if autoUpdates, !isOutdated, UpdateScanner.caskIsNewer(currentVersion, than: app) {
+        if autoUpdates, !isOutdated, UpdateScanner.caskIsNewer(currentVersion, than: app, token: token) {
             // `brew upgrade --cask` only acts when its recorded version differs
             // from the cask's. When Homebrew already installed this version and
             // the app is older, the app's own updater moved it back (Discord
@@ -37,7 +37,8 @@ extension HomebrewPackage {
             token: token, displayName: displayName, description: description, homepage: homepage,
             license: license, installedVersion: installedVersion, currentVersion: currentVersion,
             kind: kind, isOutdated: isOutdated, isDependency: isDependency, dependencies: dependencies,
-            versionScheme: versionScheme, tap: tap, autoUpdates: autoUpdates, appArtifactNames: appArtifactNames
+            versionScheme: versionScheme, tap: tap, autoUpdates: autoUpdates, appArtifactNames: appArtifactNames,
+            isCommandLineCask: isCommandLineCask, isPinned: isPinned
         )
         package.homebrewRecordedVersion = homebrewRecordedVersion ?? self.installedVersion
         return package

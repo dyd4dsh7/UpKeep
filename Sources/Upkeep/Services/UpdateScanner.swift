@@ -5,6 +5,7 @@ enum AppUpdateSource: Sendable {
     case developer
     case sparkle
     case github
+    case catalog
 
     var source: UpdateSource {
         switch self {
@@ -12,30 +13,46 @@ enum AppUpdateSource: Sendable {
         case .developer: .developer
         case .sparkle: .sparkle
         case .github: .github
+        case .catalog: .catalog
         }
     }
+}
+
+func enabledAppUpdateSources(for app: InstalledApp, settings: ScanSettings) -> [AppUpdateSource] {
+    enabledAppUpdateSources(for: app, checkAppStore: settings.checkAppStore, checkSparkle: settings.checkSparkle,
+                            checkGitHub: settings.checkGitHub, checkHomebrew: settings.checkHomebrew)
 }
 
 func enabledAppUpdateSources(
     for app: InstalledApp,
     checkAppStore: Bool,
     checkSparkle: Bool,
-    checkGitHub: Bool
+    checkGitHub: Bool,
+    checkHomebrew: Bool = true
 ) -> [AppUpdateSource] {
     switch app.updateManagement {
     case .appStore:
         return checkAppStore ? [.appStore] : []
     case .direct:
         var sources: [AppUpdateSource] = []
-        if app.usesDeveloperUpdateService { sources.append(.developer) }
-        if checkSparkle, app.sparkleFeedURL != nil { sources.append(.sparkle) }
+        if app.usesDeveloperUpdateService, checkGitHub || app.vendorUpdateProduct?.needsGitHubReleases != true {
+            sources.append(.developer)
+        }
+        if checkSparkle, app.sparkleFeedURL != nil, checkGitHub || app.fallbackAppcast?.needsGitHubReleases != true {
+            sources.append(.sparkle)
+        }
         if checkGitHub, app.githubRepository != nil { sources.append(.github) }
+        if checkHomebrew, app.catalogRelease != nil { sources.append(.catalog) }
         return sources
-    case .microsoftAutoUpdate:
+    case .microsoftAutoUpdate, .discord, .thincast, .jetBrainsToolbox, .steam:
         return app.vendorUpdateProduct == nil ? [] : [.developer]
-    case .testFlight, .setapp, .steam,
-         .adobeCreativeCloud, .jetBrainsToolbox, .spotify, .discord, .epicGames,
-         .tailscale, .claudeCode, .macOS:
+    case .tailscale:
+        return checkSparkle && app.sparkleFeedURL != nil ? [.sparkle] : []
+    case .spotify:
+        return checkHomebrew && app.catalogRelease != nil ? [.catalog] : []
+    case .testFlight, .setapp,
+         .adobeCreativeCloud, .epicGames,
+         .claudeCode, .macOS:
         return []
     }
 }
@@ -63,6 +80,7 @@ struct UpdateScanner: Sendable {
         let updates: [AvailableUpdate]
         let failedSources: Set<UpdateSource>
         let warnings: [ScanWarning]
+        var catalogRelease: CatalogRelease?
 
         static let empty = TargetedAppReport(updates: [], failedSources: [], warnings: [])
     }
@@ -70,11 +88,26 @@ struct UpdateScanner: Sendable {
     /// Checks only the sources declared by one application. Homebrew candidates are
     /// refreshed separately by token in `UpkeepStore`.
     func scan(app: InstalledApp, settings: ScanSettings) async -> TargetedAppReport {
-        let result = await checkApp(app, settings: settings)
+        var resolved = app
+        if !settings.checkHomebrew { resolved.catalogRelease = nil }
+        if settings.checkHomebrew, settings.appSourceFilter?.contains(.catalog) ?? true, CatalogRelease.canCheck(app) {
+            do {
+                let catalog = try await dependencies.homebrew.caskCatalog()
+                resolved.catalogRelease = AppReleaseCatalog(catalog).release(for: app)
+            } catch {
+                return TargetedAppReport(
+                    updates: [], failedSources: [.catalog],
+                    warnings: [scanWarning(.catalog, error: error, itemName: app.name, itemID: app.id)],
+                    catalogRelease: app.catalogRelease
+                )
+            }
+        }
+        let result = await checkApp(resolved, settings: settings)
         return TargetedAppReport(
             updates: result.updates,
             failedSources: result.failedSources,
-            warnings: result.warnings
+            warnings: result.warnings,
+            catalogRelease: resolved.catalogRelease
         )
     }
 
@@ -125,18 +158,20 @@ struct UpdateScanner: Sendable {
             await progress(.homebrewInventory(packages))
             return packages
         }
-        async let brewCatalog = scopedResult(enabled: settings.checkHomebrew && settings.includeAdvancedSources) {
-            try await dependencies.homebrew.caskCatalog()
-        }
         async let macOSReport = scanSystem(settings: settings, progress: progress)
         async let developerReport = scanDeveloperSources(settings: settings, progress: progress)
         async let localModels = scanModelSources(settings: settings, progress: progress)
 
         // App source checks only depend on discovery, so do not hold them behind
         // Homebrew, softwareupdate, developer-manager, or model scans.
-        let apps = await installedApps
-        await progress(.discovered(apps))
-        async let appChecks = checkApps(apps, settings: settings, progress: progress)
+        let discovered = await installedApps
+        await progress(.discovered(discovered))
+        async let appChecks = checkApps(discovered, settings: settings, progress: progress)
+        let needsCatalog = settings.includeAdvancedSources || discovered.contains(where: CatalogRelease.canCheck)
+        async let brewCatalog = scopedResult(enabled: settings.checkHomebrew && needsCatalog) {
+            try await dependencies.homebrew.caskCatalog()
+        }
+        var apps = discovered
         let brewResult = await brewInventory
 
         var warnings: [ScanWarning] = []
@@ -201,13 +236,16 @@ struct UpdateScanner: Sendable {
                 adoptable = []
                 homebrewCatalogStatus = .failed
             } else {
-                adoptable = dependencies.homebrew.adoptableApps(
+                let index = AppReleaseCatalog(catalog)
+                apps = index.matching(apps, excluding: packages)
+                updates += apps.compactMap { $0.catalogRelease?.update(for: $0) }
+                adoptable = settings.includeAdvancedSources ? dependencies.homebrew.adoptableApps(
                     from: apps,
                     catalog: catalog,
                     excluding: packages
                 ).filter {
                     settings.includePrereleaseUpdates || !VersionComparator.isPrerelease($0.caskVersion)
-                }
+                } : []
                 homebrewCatalogStatus = .succeeded
             }
         case let .failure(error):
@@ -217,17 +255,7 @@ struct UpdateScanner: Sendable {
                 warnings.append(scanWarning(.homebrew, error: error, prefix: "Cask catalog: "))
             }
         }
-        for item in adoptable where Self.caskIsNewer(item.caskVersion, than: item.app) {
-            updates.append(AvailableUpdate(
-                app: item.app,
-                availableVersion: item.caskVersion,
-                source: .homebrew,
-                releaseNotes: "A newer version is available from Homebrew. Updating will move this app under Homebrew management.",
-                actionURL: nil,
-                homebrewToken: item.caskToken,
-                requiresHomebrewAdoption: true
-            ))
-        }
+        updates += adoptable.compactMap(\.update)
 
         let consolidatedUpdates = Dictionary(grouping: updates, by: { $0.app.id })
             .values
@@ -253,7 +281,8 @@ struct UpdateScanner: Sendable {
             homebrewCatalogStatus == .failed ? .error : .info,
             category: .source,
             "Homebrew cask catalog \(diagnosticDescription(homebrewCatalogStatus))",
-            metadata: ["Adoptable applications": "\(adoptable.count)"]
+            metadata: ["Adoptable applications": "\(adoptable.count)",
+                       "Catalog version checks": "\(apps.count { $0.catalogRelease != nil })"]
         )
         DiagnosticsStore.shared.recordBuffered(
             systemReport.warnings.isEmpty ? .info : .warning,
@@ -433,12 +462,7 @@ struct UpdateScanner: Sendable {
     }
 
     private func enabledSources(for app: InstalledApp, settings: ScanSettings) -> [AppUpdateSource] {
-        enabledAppUpdateSources(
-            for: app,
-            checkAppStore: settings.checkAppStore,
-            checkSparkle: settings.checkSparkle,
-            checkGitHub: settings.checkGitHub
-        ).filter { settings.appSourceFilter?.contains($0.source) ?? true }
+        enabledAppUpdateSources(for: app, settings: settings).filter { settings.appSourceFilter?.contains($0.source) ?? true }
     }
 
     private func checkAppStoreBatch(_ apps: [InstalledApp]) async -> [AppSourceCheckResult] {
@@ -488,6 +512,8 @@ struct UpdateScanner: Sendable {
                     for: app,
                     includePrereleases: includePrereleases
                 )
+            case .catalog:
+                update = app.catalogRelease?.update(for: app)
             }
             recordAppSourceCheck(app: app, source: source, update: update, startedAt: startedAt)
             return AppSourceCheckResult(appID: app.id, source: source, update: update, warning: nil)
@@ -507,26 +533,24 @@ struct UpdateScanner: Sendable {
     static func appsByProductName(_ apps: [InstalledApp]) -> [String: InstalledApp] {
         var index: [String: InstalledApp] = [:]
         for app in apps {
-            for name in homebrewProductNameVariants(app.name) where index[name] == nil { index[name] = app }
+            for name in app.homebrewMatchKeys where index[name] == nil { index[name] = app }
         }
         return index
     }
 
     static func app(for package: HomebrewPackage, in appsByProductName: [String: InstalledApp]) -> InstalledApp? {
-        guard package.kind == .cask else { return nil }
-        // Prefer the cask's own app bundle names, then its display name and token.
-        let artifactNames = package.appArtifactNames
-            .flatMap { homebrewProductNameVariants(($0 as NSString).deletingPathExtension) }
-        let otherNames = homebrewProductNameVariants(package.displayName)
-            .union(homebrewProductNameVariants(package.token))
-        return (artifactNames + otherNames.sorted()).lazy.compactMap { appsByProductName[$0] }.first
+        package.appMatchNames.sorted().lazy.compactMap { appsByProductName[$0] }.first
     }
 
     static func allowsHomebrewCandidate(for app: InstalledApp) -> Bool {
         app.updateManagement == .direct && !app.isWrappedIOSApp
     }
 
-    static func caskIsNewer(_ candidate: String, than app: InstalledApp) -> Bool {
+    static func caskIsNewer(_ candidate: String, than app: InstalledApp, token: String = "") -> Bool {
+        if let version = CaskVersion.marketingVersion(candidate, token: token),
+           app.installedVersion.wholeMatch(of: /[0-9]+(?:\.[0-9]+){1,4}/) != nil {
+            return VersionComparator.isNewer(version, than: app.installedVersion)
+        }
         let parts = candidate.split(separator: ",", maxSplits: 1).map(String.init)
         guard let rawBase = parts.first else { return false }
         let hyphenParts = rawBase.split(separator: "-", maxSplits: 1).map(String.init)
@@ -553,6 +577,7 @@ extension UpdateSource {
         case .sparkle: .sparkle
         case .homebrew: .homebrew
         case .github: .github
+        case .catalog: .catalog
         }
     }
 }

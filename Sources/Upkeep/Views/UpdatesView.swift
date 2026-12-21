@@ -444,7 +444,7 @@ private struct DeveloperUpdateCard: View {
         } content: {
             ItemIdentityView(
                 title: package.name,
-                detail: [package.manager.rawValue, package.installationContext].compactMap { $0 }.joined(separator: " · "),
+                detail: package.managerLabel,
                 prereleaseChannel: package.prereleaseChannel,
                 prereleaseIsInstalled: package.prereleaseIsInstalled,
                 cveItem: CVEInventoryItem(package)

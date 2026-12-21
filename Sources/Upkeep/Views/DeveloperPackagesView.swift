@@ -142,6 +142,9 @@ struct DeveloperPackagesView: View {
             .tag(package.id)
         }
         .upkeepContentList()
+        // Keep selection in navigation, but give each scope its own native
+        // table. Expanding a filtered list in place re-enters row sizing.
+        .id(store.developerManagerFilter)
         .task(id: snapshot.list.ids) { await store.loadDescriptions(for: packages) }
     }
 
@@ -202,6 +205,7 @@ struct PackageSourceIcon: View {
         case "vscode": "chevron.left.forwardslash.chevron.right"
         case "github": "point.3.connected.trianglepath.dotted"
         case "rubygems": "diamond.fill"
+        case "android": "smartphone"
         default: "shippingbox.fill"
         }
     }
@@ -259,7 +263,9 @@ struct DeveloperPackageRow: View, Equatable {
             PackageManagerIcon(manager: package.manager)
         } content: {
             ItemIdentityView(
-                title: package.name,
+                title: package.manager == .androidSDK
+                    ? package.name.replacingOccurrences(of: "Android SDK ", with: "", options: .anchored)
+                    : package.name,
                 detail: rowDetail,
                 prereleaseChannel: package.prereleaseChannel,
                 prereleaseIsInstalled: package.prereleaseIsInstalled,
@@ -322,12 +328,14 @@ struct DeveloperPackageRow: View, Equatable {
     }
 
     static func rowDetail(for package: DeveloperPackage, description: String?, isRepeatedName: Bool) -> String {
-        if package.manager == .rubyGems, !package.canUpdateAutomatically, let context = package.installationContext {
+        if package.manager == .rubyGems, let context = package.installationLabel,
+           !package.canUpdateAutomatically || isRepeatedName {
             return context
         }
+        if package.manager == .androidSDK { return package.managerLabel }
         let folder = URL(fileURLWithPath: package.executablePath).deletingLastPathComponent().path
         let parts: [String?]
-        switch (description, isRepeatedName, package.installationContext) {
+        switch (description, isRepeatedName, package.installationLabel) {
         case let (_, true, context?):
             parts = [package.manager.rawValue, context]
         case let (description?, true, nil):
@@ -335,7 +343,7 @@ struct DeveloperPackageRow: View, Equatable {
         case let (description?, false, _):
             parts = [description, package.manager.rawValue]
         case (nil, _, _):
-            parts = [package.manager.rawValue, package.installationContext ?? folder]
+            parts = [package.manager.rawValue, package.installationLabel ?? folder]
         }
         return parts.compactMap { $0 }.joined(separator: " · ")
     }
@@ -378,7 +386,7 @@ private struct DeveloperPackageDetailContent: View {
                         InspectorVersionChip(current: package.currentVersion,
                                              latest: package.isOutdated ? package.latestVersion : nil)
                         InfoChip(text: package.manager.rawValue)
-                        if let context = package.installationContext { InfoChip(text: context) }
+                        if let context = package.installationLabel { InfoChip(text: context) }
                         if let channel = package.prereleaseChannel {
                             PrereleaseBadge(channel: channel, isInstalled: package.prereleaseIsInstalled, isChip: true)
                         }
@@ -397,7 +405,7 @@ private struct DeveloperPackageDetailContent: View {
                             GridRow { label("Latest"); Text(package.latestVersion).monospacedDigit().foregroundStyle(package.isOutdated ? .blue : .primary) }
                         }
                         GridRow { label("Manager"); Text(package.manager.rawValue) }
-                        if let context = package.installationContext { GridRow { label("Installation"); Text(context) } }
+                        if let context = package.installationLabel { GridRow { label("Installation"); Text(context) } }
                         GridRow { label("Executable"); Text(package.executablePath).lineLimit(2).textSelection(.enabled) }
                         if let homepage = package.manager.homepage { GridRow { label("Registry"); Link(homepage.host() ?? homepage.absoluteString, destination: packageURL ?? homepage) } }
                     }
@@ -406,7 +414,7 @@ private struct DeveloperPackageDetailContent: View {
                 RelatedInstallations(package: package)
                 actionGrid
 
-                if package.canUpdateAutomatically {
+                if package.canUpdateAutomatically && package.manager != .androidSDK {
                     DisclosureGroup("Install a specific version") {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Choose a release to install for this package.")
@@ -660,6 +668,7 @@ private struct DeveloperPackageDetailContent: View {
         case .googleCloud: return URL(string: "https://cloud.google.com/sdk/docs/release-notes")
         case .azureCLI: return URL(string: "https://learn.microsoft.com/cli/azure/azure-cli-extensions-list")
         case .xcodeSimulators: return URL(string: "https://developer.apple.com/documentation/xcode/installing-additional-simulator-runtimes")
+        case .androidSDK: return package.manager.homepage
         }
     }
 

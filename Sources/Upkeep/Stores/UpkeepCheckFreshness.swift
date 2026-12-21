@@ -11,8 +11,7 @@ extension UpkeepStore {
 
     private func addAppAttempts(to attempts: inout [String: String], app: InstalledApp, settings scanSettings: ScanSettings,
                                 failed: Set<UpdateSource>, warnings: [ScanWarning]) {
-        let sources = enabledAppUpdateSources(for: app, checkAppStore: scanSettings.checkAppStore,
-            checkSparkle: scanSettings.checkSparkle, checkGitHub: scanSettings.checkGitHub)
+        let sources = enabledAppUpdateSources(for: app, settings: scanSettings)
         for check in sources {
             let source = check.source
             guard scanSettings.appSourceFilter?.contains(source) ?? true else { continue }

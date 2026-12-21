@@ -239,6 +239,8 @@ enum DeveloperPackageUninstallAdapters {
             return DeveloperPackageUninstallPlan(
                 action: .simulatorRuntime(xcrun: package.executablePath, platform: identifier, build: package.currentVersion),
                 failureMessage: "Simulator runtime uninstall failed")
+        case .androidSDK:
+            throw AdapterError.unsupportedPackage(package.name)
         }
     }
 

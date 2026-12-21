@@ -4,6 +4,7 @@ import Foundation
 /// Items Upkeep can describe without a lookup never become a request.
 enum ItemDescriptionRequest: Hashable, Sendable {
     case developerPackage(manager: DeveloperPackageManager, identifier: String)
+    case editorExtension(gallery: URL, identifier: String)
     case app(AppDescriptionInput)
     case model(runtime: LocalModelRuntime, repository: String)
 
@@ -11,6 +12,8 @@ enum ItemDescriptionRequest: Hashable, Sendable {
         switch self {
         case let .developerPackage(manager, identifier):
             "dev:\(manager.rawValue):\(identifier.lowercased())"
+        case let .editorExtension(gallery, identifier):
+            "extension:\(gallery.absoluteString):\(identifier.lowercased())"
         case let .app(input):
             input.key
         case let .model(runtime, repository):
@@ -59,6 +62,18 @@ enum ItemDescriptions {
         case .flutter: return "Google’s toolkit for building apps for mobile, web and desktop from one codebase"
         case .poetry: return "Python dependency management and packaging tool"
         case .xcodeSimulators: return "Simulator runtime for running and testing apps in Xcode"
+        case .androidSDK:
+            switch package.registryIdentifier?.split(separator: "/").first {
+            case "emulator": return "Runs Android apps on virtual devices"
+            case "platform-tools": return "Includes adb and fastboot for connecting to Android devices"
+            case "cmdline-tools": return "Manages Android SDK packages and virtual devices"
+            case "build-tools": return "Compiles and packages Android apps"
+            case "platforms": return "Android APIs for compiling apps"
+            case "system-images": return "Operating system image for the Android Emulator"
+            case "ndk": return "Tools for building native Android libraries"
+            case "cmake": return "Builds C and C++ code for Android"
+            default: return "Command-line tools for Android development"
+            }
         case .swiftly: return "Swift toolchain installed with swiftly"
         case .juliaup: return "Julia language release managed by juliaup"
         case .pyenv: return "Python version managed by pyenv"
@@ -83,7 +98,10 @@ enum ItemDescriptions {
             // Registry names never contain spaces; display names such as
             // "CPython Python 3.10" are not packages.
             guard !identifier.contains(where: \.isWhitespace) else { return nil }
-        case .vsCode, .dockerImages:
+        case .vsCode:
+            guard let gallery = package.extensionGallery else { return nil }
+            return .editorExtension(gallery: gallery.queryURL, identifier: identifier)
+        case .dockerImages:
             break
         case .githubCLI, .go:
             guard githubRepository(from: identifier) != nil else { return nil }
@@ -105,7 +123,15 @@ enum ItemDescriptions {
     }
 
     static func builtIn(for app: InstalledApp) -> String? {
-        app.bundleIdentifier.flatMap { appleApps[$0.lowercased()] }
+        guard let identifier = app.bundleIdentifier?.lowercased() else { return nil }
+        return switch identifier {
+        case "com.atapper.ports": "Shows local development servers in the menu bar"
+        case "com.thincast.rdc.app": "Connects to remote desktops over RDP"
+        case "com.thincast.client.rdwebaccessclient": "Opens remote apps and desktops from RD Web Access"
+        case "com.thincast.tcc.updater.app": "Updates the Thincast Client suite"
+        case "com.anthropic.claude-code-url-handler": "Opens Claude Code links in the terminal"
+        default: appleApps[identifier]
+        }
     }
 
     static func builtIn(for model: LocalLLMModel) -> String? {
@@ -432,7 +458,10 @@ actor ItemDescriptionClient: ItemDescribing {
     }
 
     init(
-        caskCatalog: @escaping @Sendable () async throws -> [CatalogCask] = { try await HomebrewClient().caskCatalog() },
+        caskCatalog: @escaping @Sendable () async throws -> [CatalogCask] = {
+            guard HomebrewClient.brewURL != nil else { return [] }
+            return try await HomebrewClient().caskCatalog()
+        },
         appStoreLookup: @escaping @Sendable ([String]) async throws -> [String: AppStoreClient.LookupResult] = {
             try await AppStoreClient().lookup(bundleIDs: $0)
         },
@@ -562,6 +591,8 @@ actor ItemDescriptionClient: ItemDescribing {
         switch request {
         case let .developerPackage(manager, identifier):
             return await lookupPackage(manager: manager, identifier: identifier, fetch: fetch)
+        case let .editorExtension(gallery, identifier):
+            return await extensionDescription(extensionID: identifier, gallery: gallery, fetch: fetch)
         case let .model(_, repository):
             guard let url = URL(string: "https://huggingface.co/api/models/\(pathEncoded(repository))") else { return .notFound }
             return await json(url, fetch: fetch) { object in
@@ -621,8 +652,6 @@ actor ItemDescriptionClient: ItemDescribing {
             return await json(URL(string: "https://hub.docker.com/v2/repositories/\(repository)/"), fetch: fetch) {
                 $0["description"] as? String
             }
-        case .vsCode:
-            return await visualStudioMarketplaceDescription(extensionID: identifier, fetch: fetch)
         case .dotnet:
             var components = URLComponents(string: "https://azuresearch-usnc.nuget.org/query")
             components?.queryItems = [URLQueryItem(name: "q", value: "packageid:\(identifier)"),
@@ -655,22 +684,28 @@ actor ItemDescriptionClient: ItemDescribing {
         return parts.joined(separator: "/").lowercased()
     }
 
-    private static func visualStudioMarketplaceDescription(
+    private static func extensionDescription(
         extensionID: String,
+        gallery: URL,
         fetch: @Sendable (URLRequest) async -> FetchOutcome
     ) async -> ItemDescriptionLookup? {
         guard let body = try? JSONSerialization.data(withJSONObject: [
             "filters": [["criteria": [["filterType": 7, "value": extensionID]]]],
             "flags": 0
         ]) else { return nil }
-        var request = URLRequest(url: EditorExtensionGallery.visualStudioMarketplace.queryURL)
+        var request = URLRequest(url: gallery)
         request.httpMethod = "POST"
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json;api-version=7.2-preview.1", forHTTPHeaderField: "Accept")
         return await json(request, fetch: fetch) { object in
             let extensions = (object["results"] as? [[String: Any]])?.first?["extensions"] as? [[String: Any]]
-            return extensions?.first?["shortDescription"] as? String
+            return extensions?.first { item in
+                guard let publisher = item["publisher"] as? [String: Any],
+                      let owner = publisher["publisherName"] as? String, let name = item["extensionName"] as? String
+                else { return false }
+                return "\(owner).\(name)".caseInsensitiveCompare(extensionID) == .orderedSame
+            }?["shortDescription"] as? String
         }
     }
 

@@ -107,6 +107,7 @@ struct AllAppsView: View {
                     }
                 }
                 .upkeepContentList()
+                .id(store.appListFilter)
                 .upkeepStateTransition()
                 .task(id: snapshot.rows) {
                     await store.loadDescriptions(for: snapshot.rows.lazy.map { apps[$0.index] })
@@ -406,16 +407,10 @@ struct AllAppsView: View {
         case .setapp: app.updateManagement == .setapp
         case .microsoftAutoUpdate: app.updateManagement == .microsoftAutoUpdate
         case .homebrew: store.homebrewPackage(for: app) != nil
-        case .sparkle: app.sparkleFeedURL != nil
-        case .github: app.githubRepository != nil
-        case .unmapped: isUnmapped(app)
+        case .sparkle: store.application(app, belongsTo: .sparkle)
+        case .github: store.application(app, belongsTo: .github)
+        case .unmapped: store.application(app, belongsTo: .noSource)
         }
-    }
-
-    private func isUnmapped(_ app: InstalledApp) -> Bool {
-        store.sources(for: app).isEmpty
-            && !app.updateManagement.isExternallyManaged
-            && !app.hasBuiltInUpdater
     }
 
     private func selectedAppID(in rows: [AllAppsProjection.Row]) -> Binding<String?> {
@@ -441,7 +436,7 @@ struct AllAppsView: View {
         let sources = store.sources(for: app)
         guard let first = sources.first else {
             if app.updateManagement.isExternallyManaged { return app.updateManagement.rawValue }
-            return app.hasBuiltInUpdater ? "Built-in updater" : "No update source"
+            return app.hasBuiltInUpdater ? "Check manually" : "No update source"
         }
         return sources.count == 1 ? first.rawValue : "\(first.rawValue) + \(sources.count - 1) more"
     }
@@ -500,16 +495,22 @@ struct AppDetailView: View {
         }
     }
 
+    private var checkStatus: ItemCheckStatus? {
+        // Apps with only a handoff have no check timestamp to wait for.
+        guard !store.sources(for: app).isEmpty || (app.updateManagement == .macOS && settings.checkMacOS) else { return nil }
+        return ItemCheckStatus(isRefreshing: store.isRefreshing(app), lastChecked: store.lastChecked(for: app))
+    }
+
     private var header: some View {
         InfoPanelHeader(
             title: app.name,
             subtitle: store.itemDescription(for: app),
-            status: ItemCheckStatus(isRefreshing: store.isRefreshing(app), lastChecked: store.lastChecked(for: app))
+            status: checkStatus
         ) {
             AppIcon(app: app, size: InfoPanelHeader<EmptyView, EmptyView>.iconSize)
         } facts: {
             InspectorVersionChip(current: app.installedVersion, latest: update?.displayAvailableVersion)
-                .help(app.buildVersion.map { "Version \(app.installedVersion), build \($0)" } ?? "Version \(app.installedVersion)")
+                .help(versionHelp)
             if store.isRunningForDisplay(app) { RunningBadge() }
             ForEach(store.sources(for: app)) { source in SourceBadge(source: source) }
             if app.updateManagement.isExternallyManaged {
@@ -529,6 +530,11 @@ struct AppDetailView: View {
             }
         }
         .task(id: app.id) { await store.loadDescriptions(for: [app]) }
+    }
+
+    private var versionHelp: String {
+        if case .steamClient = app.vendorUpdateProduct { return app.installedVersion }
+        return app.buildVersion.map { "Version \(app.installedVersion), build \($0)" } ?? "Version \(app.installedVersion)"
     }
 
     private var technicalDisclosure: some View {
@@ -657,7 +663,8 @@ struct AppDetailView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            if let detail = Self.additionalManagedDetail(
+            if app.updateManagement != .steam || app.steamAppID != nil,
+               let detail = Self.additionalManagedDetail(
                 app.managedUpdateStatus?.detail,
                 primaryDescription: primaryDescription
             ) {
@@ -804,12 +811,15 @@ struct AppDetailView: View {
             .disabled(store.isWorking(.homebrewAdoption(adoptableItem.id)))
             .help("Adopt with Homebrew using the \(adoptableItem.caskToken) cask")
         }
-        if app.updateManagement.isExternallyManaged {
+        let managerOpensApp = [.spotify, .discord, .tailscale].contains(app.updateManagement)
+            || app.bundleIdentifier?.lowercased() == "com.jetbrains.toolbox"
+        let primaryOpensManager = update != nil && (app.updateManagement == .thincast || (managerOpensApp && update?.requiresInAppInstallation == true))
+        if app.updateManagement.isExternallyManaged && !primaryOpensManager {
             Button { store.openUpdateManager(for: app) } label: {
                 Label(app.updateManagement.actionTitle, systemImage: app.updateManagement.systemImage)
             }
         }
-        if update?.actionTitle != "Open App" {
+        if !managerOpensApp && update?.actionTitle != "Open App" {
             Button { NSWorkspace.shared.open(app.url) } label: {
                 Label("Open App", systemImage: "arrow.up.forward.app")
             }
@@ -918,8 +928,9 @@ struct AppDetailView: View {
         }
         guard update == nil else { return "Update available" }
         // Only claim "Up to date" when a source actually answered for this app.
-        if store.sources(for: app).isEmpty { return "No update source" }
+        if store.sources(for: app).isEmpty { return app.hasBuiltInUpdater ? "Check manually" : "No update source" }
         if store.lastChecked(for: app) == nil { return "Not checked yet" }
+        if app.catalogRelease != nil { return "No newer catalog version" }
         return "Up to date"
     }
 
@@ -933,8 +944,14 @@ struct AppDetailView: View {
 
     private var primaryDescription: String {
         guard let update else { return statusDescription }
+        if case .steamClient = app.vendorUpdateProduct {
+            return "Open Steam to update the client on its current channel."
+        }
         if app.vendorUpdateProduct == .claude, update.requiresInAppInstallation {
             return "Restart Claude once the update has downloaded."
+        }
+        if update.source == .catalog, app.updateManagement == .spotify {
+            return "Homebrew lists a newer version. Open Spotify to check availability."
         }
         return update.requiresInAppInstallation
             ? "Open \(app.name) to install this update."
@@ -958,10 +975,19 @@ struct AppDetailView: View {
             let sources = failedSources.map(\.rawValue).joined(separator: ", ")
             return "\(sources) could not be checked. Upkeep cannot confirm this app is up to date. Review Source details or try Refresh again."
         }
+        if let version = app.catalogRelease?.version {
+            if app.updateManagement == .spotify {
+                return "Homebrew lists \(version)."
+            }
+            return "Homebrew lists \(version). The developer may have a newer release."
+        }
+        if case .steamClient = app.vendorUpdateProduct {
+            return "Upkeep checks the installed Steam client build against Valve’s release for this channel. Steam manages game downloads separately."
+        }
         if app.updateManagement.isExternallyManaged { return app.updateManagement.updateExplanation }
         if store.source(for: app) == nil {
             return app.hasBuiltInUpdater
-                ? "This app contains its own updater. Open the app to check or install updates."
+                ? "This app includes an updater framework, but Upkeep couldn’t find a release feed. Check in the app or with its developer."
                 : "No supported update source was detected for this app."
         }
         return "No newer version was reported by the configured update source."
@@ -984,8 +1010,13 @@ struct AppDetailView: View {
     }
 
     private var sourceURL: URL? {
+        // The suite already has a download action. In-app installations
+        // must not offer a second button that bypasses the updater.
+        if update?.source == .catalog || app.updateManagement == .thincast || (update != nil && app.vendorUpdateProduct?.downloadPage != nil)
+            || (update?.source == .sparkle && update?.requiresInAppInstallation == true) { return nil }
         if let actionURL = update?.actionURL { return actionURL }
         switch update?.source ?? store.source(for: app) {
+        case .catalog: return app.catalogRelease?.page
         case .homebrew:
             guard let token = store.homebrewPackage(for: app)?.token ?? adoptableItem?.caskToken ?? update?.homebrewToken else { return nil }
             return URL(string: "https://formulae.brew.sh/cask/\(token)")
@@ -993,7 +1024,7 @@ struct AppDetailView: View {
             guard let repository = app.githubRepository else { return nil }
             return URL(string: "https://github.com/\(repository)")
         case .developer:
-            return app.url
+            return app.vendorUpdateProduct?.downloadPage ?? app.url
         case .sparkle:
             return app.sparkleFeedURL
         case .appStore:
@@ -1007,6 +1038,7 @@ struct AppDetailView: View {
         switch update?.source ?? store.source(for: app) {
         case .appStore: "Open App Store"
         case .homebrew: "Open Homebrew"
+        case .catalog: "View Listing"
         case .developer: sourceURL?.isFileURL == true ? "Open App" : "Open Update Page"
         case .github: update == nil ? "Open GitHub" : "Open Release"
         case .sparkle: update?.actionURL == nil ? "Open Sparkle" : "Open Download"
@@ -1018,6 +1050,7 @@ struct AppDetailView: View {
         switch update?.source ?? store.source(for: app) {
         case .appStore: "storefront"
         case .homebrew: "shippingbox"
+        case .catalog: "book.closed"
         case .developer: sourceURL?.isFileURL == true ? "arrow.triangle.2.circlepath" : "arrow.up.right.square"
         case .github: "arrow.up.right.square"
         case .sparkle: update?.requiresInAppInstallation == true ? "arrow.down.circle" : "wand.and.stars"
@@ -1029,7 +1062,7 @@ struct AppDetailView: View {
         let names = store.sources(for: app).map(\.rawValue).joined(separator: ", ")
         if !names.isEmpty { return names }
         if app.updateManagement.isExternallyManaged { return app.updateManagement.rawValue }
-        return app.hasBuiltInUpdater ? "Built-in updater" : "No source"
+        return app.hasBuiltInUpdater ? "Check manually" : "No source"
     }
     private func detailLabel(_ text: String) -> some View { Text(text).foregroundStyle(.secondary) }
 }
@@ -1054,6 +1087,7 @@ struct SourceBadge: View {
         case .developer: .teal
         case .sparkle: .purple
         case .homebrew: .orange
+        case .catalog: .teal
         case .github: .primary
         }
     }

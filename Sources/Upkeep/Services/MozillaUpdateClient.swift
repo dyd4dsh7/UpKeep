@@ -1,6 +1,8 @@
 import Foundation
 
 struct MozillaUpdateClient: Sendable {
+    var onSource: (@Sendable (URL) async -> Void)? = nil
+
     /// Browser channels follow the installed build and vendor services report
     /// stable releases. `includePrereleases` only applies to Electron feeds,
     /// whose manifest can offer any version.
@@ -14,25 +16,18 @@ struct MozillaUpdateClient: Sendable {
             let sourceName: String
             if let channel = app.mozillaUpdateChannel,
                let product = app.mozillaUpdateProduct {
-                let versions = try await fetchStringDictionary(
-                    URL(string: "https://product-details.mozilla.org/1.0/\(product.rawValue)_versions.json")!
-                )
-                latest = Self.latestVersion(
-                    for: channel,
-                    product: product,
-                    installedVersion: app.installedVersion,
-                    versions: versions
-                )
+                latest = try await mozillaVersion(for: product, channel: channel, installedVersion: app.installedVersion)
                 comparisonLatest = latest
                 sourceName = product == .firefox ? "Mozilla Firefox" : "Mozilla Thunderbird"
             } else if let channel = app.chromiumUpdateChannel {
-                latest = try await chromiumVersion(for: channel)
+                latest = try await chromiumVersion(for: channel, intel: app.architecture == .intel || !AppArchitectureInspector.isAppleSilicon)
                 comparisonLatest = latest
                 sourceName = "Google Chrome"
             } else if let channel = app.braveUpdateChannel {
                 let brave = try await braveVersion(
                     for: channel,
-                    installedBundleVersion: app.installedVersion
+                    installedBundleVersion: app.installedVersion,
+                    intel: app.architecture == .intel || !AppArchitectureInspector.isAppleSilicon
                 )
                 latest = brave?.display
                 comparisonLatest = brave?.product
@@ -64,7 +59,7 @@ struct MozillaUpdateClient: Sendable {
                 releaseNotes: "Available from \(sourceName)’s official update service.",
                 actionURL: nil,
                 homebrewToken: nil,
-                sourcePrereleaseChannel: nil,
+                sourcePrereleaseChannel: app.browserPrereleaseChannel,
                 requiresInAppInstallation: true
             )
         } catch let error as UpdateSourceError {
@@ -90,6 +85,9 @@ struct MozillaUpdateClient: Sendable {
         switch channel {
         case .release:
             return versions["LATEST_FIREFOX_VERSION"]
+        case .beta:
+            return versions["LATEST_FIREFOX_RELEASED_DEVEL_VERSION"]
+                ?? versions["LATEST_FIREFOX_DEVEL_VERSION"]
         case .developerEdition:
             return versions["FIREFOX_DEVEDITION"]
                 ?? versions["LATEST_FIREFOX_DEVEL_VERSION"]
@@ -115,7 +113,7 @@ struct MozillaUpdateClient: Sendable {
         switch channel {
         case .release:
             return versions["LATEST_THUNDERBIRD_VERSION"]
-        case .developerEdition:
+        case .beta, .developerEdition:
             return versions["LATEST_THUNDERBIRD_DEVEL_VERSION"]
         case .nightly:
             return versions["LATEST_THUNDERBIRD_NIGHTLY_VERSION"]
@@ -172,17 +170,19 @@ struct MozillaUpdateClient: Sendable {
         return "\(releaseName[range]).\(productVersion)"
     }
 
-    private func fetchStringDictionary(_ url: URL) async throws -> [String: String] {
-        let data = try await fetch(url)
-        return try JSONDecoder().decode([String: String].self, from: data)
+    func mozillaVersion(for product: MozillaUpdateProduct, channel: MozillaUpdateChannel,
+                        installedVersion: String? = nil) async throws -> String? {
+        let url = URL(string: "https://product-details.mozilla.org/1.0/\(product.rawValue)_versions.json")!
+        let versions = try await JSONDecoder().decode([String: String].self, from: fetch(url))
+        // Browsing shows the current ESR. Installed copies stay on their own ESR major.
+        if channel == .esr, installedVersion == nil {
+            return versions[product == .firefox ? "FIREFOX_ESR" : "THUNDERBIRD_ESR"]
+        }
+        return Self.latestVersion(for: channel, product: product, installedVersion: installedVersion ?? "", versions: versions)
     }
 
-    private func chromiumVersion(for channel: ChromiumUpdateChannel) async throws -> String? {
-        #if arch(arm64)
-        let platform = "mac_arm64"
-        #else
-        let platform = "mac"
-        #endif
+    func chromiumVersion(for channel: ChromiumUpdateChannel, intel: Bool) async throws -> String? {
+        let platform = intel ? "mac" : "mac_arm64"
         let url = URL(
             string: "https://versionhistory.googleapis.com/v1/chrome/platforms/\(platform)/channels/\(channel.rawValue)/versions?page_size=20"
         )!
@@ -197,8 +197,19 @@ struct MozillaUpdateClient: Sendable {
 
     private func braveVersion(
         for channel: BraveUpdateChannel,
-        installedBundleVersion: String
+        installedBundleVersion: String,
+        intel: Bool
     ) async throws -> (product: String, display: String)? {
+        // Current Mac builds use Brave's product version. Older builds include
+        // the Chromium major, which is only published in the release name.
+        if channel != .dev, Self.braveProductVersion(installedBundleVersion) == installedBundleVersion {
+            let feed = PublicAppcast.brave(channel)
+            let url = feed.url(intel: intel)
+            let data = try await SparkleClient.appcastData(from: url)
+            guard let item = SparkleFeedParser(data: data, baseURL: url).parse(includePrereleases: channel != .release),
+                  item.hasMarketingVersion else { throw UpdateSourceError.malformedData("No compatible Brave Mac release.") }
+            return (item.version, item.version)
+        }
         let url = URL(
             string: "https://api.github.com/repos/brave/brave-browser/releases?per_page=100"
         )!
@@ -230,10 +241,10 @@ struct MozillaUpdateClient: Sendable {
     }
 
     private func fetch(_ url: URL) async throws -> Data {
-        try await PublisherHTTPClient.data(
-            from: url,
-            accepting: "application/vnd.github+json"
-        )
+        await onSource?(url)
+        return try await PublisherResponseCache.shared.data(for: "browser-" + url.absoluteString, maximumAge: 10 * 60) {
+            try await PublisherHTTPClient.data(from: url, accepting: "application/json")
+        }
     }
 
     struct BraveRelease: Codable, Equatable, Sendable {

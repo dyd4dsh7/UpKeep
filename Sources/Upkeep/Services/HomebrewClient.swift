@@ -43,7 +43,7 @@ struct HomebrewClient: Sendable {
     }
 
     func caskCatalog() async throws -> [CatalogCask] {
-        guard Self.brewURL != nil, let catalogURL = URL(string: "https://formulae.brew.sh/api/cask.json") else { return [] }
+        guard let catalogURL = URL(string: "https://formulae.brew.sh/api/cask.json") else { return [] }
         return try await CaskCatalogCache.shared.load(from: catalogURL)
     }
 
@@ -76,28 +76,35 @@ struct HomebrewClient: Sendable {
             claimedNames.formUnion(package.appMatchNames)
         }
 
-        // Index only eligible installed apps. The catalogue has thousands of aliases,
-        // most of which will never match anything on this Mac.
-        var pending: [String: [Int]] = [:]
-        for (index, app) in apps.enumerated() where app.allowsHomebrewAdoption {
-            let key = CatalogCask.matchKey(app.name)
-            guard !key.isEmpty, homebrewProductNameVariants(app.name).isDisjoint(with: claimedNames) else { continue }
-            pending[key, default: []].append(index)
-        }
-        var matches: [AdoptableApp] = []
-        func match(_ name: String, to cask: CatalogCask) {
-            // Removing the key preserves the catalogue's first-match ordering.
-            guard let indices = pending.removeValue(forKey: CatalogCask.matchKey(name)) else { return }
-            for index in indices {
-                matches.append(AdoptableApp(app: apps[index], caskToken: cask.token, caskVersion: cask.version))
+        // Adoption can replace an app. A display name or alias alone is not
+        // evidence of ownership. Count competing targets even for self-updating
+        // casks, e.g. OpenAI's ChatGPT.app and vincelwt's Chatgpt.app.
+        let eligible = apps.filter { $0.allowsHomebrewAdoption && $0.homebrewMatchKeys.isDisjoint(with: claimedNames) }
+        let paths = Set(eligible.map { $0.url.standardizedFileURL.path.lowercased() })
+        guard !paths.isEmpty else { return [] }
+        var candidates: [String: CatalogCask] = [:]
+        var ambiguous: Set<String> = []
+        for cask in catalog where !cask.token.hasPrefix("font-") {
+            for artifact in cask.artifactAppNames {
+                let key = homebrewAppTarget(artifact).lowercased()
+                guard paths.contains(key) else { continue }
+                if let other = candidates[key], other.token != cask.token { ambiguous.insert(key) }
+                candidates[key] = cask
             }
         }
-        for cask in catalog {
-            if pending.isEmpty { break }
-            guard !cask.autoUpdates, !cask.token.hasPrefix("font-"), !installedTokens.contains(cask.token) else { continue }
-            cask.forEachAlias { match($0, to: cask) }
-        }
-        return matches.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
+        return eligible.compactMap { app -> AdoptableApp? in
+            let path = app.url.standardizedFileURL.path
+            let key = path.lowercased()
+            guard !ambiguous.contains(key), let cask = candidates[key], cask.isAvailable,
+                  cask.catalogOnlyKind == nil, !cask.token.contains("@"), !cask.autoUpdates,
+                  AppReleaseCatalog.displayVersion(cask) != nil,
+                  !cask.requiresRosetta || app.canMatchRosettaCask,
+                  cask.bundleIdentifier.map({ $0.lowercased() == app.bundleIdentifier?.lowercased() }) ?? true,
+                  !installedTokens.contains(cask.token),
+                  cask.artifactAppNames.contains(where: { homebrewAppTarget($0) == path })
+            else { return nil }
+            return AdoptableApp(app: app, caskToken: cask.token, caskVersion: cask.version)
+        }.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
     }
 
     func upgrade(_ package: HomebrewPackage) async throws {
@@ -233,10 +240,11 @@ struct HomebrewClient: Sendable {
     }
 }
 
-/// Keep only the fields used for adoption and app descriptions.
+/// Keep only the fields used for version notices, adoption and descriptions.
 struct SlimCaskCatalog: Codable {
-    static let currentFormat = 2
+    static let currentFormat = 25
     let format: Int
+    let platform: String
     let casks: [Entry]
 
     struct Entry: Codable {
@@ -246,23 +254,35 @@ struct SlimCaskCatalog: Codable {
         let a: Bool?
         let apps: [String]?
         let d: String?
+        let bundle: String?
+        let unavailable: Bool?
+        let catalogOnly: CatalogOnlyKind?
+        let rosetta: Bool?
     }
 
     init(_ catalog: [CatalogCask]) {
         format = Self.currentFormat
+        platform = CatalogCask.platform
         casks = catalog.map {
             Entry(t: $0.token, n: $0.name, v: $0.version, a: $0.autoUpdates ? true : nil,
-                  apps: $0.artifactAppNames.isEmpty ? nil : $0.artifactAppNames, d: $0.desc)
+                  apps: $0.artifactAppNames.isEmpty ? nil : $0.artifactAppNames, d: $0.desc,
+                  bundle: $0.bundleIdentifier, unavailable: $0.isAvailable ? nil : true,
+                  catalogOnly: $0.catalogOnlyKind, rosetta: $0.requiresRosetta ? true : nil)
         }
     }
 
     var catalog: [CatalogCask] {
-        casks.map { CatalogCask(token: $0.t, name: $0.n, version: $0.v, autoUpdates: $0.a ?? false, artifactAppNames: $0.apps ?? [], desc: $0.d) }
+        casks.map {
+            CatalogCask(token: $0.t, name: $0.n, version: $0.v, autoUpdates: $0.a ?? false,
+                        artifactAppNames: $0.apps ?? [], desc: $0.d, bundleIdentifier: $0.bundle,
+                        isAvailable: $0.unavailable != true, catalogOnlyKind: $0.catalogOnly,
+                        requiresRosetta: $0.rosetta == true)
+        }
     }
 
     static func decode(_ data: Data) -> [CatalogCask]? {
         guard let value = try? JSONDecoder().decode(SlimCaskCatalog.self, from: data),
-              value.format == currentFormat else { return nil }
+              value.format == currentFormat, value.platform == CatalogCask.platform else { return nil }
         return value.catalog
     }
 }
@@ -640,12 +660,14 @@ private struct CaskDTO: Decodable {
     let tap: String?
     private let installed: FlexibleString?
     private let autoUpdates: Bool?
+    let pinned: Bool
     private let artifacts: [CatalogArtifact]?
     var installedVersion: String? { installed?.value }
     var updatesItself: Bool { autoUpdates ?? false }
     var appNames: [String] { artifacts?.flatMap(\.appNames) ?? [] }
+    var binaryTargets: [String] { artifacts?.compactMap(\.binaryTarget) ?? [] }
     enum CodingKeys: String, CodingKey {
-        case token, name, desc, homepage, version, outdated, tap, installed, artifacts
+        case token, name, desc, homepage, version, outdated, tap, installed, artifacts, pinned
         case autoUpdates = "auto_updates"
     }
     init(from decoder: Decoder) throws {
@@ -659,6 +681,7 @@ private struct CaskDTO: Decodable {
         tap = try container.decodeIfPresent(String.self, forKey: .tap)
         installed = try container.decodeIfPresent(FlexibleString.self, forKey: .installed)
         autoUpdates = try? container.decodeIfPresent(Bool.self, forKey: .autoUpdates)
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         artifacts = try? container.decodeIfPresent([CatalogArtifact].self, forKey: .artifacts)
     }
 }
@@ -671,6 +694,22 @@ private struct FlexibleString: Decodable {
         throw DecodingError.typeMismatch(String.self, .init(codingPath: decoder.codingPath, debugDescription: "Expected string"))
     }
 }
+enum CatalogOnlyKind: String, Codable, Sendable {
+    case package = "Package"
+    case installer = "Installer"
+    case command = "Command-line tool"
+    case suite = "Suite"
+    case addOn = "Add-on"
+    case preview = "Preview"
+    case alternate = "Alternate release"
+
+    // A Homebrew "stable" field can contain an upstream release candidate.
+    // Only label explicit tracks. Letter suffixes also occur on stable builds.
+    static func hasPreviewLabel(_ version: String) -> Bool {
+        version.lowercased().contains(/(?:^|[0-9,._-])(?:alpha|beta|canary|nightly|preview|rc|snapshot)(?:[0-9,._-]|$)/)
+    }
+}
+
 struct CatalogCask: Decodable, Sendable {
     let token: String
     let name: [String]
@@ -678,6 +717,23 @@ struct CatalogCask: Decodable, Sendable {
     let autoUpdates: Bool
     let artifactAppNames: [String]
     let desc: String?
+    let bundleIdentifier: String?
+    let isAvailable: Bool
+    let catalogOnlyKind: CatalogOnlyKind?
+    let requiresRosetta: Bool
+
+    var advisoryTargets: [String] {
+        if !artifactAppNames.isEmpty { return artifactAppNames }
+        guard let package = ReviewedCaskIdentities.packages[token], package.bundleID == bundleIdentifier else { return [] }
+        return [package.filename]
+    }
+
+    /// Homebrew publishes a default plus sparse overrides for other platforms.
+    static let platform: String = {
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let release = [14: "sonoma", 15: "sequoia", 26: "tahoe", 27: "golden_gate"][major] ?? "unknown"
+        return (AppArchitectureInspector.isAppleSilicon ? "arm64_" : "") + release
+    }()
 
     init(
         token: String,
@@ -685,7 +741,11 @@ struct CatalogCask: Decodable, Sendable {
         version: String,
         autoUpdates: Bool = false,
         artifactAppNames: [String] = [],
-        desc: String? = nil
+        desc: String? = nil,
+        bundleIdentifier: String? = nil,
+        isAvailable: Bool = true,
+        catalogOnlyKind: CatalogOnlyKind? = nil,
+        requiresRosetta: Bool = false
     ) {
         self.token = token
         self.name = name
@@ -693,6 +753,10 @@ struct CatalogCask: Decodable, Sendable {
         self.autoUpdates = autoUpdates
         self.artifactAppNames = artifactAppNames
         self.desc = desc
+        self.bundleIdentifier = bundleIdentifier
+        self.isAvailable = isAvailable
+        self.catalogOnlyKind = catalogOnlyKind
+        self.requiresRosetta = requiresRosetta
     }
 
     // Versioned products can differ only by a number.
@@ -710,32 +774,172 @@ struct CatalogCask: Decodable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case token, name, version, artifacts, desc
+        case token, name, version, artifacts, desc, deprecated, disabled, variations, url
+        case requirements = "depends_on"
+        case supportedPlatforms = "supported_platforms"
         case autoUpdates = "auto_updates"
+        case requiresRosetta = "caveats_rosetta"
+    }
+
+    private struct PlatformKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    private struct Requirements: Decodable {
+        struct Architecture: Decodable { let type: String; let bits: Int }
+        let arch: [Architecture]?
+        let macos: [String: [String]]?
+
+        var supported: Bool {
+            let current = AppCompatibility.current
+            if let arch, !arch.isEmpty, !arch.contains(where: {
+                $0.bits == 64 && $0.type == (current.isAppleSilicon ? "arm" : "intel")
+            }) { return false }
+            guard let macos, !macos.isEmpty else { return true }
+            guard macos.count == 1 else { return false }
+            if let versions = macos[">="], versions.count == 1 { return current.permits(minimum: versions[0]) }
+            if let versions = macos["=="] {
+                return versions.contains(String(ProcessInfo.processInfo.operatingSystemVersion.majorVersion))
+            }
+            return false
+        }
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let variations = try? container.nestedContainer(keyedBy: PlatformKey.self, forKey: .variations)
+        let selected = try? variations?.nestedContainer(keyedBy: CodingKeys.self, forKey: PlatformKey(stringValue: Self.platform))
+        func values(_ key: CodingKeys) -> KeyedDecodingContainer<CodingKeys> {
+            if let selected, selected.contains(key) { return selected }
+            return container
+        }
         token = try container.decode(String.self, forKey: .token)
         name = try container.decode([String].self, forKey: .name)
-        version = try container.decode(String.self, forKey: .version)
-        autoUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoUpdates) ?? false
+        version = try values(.version).decode(String.self, forKey: .version)
+        autoUpdates = try values(.autoUpdates).decodeIfPresent(Bool.self, forKey: .autoUpdates) ?? false
+        let rosetta = try values(.requiresRosetta).decodeIfPresent(Bool.self, forKey: .requiresRosetta)
+        requiresRosetta = AppArchitectureInspector.isAppleSilicon && rosetta == true
         desc = try? container.decodeIfPresent(String.self, forKey: .desc)
-        let artifacts = try? container.decode([CatalogArtifact].self, forKey: .artifacts)
-        artifactAppNames = artifacts?.flatMap(\.appNames) ?? []
+        let artifacts = (try? values(.artifacts).decode([CatalogArtifact].self, forKey: .artifacts)) ?? []
+        artifactAppNames = artifacts.flatMap(\.appNames)
+        let package = ReviewedCaskIdentities.packages[token]
+        let hasPackage = package != nil && artifacts.count(where: \.isPackage) == 1
+        let download = try? values(.url).decode(String.self, forKey: .url)
+        let preview = Self.isPreview(token: token, version: version, download: download)
+        // A package or command can be browsed without claiming that its
+        // installer, helper or executable is an installed Mac app.
+        let appTarget = !artifactAppNames.isEmpty || hasPackage
+        if preview {
+            catalogOnlyKind = .preview
+        } else if artifactAppNames.count > 1 {
+            catalogOnlyKind = .suite
+        } else if appTarget {
+            catalogOnlyKind = token.contains("@") ? .alternate : nil
+        } else {
+            // A tool can also ship documentation or postflight steps.
+            // Prefer a declared installer or binary over generic artifacts.
+            catalogOnlyKind = artifacts.lazy.compactMap(\.kind).first(where: { $0 != .package })
+                ?? artifacts.lazy.compactMap(\.kind).first
+        }
+        let requirements = try? values(.requirements).decode(Requirements.self, forKey: .requirements)
+        let platforms = try? values(.supportedPlatforms).decode([String].self, forKey: .supportedPlatforms)
+        isAvailable = (appTarget || artifacts.contains { $0.kind != nil })
+            && !Self.platform.hasSuffix("unknown")
+            && platforms?.contains(Self.platform) == true
+            && (try? values(.disabled).decode(Bool.self, forKey: .disabled)) == false
+            && (try? values(.deprecated).decode(Bool.self, forKey: .deprecated)) == false
+            && requirements?.supported == true
+            && (token != "visual-studio-code" || AppCompatibility.current.permits(minimum: "15")
+                || VersionComparator.compare(version, "1.151") == .orderedAscending)
+        guard appTarget else {
+            bundleIdentifier = nil
+            return
+        }
+        let reviewed = artifactAppNames.isEmpty ? package?.bundleID : ReviewedCaskIdentities.applications[token]
+        bundleIdentifier = CaskIdentityEvidence.identifier(quit: artifacts.flatMap(\.quitIDs),
+                                                          paths: artifacts.flatMap(\.trashPaths), reviewed: reviewed)
     }
+
+    /// A version can be purely numeric even when the actual Mac download is
+    /// a preview. Keep those casks out of standalone advice and adoption.
+    private static func isPreview(token: String, version: String, download: String?) -> Bool {
+        if let track = token.split(separator: "@").dropFirst().first,
+           ["daily", "developer", "developer-edition", "development", "early-adopter",
+            "experimental", "next", "playtest", "ptb", "test", "tip", "twilight"].contains(track) { return true }
+        if token.split(whereSeparator: { ".-@".contains($0) }).contains(where: {
+            ["alpha", "beta", "canary", "dev", "devel", "eap", "insider", "insiders", "nightly",
+             "preview", "prerelease", "rc", "snapshot", "unstable"].contains($0)
+        }) { return true }
+        if CatalogOnlyKind.hasPreviewLabel(version) { return true }
+        // The publishers marked these tags as prereleases without naming them as such.
+        switch (token, version) {
+        case ("cuadriver", "0.82.1"), ("devtoys", "2.0.9.0"), ("storyboarder", "3.0.0"),
+             ("calibrite-profiler", "3.1.3"), ("calibrite-profiler", "3.1.2"):
+            return true
+        default: break
+        }
+        guard let download, let path = URL(string: download)?.path(percentEncoded: false).lowercased() else { return false }
+        // A bare /rc/ also appears in RingCentral's ordinary download path.
+        return path.contains(/(?:^|[-\/._ ])(?:alpha|beta|canary|nightly|preview|snapshot|unstable|rc(?=[0-9]))(?:[0-9.\/_ -]|$)/)
+    }
+}
+
+/// The API specifies an absolute target for renamed apps. Older catalogues
+/// give only the source path inside the archive, installed by basename.
+func homebrewAppTarget(_ artifact: String) -> String {
+    if artifact.hasPrefix("/") { return artifact }
+    return "/Applications/" + (artifact as NSString).lastPathComponent
 }
 
 private struct CatalogArtifact: Decodable {
     let appNames: [String]
-    private enum CodingKeys: String, CodingKey { case app }
+    let binaryTarget: String?
+    private(set) var isPackage = false
+    private(set) var kind: CatalogOnlyKind?
+    private(set) var quitIDs: [String] = []
+    private(set) var trashPaths: [String] = []
+    private enum CodingKeys: String, CodingKey {
+        case app, binary, target, uninstall, zap, pkg, installer, suite, command_wrapper, artifact, postflight_steps
+        case input_method, keyboard_layout, prefpane, screen_saver, colorpicker, qlplugin, dictionary, service
+    }
 
     init(from decoder: Decoder) throws {
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self), container.contains(.app) else {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+            binaryTarget = nil
             appNames = []
             return
         }
-        if let names = try? container.decode([String].self, forKey: .app) {
+        let target = try? container.decode(String.self, forKey: .target)
+        if var package = try? container.nestedUnkeyedContainer(forKey: .pkg),
+           let path = try? package.decode(String.self) {
+            isPackage = path.hasSuffix(".pkg") || path.hasSuffix(".mpkg")
+        }
+        if isPackage || container.contains(.installer) {
+            kind = .installer
+        } else if container.contains(.suite) {
+            kind = .suite
+        } else if container.contains(.binary) || container.contains(.command_wrapper) {
+            kind = .command
+        } else if [.input_method, .keyboard_layout, .prefpane, .screen_saver, .colorpicker,
+                   .qlplugin, .dictionary, .service].contains(where: container.contains) {
+            kind = .addOn
+        } else if container.contains(.artifact) || container.contains(.postflight_steps) {
+            kind = .package
+        }
+        binaryTarget = container.contains(.binary) ? target : nil
+        if let uninstall = try? container.decodeIfPresent([CaskIdentityEvidence].self, forKey: .uninstall) {
+            quitIDs = uninstall.flatMap(\.quits)
+        }
+        if let zap = try? container.decodeIfPresent([CaskIdentityEvidence].self, forKey: .zap) {
+            trashPaths = zap.flatMap(\.paths)
+        }
+        guard container.contains(.app) else { appNames = []; return }
+        if let target, target.hasSuffix(".app") {
+            appNames = [target]
+        } else if let names = try? container.decode([String].self, forKey: .app) {
             appNames = names
         } else if let name = try? container.decode(String.self, forKey: .app) {
             appNames = [name]
@@ -768,6 +972,15 @@ private func packages(from response: InfoResponse, includePrereleases: Bool) -> 
     }
     let casks = response.casks.compactMap { cask -> HomebrewPackage? in
         guard let installed = cask.installedVersion else { return nil }
+        let commandLine = cask.appNames.isEmpty && !cask.binaryTargets.isEmpty
+        let eligible = !cask.pinned && (includePrereleases || !VersionComparator.isHomebrewPrerelease(cask.version))
+        // For auto-updating CLI casks, Homebrew omits updates from normal
+        // inventory. Check the linked Caskroom installation without running it.
+        let binaryUpdate = commandLine && cask.updatesItself && VersionComparator.isNewer(cask.version, than: installed)
+            && cask.binaryTargets.contains { target in
+                target.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: target)
+                    && URL(fileURLWithPath: target).resolvingSymlinksInPath().path.contains("/Caskroom/\(cask.token)/\(installed)/")
+            }
         return HomebrewPackage(
             token: cask.token,
             displayName: cask.name.first ?? cask.token,
@@ -777,13 +990,13 @@ private func packages(from response: InfoResponse, includePrereleases: Bool) -> 
             installedVersion: installed,
             currentVersion: cask.version,
             kind: .cask,
-            isOutdated: cask.outdated && (includePrereleases || !VersionComparator.isHomebrewPrerelease(cask.version)),
+            isOutdated: eligible && (cask.outdated || binaryUpdate),
             isDependency: false,
             dependencies: [], tap: cask.tap,
-            // A prerelease cask version is never offered unless prereleases are on.
-            autoUpdates: cask.updatesItself
-                && (includePrereleases || !VersionComparator.isHomebrewPrerelease(cask.version)),
-            appArtifactNames: cask.appNames
+            autoUpdates: cask.updatesItself && eligible,
+            appArtifactNames: cask.appNames,
+            isCommandLineCask: commandLine,
+            isPinned: cask.pinned
         )
     }
     return formulae + casks

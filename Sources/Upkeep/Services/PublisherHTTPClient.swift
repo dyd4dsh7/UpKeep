@@ -5,6 +5,25 @@ enum PublisherHTTPClient {
     static let metadataLimit = 64 * 1_024 * 1_024
     static let archiveLimit: Int64 = 1_024 * 1_024 * 1_024
 
+    /// Inspect the final HTTPS destination and headers, never the archive.
+    static func headers(from url: URL) async throws -> HTTPURLResponse {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "HEAD"
+        request.setValue("Upkeep/1.0", forHTTPHeaderField: "User-Agent")
+        let (_, response) = try await data(for: request, maximumBytes: 64 * 1_024)
+        guard response.statusCode == 200 else { throw UpdateSourceError.httpStatus(response.statusCode) }
+        return response
+    }
+
+    static func attachmentName(in response: HTTPURLResponse) -> String? {
+        guard let header = response.value(forHTTPHeaderField: "Content-Disposition") else { return nil }
+        let fields = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.lowercased().hasPrefix("filename=") }
+        guard fields.count == 1 else { return nil }
+        return fields[0].dropFirst("filename=".count)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"")).removingPercentEncoding
+    }
+
     static func data(for request: URLRequest, maximumBytes: Int = metadataLimit) async throws -> (Data, HTTPURLResponse) {
         let result = try await PublisherCurlTransport.load(
             request,
@@ -219,9 +238,7 @@ enum PublisherCurlTransport {
 
     static func load(_ request: URLRequest, maximumBytes: Int64) async throws -> Result {
         let prepared = try await GitHubAPIAccess.shared.prepare(request)
-        let result = try await loadRedirects(prepared, maximumBytes: maximumBytes)
-        await GitHubAPIAccess.shared.record(result.response, for: prepared)
-        return result
+        return try await loadRedirects(prepared, maximumBytes: maximumBytes)
     }
 
     private static func loadRedirects(_ initialRequest: URLRequest, maximumBytes: Int64) async throws -> Result {
@@ -250,6 +267,11 @@ enum PublisherCurlTransport {
                 return try await execute(hopRequest, addresses: addresses, maximumBytes: maximumBytes,
                                          workspace: workspace)
             }
+            // Handle limits while the body still belongs to the temporary workspace.
+            if GitHubAPIAccess.isAPIRequest(request),
+               let limit = await GitHubAPIAccess.shared.record(hop.response, for: request) {
+                throw limit
+            }
             if let redirected = try redirectedRequest(from: request, response: hop.response) {
                 guard redirectCount < maximumRedirects else {
                     throw URLError(.httpTooManyRedirects)
@@ -274,13 +296,19 @@ enum PublisherCurlTransport {
         workspace: URL
     ) async throws -> Result {
         var lastError: Error = URLError(.cannotConnectToHost)
-        let candidates = request.httpMethod == "POST" ? Array(addresses.prefix(1)) : addresses
+        // Metadata and headers get one timeout per host, not one per CDN
+        // address. Let curl try the validated addresses within that budget.
+        // Preserve single-attempt POSTs and existing installer retries.
+        let metadata = request.httpMethod == "HEAD" || maximumBytes <= Int64(PublisherHTTPClient.metadataLimit)
+        let alternatives = metadata && request.httpMethod != "POST" ? Array(addresses.dropFirst()) : []
+        let candidates = request.httpMethod == "POST" || metadata ? Array(addresses.prefix(1)) : addresses
         for address in candidates {
             try Task.checkCancellation()
             do {
                 return try await execute(
                     request,
                     address: address,
+                    alternatives: alternatives,
                     maximumBytes: maximumBytes,
                     workspace: workspace
                 )
@@ -294,6 +322,7 @@ enum PublisherCurlTransport {
     private static func execute(
         _ request: URLRequest,
         address: String,
+        alternatives: [String],
         maximumBytes: Int64,
         workspace: URL
     ) async throws -> Result {
@@ -323,6 +352,7 @@ enum PublisherCurlTransport {
         let arguments = try curlArguments(
             for: request,
             resolvedAddress: address,
+            alternatives: alternatives,
             headerURL: headerURL,
             bodyURL: bodyURL,
             requestBodyURL: request.httpBody == nil ? nil : requestBodyURL,
@@ -362,6 +392,7 @@ enum PublisherCurlTransport {
     static func curlArguments(
         for request: URLRequest,
         resolvedAddress: String,
+        alternatives: [String] = [],
         headerURL: URL,
         bodyURL: URL,
         requestBodyURL: URL?,
@@ -378,30 +409,39 @@ enum PublisherCurlTransport {
             throw PublisherHTTPClient.HTTPError.invalidDestination
         }
         let port = url.port ?? 443
-        let pinnedAddress = resolvedAddress.contains(":") ? "[\(resolvedAddress)]" : resolvedAddress
         var arguments = [
+            "--disable", // Never let a curl configuration override the method or redirect policy.
             "--silent", "--show-error",
             "--proto", "=https",
             "--proto-redir", "=https",
             "--noproxy", "*",
         ]
-        // Release metadata is highly compressible. Opt in only on the API
-        // hop, never on installer downloads or redirects to another host.
-        if method == "GET", GitHubAPIAccess.isAPIRequest(request),
-           request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" {
+        // Appcasts can arrive gzip-encoded even without negotiation. Decode
+        // only opted-in metadata. Keep installer bytes untouched.
+        let githubMetadata = GitHubAPIAccess.isAPIRequest(request)
+            && request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json"
+        if method == "GET", maximumBytes <= Int64(PublisherHTTPClient.metadataLimit),
+           githubMetadata || request.value(forHTTPHeaderField: "Accept-Encoding") == "gzip" {
             arguments.append("--compressed")
         }
-        // `--request HEAD` makes curl wait for a body; `--head` does not.
-        arguments += method == "HEAD" ? ["--head"] : ["--request", method]
+        // For HEAD, Content-Length describes the unrequested installer.
+        // Use --head to avoid the body and cap the actual headers in execute.
+        if method == "HEAD" {
+            arguments.append("--head")
+        } else {
+            arguments += ["--request", method, "--max-filesize", String(maximumBytes)]
+        }
         arguments += [
             "--max-time", String(max(1, request.timeoutInterval)),
-            "--max-filesize", String(maximumBytes),
             "--dump-header", headerURL.path,
             "--output", bodyURL.path,
             "--write-out", "%{http_code}",
         ]
         if host != resolvedAddress {
-            arguments.append(contentsOf: ["--resolve", "\(host):\(port):\(pinnedAddress)"])
+            let pinned = ([resolvedAddress] + alternatives)
+                .map { $0.contains(":") ? "[\($0)]" : $0 }
+                .joined(separator: ",")
+            arguments.append(contentsOf: ["--resolve", "\(host):\(port):\(pinned)"])
         }
         if let requestHeadersURL {
             arguments.append(contentsOf: ["--header", "@\(requestHeadersURL.path)"])
@@ -435,8 +475,8 @@ enum PublisherCurlTransport {
         var redirected = request
         redirected.url = destination
         redirected.setValue(nil, forHTTPHeaderField: "If-None-Match")
-        if response.statusCode == 303
-            || ([301, 302].contains(response.statusCode) && request.httpMethod == "POST") {
+        // A 303 permits a HEAD retrieval. Never upgrade a header check to GET.
+        if request.httpMethod == "POST" && [301, 302, 303].contains(response.statusCode) {
             redirected.httpMethod = "GET"
             redirected.httpBody = nil
             redirected.setValue(nil, forHTTPHeaderField: "Content-Type")

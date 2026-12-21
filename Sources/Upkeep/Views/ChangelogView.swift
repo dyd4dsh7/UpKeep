@@ -145,6 +145,15 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.28.0", date: "22 December 2026", changes: [
+            "Open Settings › Sources › Browse Catalog to look up Mac apps before installing them. Search publisher releases, Homebrew apps and formulae, or browse regional Mac App Store charts.",
+            "Added 1,600 publisher channels across browsers, developer tools, design apps, cloud storage and more. Upkeep checks the installed edition, release channel, processor and macOS version when the publisher provides them.",
+            "GitHub checks confirm that a Mac download exists. If the latest tag is missing its Mac archive, Upkeep can find an earlier compatible release. When GitHub pauses checks, Upkeep shows the reset time.",
+            "Homebrew can flag a newer release for a standalone app when both the filename and bundle ID match. Preview builds, conflicting matches and unversioned downloads stay separate. Apple silicon Macs flag downloads that require Rosetta.",
+            "Mac App Store searches distinguish Mac versions from iPhone and iPad versions. Search by app name, bundle ID, numeric ID or App Store link, and export catalog results as CSV from the command line.",
+            "Added Android CLI and SDK component updates and extension checks for more editors, including Kiro, Positron and RSCode. RubyGems lists installations separately, and Homebrew distinguishes command-line tools from missing apps.",
+            "Upkeep now checks the Steam client on its installed channel, shows Safari even when its Applications shortcut is hidden, and keeps nightly builds separate from stable releases."
+        ]),
         UpkeepRelease(version: "0.27.11", date: "22 December 2026", changes: [
             "Upkeep now checks for Claude Desktop updates and shows a newer version already downloaded on your Mac, even when Claude’s public release feed is behind."
         ]),

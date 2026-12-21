@@ -37,7 +37,7 @@ enum DuplicateMember: Identifiable, Hashable, Sendable {
             return app.url.deletingLastPathComponent().path
                 .replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
         case let .developer(package):
-            return [package.manager.rawValue, package.installationContext].compactMap { $0 }.joined(separator: " · ")
+            return package.managerLabel
         case let .homebrew(package):
             return "Homebrew \(package.kind.rawValue.lowercased())"
         }
@@ -52,7 +52,7 @@ enum DuplicateMember: Identifiable, Hashable, Sendable {
             return folder.path == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
                 ? "Your Applications folder" : FileManager.default.displayName(atPath: folder.path)
         case let .developer(package):
-            if let context = package.installationContext { return context }
+            if let context = package.installationLabel { return context }
             let path = package.executablePath
             if path.hasPrefix("/opt/homebrew/") || path.hasPrefix("/usr/local/") { return "Homebrew’s \(package.manager.rawValue)" }
             return package.manager.rawValue

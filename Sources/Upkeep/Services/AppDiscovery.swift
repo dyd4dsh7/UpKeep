@@ -45,6 +45,15 @@ enum AppDiscovery {
             }
         }
 
+        // Recent macOS releases hide Safari's protected link into the system
+        // volume. Keep ignoring other hidden bundles, including update staging.
+        let safari = URL(fileURLWithPath: "/Applications/Safari.app", isDirectory: true)
+        if !seenPaths.contains(safari.path), AppUninstaller.isSystemProtected(safari),
+           let browser = app(at: safari, microsoftRegistrations: microsoftRegistrations, registeredPaths: registeredPaths),
+           browser.bundleIdentifier?.lowercased() == "com.apple.safari" {
+            discovered.append(browser)
+        }
+
         return discovered.sorted {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
@@ -70,23 +79,30 @@ enum AppDiscovery {
             ?? (info["CFBundleVersion"] as? String)
             ?? "Unknown"
         let build = info["CFBundleVersion"] as? String
+        let architectures = AppArchitectureInspector.architectures(at: url, info: info)
+        let intel = AppArchitecture(architectures: architectures) == .intel || !AppArchitectureInspector.isAppleSilicon
         let feed = sparkleFeedURL(
             info: info,
             bundleIdentifier: bundleIdentifier,
-            defaults: .standard
+            defaults: .standard,
+            intel: intel
         )
         let electronUpdate = electronUpdateMetadata(at: url)
         let identifier = bundleIdentifier?.lowercased()
-        let repository = githubRepository(from: info, feedURL: feed)
-            ?? electronUpdate.repository
-            ?? trustedGitHubRepository(bundleIdentifier: identifier)
+        let macProduct = GitHubMacProduct.match(bundleID: identifier, url: url, intel: intel)
+        // A private Electron configuration must never be redirected to a
+        // similarly named public release. Preserve explicit user mappings.
+        let declaredRepository = electronUpdate.isConfigured
+            ? electronUpdate.repository ?? customGitHubRepository(bundleIdentifier: identifier)
+            : githubRepository(from: info, feedURL: feed) ?? trustedGitHubRepository(bundleIdentifier: identifier)
         let receiptURL = url.appendingPathComponent("Contents/_MASReceipt/receipt")
         let hasReceipt = FileManager.default.fileExists(atPath: receiptURL.path)
         let contentsURL = url.appendingPathComponent("Contents", isDirectory: true)
         let appPath = url.standardizedFileURL.path
         let mozillaUpdate = mozillaUpdateMetadata(
             bundleIdentifier: bundleIdentifier,
-            installedVersion: shortVersion
+            installedVersion: shortVersion,
+            contentsURL: contentsURL
         )
         let chromiumUpdateChannel = chromiumUpdateChannel(bundleIdentifier: bundleIdentifier)
         let braveUpdateChannel = braveUpdateChannel(bundleIdentifier: bundleIdentifier)
@@ -103,30 +119,121 @@ enum AppDiscovery {
             isSteamLauncher: steamAppID != nil,
             microsoftRegisteredPaths: registeredPaths
         )
+        let steamClient = management == .steam && steamAppID == nil && identifier == "com.valvesoftware.steam"
+            ? SteamClientRelease.installed() : nil
+        let positron = management == .direct && identifier == "co.posit.positron"
+            && !electronUpdate.isConfigured && feed == nil && declaredRepository == nil
+            ? PositronInstallation.read(in: contentsURL) : nil
+        let defold = management == .direct && !hasReceipt && identifier == "com.defold.editor"
+            && url.lastPathComponent == "Defold.app" && !electronUpdate.isConfigured && feed == nil && declaredRepository == nil
+            ? DefoldInstallation.read(in: contentsURL) : nil
         // Microsoft AutoUpdate records each app's ID and channel; its public
         // manifests give the newest build for that channel.
-        let vendorUpdateProduct: VendorUpdateProduct? = management == .microsoftAutoUpdate
-            ? microsoftRegistrations[appPath].map { .microsoftAutoUpdate($0) }
-            : VendorUpdateProduct.product(bundleIdentifier: bundleIdentifier)
+        var vendorUpdateProduct: VendorUpdateProduct? = switch management {
+        case .microsoftAutoUpdate: microsoftRegistrations[appPath].flatMap { registration in
+            guard registration.manifestURL != nil else { return nil }
+            if let product = registration.product, identifier != product.bundleID { return nil }
+            return .microsoftAutoUpdate(registration)
+        }
+        case .steam: steamClient.map { .steamClient(beta: $0.beta) }
+        case .jetBrainsToolbox where identifier == "com.jetbrains.toolbox":
+            VendorUpdateProduct.product(bundleIdentifier: bundleIdentifier)
+        case .direct where macProduct == .history(.idea) || macProduct == .history(.pycharm):
+            // OSS and legacy Community share bundle IDs, but not release streams.
+            nil
+        case .direct where electronUpdate.isConfigured || feed != nil:
+            // Respect the publisher's configured stream, including private
+            // Electron channels which cannot be checked by Upkeep.
+            nil
+        case .direct where intel && (identifier == "ai.elementlabs.lmstudio" || identifier == "ai.lykos.stabilitymatrix"):
+            nil
+        case .direct where identifier == "co.posit.positron":
+            positron.map { .positron(daily: $0.daily) }
+        case .direct where identifier == "com.defold.editor":
+            defold.map { .defold($0.channel) }
+        case .direct where identifier == "com.github.githubclient" && declaredRepository != nil:
+            // Preserve a repository explicitly selected by its owner.
+            nil
+        case .direct, .discord, .thincast: VendorUpdateProduct.product(bundleIdentifier: bundleIdentifier, info: info)
+        default: nil
+        }
         let managedStatus = managedUpdateStatus(
             management: management,
             steamAppID: steamAppID
         )
+        let permitsPublicFeed = management == .direct && !hasReceipt && feed == nil && declaredRepository == nil
+            && !electronUpdate.isConfigured && vendorUpdateProduct == nil && mozillaUpdate.product == nil
+            && chromiumUpdateChannel == nil && braveUpdateChannel == nil
+        if permitsPublicFeed, let identifier {
+            if let channel = PublicElectronRelease.channels[identifier],
+               channel.matches(filename: url.lastPathComponent, version: shortVersion, intel: intel) {
+                vendorUpdateProduct = .electron(channel)
+            } else if let channel = PublicTauriRelease.channels[identifier],
+                      channel.matches(filename: url.lastPathComponent, version: shortVersion, intel: intel) {
+                vendorUpdateProduct = .tauri(channel)
+            } else if let channel = PublicDownloadRelease.channels[identifier]?.first(where: {
+                $0.matches(filename: url.lastPathComponent, version: shortVersion, intel: intel)
+            }) {
+                vendorUpdateProduct = .download(channel)
+            } else if let page = MacReleasePage.channels[identifier],
+                      page.matches(filename: url.lastPathComponent, version: shortVersion, intel: intel) {
+                vendorUpdateProduct = .releasePage(page)
+            } else if identifier == "com.scootersoftware.beyondcompare", url.lastPathComponent == "Beyond Compare.app",
+                      let match = shortVersion.wholeMatch(of: /([45])\.[0-9]+\.[0-9]+(?:\.[0-9]+)?/),
+                      let edition = Int(match.1) {
+                vendorUpdateProduct = .beyondCompare(edition: edition)
+            } else if identifier == "com.smartcodeltd.stremio", url.lastPathComponent == "Stremio.app",
+                      shortVersion.wholeMatch(of: /4\.[0-9]+\.[0-9]+/) != nil {
+                // The v5 beta shares the stable ID, filename and numeric version format.
+                // Keep v5 available for browsing only unless the app declares its own feed.
+                vendorUpdateProduct = .stremio(edition: 4)
+            }
+        }
+        let canUseFallback = permitsPublicFeed && vendorUpdateProduct == nil
+        // A publisher may use one repository and bundle ID for several builds.
+        // Respect an explicit public Electron channel only when every field agrees.
+        let githubFallback = macProduct.flatMap { product -> GitHubMacProduct? in
+            if let channel = product.electronChannel {
+                guard product.acceptsVersion(shortVersion) else { return nil }
+                if management == .direct, !hasReceipt, feed == nil,
+                   electronUpdate.repository?.lowercased() == product.source.repository.lowercased(),
+                   electronUpdate.channel == channel { return product }
+                return canUseFallback ? product : nil
+            }
+            return canUseFallback && product.acceptsVersion(shortVersion) ? product : nil
+        }
+        let fallback = canUseFallback && githubFallback == nil
+            ? PublicAppcast.fallback(for: identifier, filename: url.lastPathComponent, version: shortVersion, intel: intel) : nil
+        let zenBuild: String?
+        if case .zen = vendorUpdateProduct {
+            zenBuild = zenBuildID(in: contentsURL, version: shortVersion)
+        } else {
+            zenBuild = nil
+        }
 
+        let instantView = identifier == "com.smi-inc.instantview" ? PublicAppcast.instantViewVersion(shortVersion) : nil
         return InstalledApp(
             name: name,
             bundleIdentifier: bundleIdentifier,
-            installedVersion: shortVersion,
-            buildVersion: build,
+            installedVersion: steamClient.map { "Build \($0.build)" } ?? positron?.version ?? defold?.version ?? instantView ?? shortVersion,
+            buildVersion: steamClient?.build ?? zenBuild ?? build,
             url: url,
-            sparkleFeedURL: feed,
-            githubRepository: repository,
+            sparkleFeedURL: feed ?? fallback?.url(intel: intel),
+            fallbackAppcast: fallback,
+            githubRepository: declaredRepository ?? githubFallback?.source.repository,
+            fallbackGitHubProduct: githubFallback,
+            hasUnresolvedUpdateChannel: (electronUpdate.isConfigured && electronUpdate.feedURL == nil && electronUpdate.repository == nil)
+                || (mozillaUpdate.product != nil && mozillaUpdate.channel == nil)
+                || (canUseFallback && fallback == nil && githubFallback == nil
+                    && (PublicAppcast.hasStandaloneFeed(for: identifier)
+                        || VendorUpdateProduct.hasKnownChannel(for: identifier)
+                        || identifier.map(GitHubMacProduct.knownIDs.contains) == true)),
             hasAppStoreReceipt: hasReceipt,
             updateManagement: management,
-            hasBuiltInUpdater: feed != nil || electronUpdate.isConfigured
+            hasBuiltInUpdater: feed != nil || fallback != nil || electronUpdate.isConfigured
                 || mozillaUpdate.channel != nil
                 || chromiumUpdateChannel != nil || braveUpdateChannel != nil
-                || vendorUpdateProduct != nil || containsBuiltInUpdaterFramework(in: contentsURL),
+                || vendorUpdateProduct?.usesBuiltInUpdater == true || containsBuiltInUpdaterFramework(in: contentsURL),
             mozillaUpdateProduct: mozillaUpdate.product,
             mozillaUpdateChannel: mozillaUpdate.channel,
             chromiumUpdateChannel: chromiumUpdateChannel,
@@ -137,7 +244,7 @@ enum AppDiscovery {
             managedUpdateStatus: managedStatus,
             installedAt: dates?.creationDate,
             modifiedAt: dates?.contentModificationDate,
-            architectures: AppArchitectureInspector.architectures(at: url, info: info)
+            architectures: architectures
         )
     }
 
@@ -235,8 +342,11 @@ enum AppDiscovery {
         if identifier.hasPrefix("com.apple."), standardizedPath.hasPrefix("/Applications/Utilities/") { return .macOS }
         if identifier == "com.anthropic.claude-code-url-handler" { return .claudeCode }
         if identifier == "io.tailscale.ipn.macsys" { return .tailscale }
+        if ["com.thincast.rdc.app", "com.thincast.client.rdwebaccessclient", "com.thincast.tcc.updater.app"]
+            .contains(identifier) { return .thincast }
         if identifier == "com.spotify.client" { return .spotify }
-        if identifier == "com.hnc.discord" { return .discord }
+        if identifier.hasPrefix("com.hnc.discord"),
+           VendorUpdateProduct.product(bundleIdentifier: identifier)?.discordChannel != nil { return .discord }
         if identifier == "com.epicgames.epicgameslauncher" { return .epicGames }
         if identifier == "com.jetbrains.toolbox" { return .jetBrainsToolbox }
 
@@ -274,17 +384,22 @@ enum AppDiscovery {
 
     static func mozillaUpdateMetadata(
         bundleIdentifier: String?,
-        installedVersion: String
+        installedVersion: String,
+        contentsURL: URL? = nil
     ) -> (product: MozillaUpdateProduct?, channel: MozillaUpdateChannel?) {
         switch bundleIdentifier?.lowercased() {
         case "org.mozilla.firefox":
-            return (.firefox, mozillaChannel(from: installedVersion))
+            return (.firefox, mozillaChannel(from: installedVersion, contentsURL: contentsURL))
         case "org.mozilla.firefoxdeveloperedition":
             return (.firefox, .developerEdition)
         case "org.mozilla.nightly":
             return (.firefox, .nightly)
-        case "org.mozilla.thunderbird", "org.mozilla.thunderbirdbeta", "org.mozilla.thunderbirddaily":
-            return (.thunderbird, mozillaChannel(from: installedVersion))
+        case "org.mozilla.thunderbird":
+            return (.thunderbird, mozillaChannel(from: installedVersion, contentsURL: contentsURL))
+        case "org.mozilla.thunderbirdbeta":
+            return (.thunderbird, .beta)
+        case "org.mozilla.thunderbird-daily", "org.mozilla.thunderbirddaily":
+            return (.thunderbird, .nightly)
         default:
             return (nil, nil)
         }
@@ -300,11 +415,35 @@ enum AppDiscovery {
         ).channel
     }
 
-    private static func mozillaChannel(from version: String) -> MozillaUpdateChannel {
+    private static func zenBuildID(in contents: URL, version: String) -> String? {
+        let file = contents.appendingPathComponent("Resources/application.ini")
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 65_536,
+              let ini = try? String(contentsOf: file, encoding: .utf8),
+              let section = ini.firstMatch(of: /(?m)^\[App\]\r?\n([^\[]+)/),
+              let release = section.1.firstMatch(of: /(?m)^Version=([^\r\n]+)/), release.1 == version,
+              let build = section.1.firstMatch(of: /(?m)^BuildID=([0-9]{14})\r?$/) else { return nil }
+        return String(build.1)
+    }
+
+    private static func mozillaChannel(from version: String, contentsURL: URL?) -> MozillaUpdateChannel? {
+        // Firefox release, beta and ESR can share the same bundle ID and
+        // marketing version. Read the one preference as text, never as JS.
+        if let prefs = contentsURL?.appendingPathComponent("Resources/defaults/pref/channel-prefs.js"),
+           let contents = try? String(contentsOf: prefs, encoding: .utf8),
+           let entry = contents.firstMatch(of: /(?m)^[ \t]*pref\([ \t]*"app\.update\.channel",[ \t]*"([^"]+)"[ \t]*\)/) {
+            switch entry.1 {
+            case "release": return .release
+            case "beta": return .beta
+            case "aurora": return .developerEdition
+            case "esr": return .esr
+            case "nightly": return .nightly
+            default: return nil
+            }
+        }
         let normalized = version.lowercased()
         if normalized.contains("esr") { return .esr }
         if normalized.contains("a") { return .nightly }
-        if normalized.contains("b") { return .developerEdition }
+        if normalized.contains("b") { return .beta }
         return .release
     }
 
@@ -344,10 +483,7 @@ enum AppDiscovery {
     /// Each entry was checked against the repository's source (bundle ID) and
     /// its releases (a macOS ZIP or DMG asset).
     private static let trustedGitHubRepositories: [String: String] = [
-        "com.github.githubclient": "desktop/desktop",
         "com.electron.ollama": "ollama/ollama",
-        "com.microsoft.vscode": "microsoft/vscode",
-        "com.microsoft.vscodeinsiders": "microsoft/vscode",
         "com.puremac.app": "momenbasel/PureMac",
         "com.utmapp.utm": "utmapp/UTM",
         "dev.ahmed.blitztree": "ahmedkhaleel2004/blitztree",
@@ -356,17 +492,12 @@ enum AppDiscovery {
         "rocks.spotifast.spotifast": "crmne/spotifast"
     ]
 
-    /// Sparkle apps that set their feed at runtime instead of in Info.plist.
-    /// Each feed URL is declared inside the app bundle itself.
-    private static let trustedSparkleFeeds: [String: URL] = [
-        // ChatGPT (Codex) packages this as `codexSparkleFeedUrl` in app.asar. Production
-        // builds ask a per-installation backend appcast first and use this feed as their
-        // fallback; Upkeep uses it because the backend needs the app's installation ID.
-        "com.openai.codex": URL(string: "https://persistent.oaistatic.com/codex-app-prod/appcast.xml")!
-    ]
-
-    static func trustedSparkleFeedURL(bundleIdentifier: String?) -> URL? {
-        bundleIdentifier.flatMap { trustedSparkleFeeds[$0.lowercased()] }
+    /// ChatGPT (Codex) packages a public appcast in app.asar. Use the feed for
+    /// the installed binary, including Intel copies running through Rosetta.
+    /// The per-installation backend requires an installation ID.
+    static func trustedSparkleFeedURL(bundleIdentifier: String?, intel: Bool = !AppArchitectureInspector.isAppleSilicon) -> URL? {
+        guard bundleIdentifier?.lowercased() == PublicAppcast.chatGPT.bundleID else { return nil }
+        return PublicAppcast.chatGPT.url(intel: intel)
     }
 
     static func trustedGitHubRepository(bundleIdentifier: String?) -> String? {
@@ -388,7 +519,8 @@ enum AppDiscovery {
     static func sparkleFeedURL(
         info: [String: Any],
         bundleIdentifier: String?,
-        defaults: UserDefaults
+        defaults: UserDefaults,
+        intel: Bool = !AppArchitectureInspector.isAppleSilicon
     ) -> URL? {
         let infoCandidates = [
             info["SUFeedURL"] as? String,
@@ -407,11 +539,26 @@ enum AppDiscovery {
         } else {
             preferenceCandidates = []
         }
-        return (infoCandidates + preferenceCandidates)
+        let declared = (infoCandidates + preferenceCandidates)
             .compactMap { $0 }
             .compactMap(URL.init(string:))
             .first { $0.scheme?.lowercased() == "https" }
-            ?? trustedSparkleFeedURL(bundleIdentifier: bundleIdentifier)
+        if let declared { return declared }
+
+        // Both standalone apps select a channel at runtime. App Store receipts
+        // and TestFlight still take precedence when choosing sources.
+        switch bundleIdentifier?.lowercased() {
+        case "net.whatsapp.whatsapp":
+            guard let configuration = info["ConfigType"] as? String,
+                  configuration == "Release" || configuration == "Beta" else { return nil }
+            if configuration == "Release" { return PublicAppcast.whatsApp.url(intel: intel) }
+            return URL(string: "https://web.whatsapp.com/desktop/mac_native/updates/?branch=master&configuration=Beta")
+        case "io.tailscale.ipn.macsys":
+            let unstable = defaults.persistentDomain(forName: "io.tailscale.ipn.macsys")?["UnstableUpdatesEnabled"] as? Bool == true
+            return PublicAppcast.tailscale(unstable: unstable).url(intel: intel)
+        default:
+            return trustedSparkleFeedURL(bundleIdentifier: bundleIdentifier, intel: intel)
+        }
     }
 
     private static func managedUpdateStatus(
@@ -510,7 +657,10 @@ enum AppDiscovery {
         for (path, value) in applications {
             let entry = value as? [String: Any]
             let identifier = entry?["Application ID"] as? String ?? ""
-            let channel = MicrosoftAutoUpdateChannel(name: entry?["ChannelName"] as? String ?? globalChannel)
+            var channel = MicrosoftAutoUpdateChannel(name: entry?["ChannelName"] as? String ?? globalChannel)
+            // Microsoft's CurrentThrottle is Outlook-only. Other applications
+            // on that setting follow Current, as in Microsoft AutoUpdate.
+            if channel == .currentThrottle && identifier != "OPIM2019" { channel = .production }
             output[URL(fileURLWithPath: path).standardizedFileURL.path] = MicrosoftAutoUpdateRegistration(
                 applicationID: identifier.range(of: #"^[A-Za-z][A-Za-z0-9]{3,15}$"#, options: .regularExpression) == nil
                     ? nil : identifier,
@@ -533,13 +683,10 @@ enum AppDiscovery {
         return fallback
     }
 
-    private static let microsoftAutoUpdateBundleIdentifiers: Set<String> = [
-        "com.microsoft.companyportal", "com.microsoft.defender", "com.microsoft.excel",
-        "com.microsoft.m365copilot", "com.microsoft.onedrive", "com.microsoft.onenote.mac",
-        "com.microsoft.outlook", "com.microsoft.powerpoint", "com.microsoft.quickassist",
-        "com.microsoft.rdc.macos", "com.microsoft.remotehelp", "com.microsoft.skypeforbusiness",
-        "com.microsoft.teams", "com.microsoft.teams2", "com.microsoft.word"
-    ]
+    private static let microsoftAutoUpdateBundleIdentifiers = MicrosoftAutoUpdateRegistration.bundleIdentifiers.union([
+        "com.microsoft.companyportal", "com.microsoft.defender", "com.microsoft.quickassist",
+        "com.microsoft.skypeforbusiness", "com.microsoft.teams"
+    ])
 
     private static func githubRepository(from info: [String: Any], feedURL: URL?) -> String? {
         let keys = ["GitHubRepository", "GithubRepository", "GitHubURL", "GithubURL", "RepositoryURL"]
@@ -572,27 +719,23 @@ enum AppDiscovery {
 
     private static func electronUpdateMetadata(
         at appURL: URL
-    ) -> (repository: String?, feedURL: URL?, isConfigured: Bool) {
+    ) -> (repository: String?, feedURL: URL?, isConfigured: Bool, channel: String?) {
         let resources = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
         for filename in ["app-update.yml", "app-update.yaml"] {
             let configURL = resources.appendingPathComponent(filename)
             guard let contents = try? String(contentsOf: configURL, encoding: .utf8) else { continue }
-            guard contents.range(of: #"provider:\s*github"#, options: .regularExpression) != nil else {
-                return (nil, ElectronUpdateFeed.manifestURL(fromConfig: contents), true)
+            guard ElectronUpdateFeed.topLevelValue(named: "provider", in: contents) == "github" else {
+                return (nil, ElectronUpdateFeed.manifestURL(fromConfig: contents), true, nil)
             }
-            let owner = yamlValue(named: "owner", in: contents)
-            let repo = yamlValue(named: "repo", in: contents)
-            return (owner.flatMap { owner in repo.map { "\(owner)/\($0)" } }, nil, true)
+            guard ElectronUpdateFeed.topLevelValue(named: "private", in: contents, missing: "false") == "false",
+                  ElectronUpdateFeed.topLevelValue(named: "host", in: contents, missing: "github.com") == "github.com",
+                  let owner = ElectronUpdateFeed.topLevelValue(named: "owner", in: contents),
+                  let repo = ElectronUpdateFeed.topLevelValue(named: "repo", in: contents)
+            else { return (nil, nil, true, nil) }
+            let channel = ElectronUpdateFeed.topLevelValue(named: "channel", in: contents, missing: "latest")
+            return (GitHubClient.normalizedRepository("\(owner)/\(repo)"), nil, true, channel)
         }
-        return (nil, nil, false)
+        return (nil, nil, false, nil)
     }
 
-    private static func yamlValue(named key: String, in contents: String) -> String? {
-        let pattern = "(?m)^\\s*\(NSRegularExpression.escapedPattern(for: key)):\\s*['\\\"]?([^'\\\"\\s#]+)"
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: contents, range: NSRange(contents.startIndex..., in: contents)),
-              let range = Range(match.range(at: 1), in: contents)
-        else { return nil }
-        return String(contents[range])
-    }
 }

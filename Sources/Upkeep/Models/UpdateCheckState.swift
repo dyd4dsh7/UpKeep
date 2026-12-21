@@ -52,8 +52,7 @@ enum UpdateCheckState: Equatable {
                          report.macOSUpdatesStatus].contains(.succeeded)
         if settings.includeAdvancedSources && report.macOSInstallersStatus == .succeeded { succeeded = true }
         succeeded = succeeded || report.apps.contains { app in
-            enabledAppUpdateSources(for: app, checkAppStore: settings.checkAppStore,
-                                    checkSparkle: settings.checkSparkle, checkGitHub: settings.checkGitHub)
+            enabledAppUpdateSources(for: app, settings: settings)
                 .contains { !(report.failedAppSources[app.id] ?? []).contains($0.source) }
         }
         succeeded = succeeded || report.installedDeveloperManagers.contains { !report.failedDeveloperManagers.contains($0) }
@@ -71,6 +70,7 @@ extension UpkeepStore {
         let enabled = scanSettings.checkAppStore || scanSettings.checkSparkle || scanSettings.checkGitHub
             || scanSettings.checkHomebrew || scanSettings.checkMacOS || scanSettings.checkLocalModels
             || !scanSettings.enabledDeveloperManagers.isEmpty
+            || apps.contains { enabledAppUpdateSources(for: $0, settings: scanSettings).contains(.developer) }
         guard enabled else { return .disabled }
         if isScanning { return .checking }
         if !scanWarnings.isEmpty {

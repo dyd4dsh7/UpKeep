@@ -81,7 +81,8 @@ enum DeveloperPackageScanAdapters {
         .rbenv: adapter(.rbenv) { path, _ in await scanRbenv(path) },
         .googleCloud: adapter(.googleCloud) { path, _ in await scanGoogleCloud(path) },
         .azureCLI: adapter(.azureCLI) { path, _ in await scanAzureExtensions(path) },
-        .xcodeSimulators: adapter(.xcodeSimulators) { path, _ in await scanXcodeSimulatorRuntimes(path) }
+        .xcodeSimulators: adapter(.xcodeSimulators) { path, _ in await scanXcodeSimulatorRuntimes(path) },
+        .androidSDK: adapter(.androidSDK) { path, _ in await AndroidSDK.scan(path) }
     ]
 
     private static func adapter(

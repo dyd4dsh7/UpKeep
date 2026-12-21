@@ -262,7 +262,7 @@ struct GlobalSearchView: View {
         StandardItemRow(isSelected: selection == .developer(package.id)) {
             PackageManagerIcon(manager: package.manager)
         } content: {
-            ItemIdentityView(title: package.name, detail: package.manager.rawValue, cveItem: CVEInventoryItem(package))
+            ItemIdentityView(title: package.name, detail: package.managerLabel, cveItem: CVEInventoryItem(package))
         } accessories: {
             UpdateVersionAccessory(
                 currentVersion: package.currentVersion, availableVersion: package.latestVersion,
@@ -343,7 +343,7 @@ struct GlobalSearchView: View {
         let sources = store.sources(for: app)
         if sources.isEmpty {
             if app.updateManagement.isExternallyManaged { return app.updateManagement.rawValue }
-            return app.hasBuiltInUpdater ? "Built-in updater" : "No update source"
+            return app.hasBuiltInUpdater ? "Check manually" : "No update source"
         }
         return sources.map(\.rawValue).joined(separator: " · ")
     }

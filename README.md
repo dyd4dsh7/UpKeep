@@ -25,7 +25,7 @@
 
 ## Why Upkeep
 
-- **One list for everything.** Apps, Homebrew, macOS, packages from 42 developer
+- **One list for everything.** Apps, Homebrew, macOS, packages from 43 developer
   tools (npm, pip, Cargo, Go, Docker, Conda, and more), and local AI models share one
   **All Updates** view, with a live count in the toolbar, menu bar, and Dock.
 - **Uses what you already have.** Upkeep works through the tools installed on your
@@ -74,14 +74,15 @@ If a release has no build attached, [build from source](#build-from-source).
 
 | Source | How Upkeep checks |
 | --- | --- |
-| **Mac App Store** | App Store metadata for production installs, including iPhone and iPad apps on Apple silicon |
+| **Mac App Store** | Mac listings for native apps and separate iPhone and iPad listings for those apps on Apple silicon |
 | **Sparkle** | Appcast feeds declared by the app, its runtime preferences, or a trusted mapping |
-| **Publisher version services** | Chrome, Edge, Firefox, Thunderbird, Brave, standalone JetBrains IDEs, Zoom, Slack, and 1Password |
-| **Electron update servers** | The release manifest (such as `latest-mac.yml`) of apps that use electron-updater's generic provider |
-| **Homebrew** | Installed formulae and casks, including dependencies |
-| **GitHub Releases** | Repos found in app or Electron update metadata, trusted mappings, or a repo you verify. Uses your GitHub CLI sign-in when there is one, to avoid GitHub's hourly limit |
+| **Publisher version services** | Browsers, editors and IDEs, creative apps, cloud drives, chat clients, Microsoft AutoUpdate, Steam and more. Browse individual channels in Settings |
+| **Electron update servers** | Public Mac manifests from electron-updater and Squirrel.Mac, including publisher-hosted feeds, Amazon S3, DigitalOcean Spaces and Cloudflare R2 |
+| **Tauri updates** | Public Mac releases for supported apps, with separate checks for Apple silicon and Intel |
+| **Homebrew** | Installed formulae, casks and dependencies, plus version notices for matching standalone apps |
+| **GitHub Releases** | Repos found in app or Electron update metadata, trusted mappings, or a repo you verify. Optional GitHub CLI sign-in provides a higher hourly limit |
 | **macOS** | Apple's Software Update catalog (macOS, Safari, and Command Line Tools for Xcode) and full installers |
-| **Developer packages** | Global packages from 42 managers, including npm, pnpm, Yarn, Bun, pip, uv, Conda, RubyGems, Cargo, Go, and Docker images |
+| **Developer packages** | Global packages from 43 managers, including npm, pnpm, Yarn, Bun, pip, uv, Conda, RubyGems, Android SDK, Cargo, Go, and Docker images |
 | **Local AI models** | Ollama registry manifests, LM Studio's Hugging Face repos, and the Hugging Face cache |
 
 Apps with their own updater are recognised and handed to it: TestFlight, Setapp,
@@ -89,11 +90,140 @@ Microsoft AutoUpdate, Steam, Adobe Creative Cloud, JetBrains Toolbox, Epic Games
 Spotify, Discord, standalone Tailscale, and macOS-managed apps, including Apple's
 utilities such as Feedback Assistant.
 
-Microsoft Office and Teams are also checked for updates: Upkeep reads the app ID
-and channel (such as Beta or Preview) that Microsoft AutoUpdate records for each
-app, compares the installed build with Microsoft's published manifest for that
-channel, and opens AutoUpdate to install. It does not run `msupdate`, which can
-start downloads.
+Upkeep checks standalone WhatsApp and Tailscale through their channel-specific
+Sparkle feeds and opens each app to install an update. Ports updates open the
+publisher's download page. One recommended Thincast Client release covers Remote
+Desktop, RD WebAccess and the updater, so only Remote Desktop offers the update.
+Safari appears under macOS even when its Applications link is hidden.
+
+### Look up a Mac app
+
+Open **Settings › Sources › Browse Catalog** to check an app before installing it.
+The available sources depend on your Mac and the switches in Settings.
+
+- In **Publishers**, search for an app, release channel or bundle ID. Choose
+  **Check Release** for one result or check all matches together. **Show
+  Unavailable** isolates failed checks for a retry. The **Catalog only**
+  label marks releases that can't trigger a standalone update notice, such
+  as the CuaDriver and Storyboarder previews. If Homebrew is enabled,
+  a failed check can also show a separate Homebrew listing for the same
+  filename and bundle ID. Turning off GitHub Releases also hides public
+  fallbacks that rely on GitHub release assets.
+- In **Homebrew**, search by app name, filename, cask or bundle ID. Select
+  **Include catalog-only listings** to see alternate editions and previews,
+  suites, installers, plug-ins and command-line tools. **No version listed**
+  means Homebrew provides a rolling download or an identifier Upkeep can't
+  compare. These extra listings can't trigger standalone update notices.
+  On Apple silicon, **Requires Rosetta** marks downloads Homebrew identifies
+  as needing translation. Upkeep only matches those to installed Intel-only
+  apps with a 64-bit executable. It never installs Rosetta.
+- In **Formulae**, search Homebrew Core by name or alias. For example,
+  `sqlite3` finds `sqlite`. Upkeep lists the default prebuilt packages for
+  this Mac, including Homebrew revisions. **Preview** flags explicit labels
+  such as beta or release candidate in the version name. Homebrew still checks
+  local requirements and manages installed versions and pins. Turning off
+  Homebrew hides both Homebrew catalogs.
+- In **App Store**, select **Top Free** or **Top Paid** and a category.
+  To search across the store, enter a name, bundle ID, numeric app ID or
+  App Store link and press Return. Clear the field to return to the selected
+  chart. Upkeep checks the Mac version because the same app can have a
+  different version on iPhone.
+
+An app can appear in several catalogs. An installed app can also supply
+its own feed, repository or App Store receipt.
+
+For apps such as Linear, Paste and Postman Agent, Upkeep can check the
+filename in the publisher's download headers without downloading the app.
+It checks the expected host and Mac archive name, including the processor
+when the publisher ships separate files. A manual update opens the
+publisher's website. Beyond Compare, Carbon Copy Cloner, iStat Menus and
+Surge checks stay within the installed major edition.
+
+For Titanium Software utilities such as Maintenance and Deeper, Upkeep
+looks up the release for the Mac's current operating system. For Shottr it
+reads the version on the publisher's site because the disk image can have
+an extra suffix. Herdr's public Mac release is for Apple silicon.
+
+OnyX, Qt Creator, Dolphin and Little Snitch can share an app identifier
+across release channels. Several distributions ship Emacs under one ID.
+These publisher listings stay in the catalog, along with the separate
+build numbers for Gemini 2 and HyperFrames. Upkeep still respects an
+installed app's own update feed.
+
+For GitHub apps such as UTM and Pearcleaner, Upkeep checks the latest
+release tag and confirms the exact Mac archive exists. For apps such as
+BlueJ and Greenfoot that share a repository, Upkeep checks each product's
+release tags and Mac files separately. MindRoom checks skip releases without
+a Mac disk image. QuickLook Video checks the bundle ID and release title
+for the current macOS version. When a release lacks a Mac archive for
+your processor, Upkeep can look back for a compatible build of apps
+such as Gaphor and RustGIS. If GitHub pauses API checks, Upkeep shows
+the reset time.
+A full publisher check can take several minutes on the first run.
+Searching first limits the check to matching apps.
+
+During a normal scan Upkeep uses the installed app's own update settings.
+For example, it distinguishes Firefox ESR from Beta, Zen from Twilight,
+GitHub Desktop from its beta, T3 Code Beta from Nightly, and Dropbox Stable
+from Beta. 1Password builds marked `.BETA` use the beta updater. Nightly
+builds stay with 1Password. Arduino IDE, Livebook and RetroArch Metal
+have separate nightly listings. Donut Browser and kitty nightlies show
+the publisher's commit when the Mac disk image is available. A nightly
+build date or commit never competes with the stable version.
+Defold checks use the editor version and channel in its build
+configuration. Upkeep checks standalone OneDrive on its configured ring.
+Google Drive's published release line can differ from an individual patch
+build during a gradual rollout.
+Steam's client build comes from the active installation and channel.
+Steam handles client updates and game downloads separately.
+
+For Electron apps such as Canva, Asana, ClickUp and Notion Calendar,
+Upkeep can read a public Mac release if the installed app has no configured
+source. It checks the bundle ID, app filename and published Mac archive.
+Private update services and staged rollouts stay with the app. MongoDB
+Compass and its Readonly edition use separate Mac releases. For Compass
+Isolated Edition, Upkeep can match the shared Homebrew catalog locally.
+
+For Tauri apps such as Codex Monitor, Conductor, Plexamp and Read AI,
+Upkeep checks the publisher's release for the Mac's processor. The app's
+own updater verifies and installs the download.
+
+Some publishers distribute several paid editions under one app identifier.
+Upkeep checks each compatible edition of BBEdit and Parallels Desktop
+separately. For Rogue Amoeba apps such as SoundSource and Audio Hijack it
+requests the matching edition and macOS
+version. Each listing is a version check. It doesn't establish license eligibility.
+
+Microsoft AutoUpdate records each app's ID and channel. Upkeep compares the
+installed build with the corresponding public manifest and opens AutoUpdate
+to install. Custom company feeds stay with AutoUpdate. Upkeep never invokes
+`msupdate`, which can start downloads.
+
+### Export public versions
+
+The Mac executable writes public results to standard output as CSV.
+The optional final argument limits the search.
+
+```sh
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog publishers "Microsoft Word"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog homebrew "Craft"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog homebrew-all "Firefox"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog formulae "sqlite3"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog app-store "Things 3"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog app-store-free "Developer Tools"
+/Applications/Upkeep.app/Contents/MacOS/Upkeep --catalog app-store-paid Productivity
+```
+
+Without a search, `publishers` checks all enabled public channels, `homebrew`
+lists eligible standalone matches and `homebrew-all` includes catalog-only
+rows with a blank bundle ID. Entries marked **No version listed** also have
+a blank version field. The `formulae` export lists tools and libraries
+with the formula name in the first column. The `app-store` export defaults to Apple's top
+free Mac chart. The `app-store-free` and `app-store-paid` exports accept
+the category name shown in the catalog or its numeric Apple ID. The status
+column identifies unavailable publisher feeds, catalog-only listings,
+Rosetta requirements on Apple silicon and Mac apps that require a newer system. Exporting
+doesn't scan installed software or install updates.
 
 ## Features
 
@@ -116,8 +246,9 @@ major releases, prereleases, dependencies, and developer-environment changes.
 - Apps with an embedded updater stay labelled as such even when the publisher sets
   the feed at runtime. Some of these, such as ChatGPT, are checked through the
   feed packaged in the app.
-- Publisher version services and Electron update servers only report the newest
-  release; the app's built-in updater installs it. Electron prereleases are hidden
+- Publisher version services and Electron update servers report available
+  releases. The app's updater or the publisher's installer handles installation.
+  Electron prereleases are hidden
   from stable installs unless you include prereleases, and staged rollouts are
   shown once they reach everyone.
 - JetBrains IDEs and Zoom are compared by build number, so patch releases with
@@ -231,17 +362,29 @@ with several versions installed.
 
 Browse installed formulae and casks, with requested packages separated from
 dependencies. **Pin Version** runs `brew pin`, so a formula stays at its installed
-version: it counts as up to date and automatic updates skip it until you unpin it. Apps that match Homebrew's official cask catalog can be adopted with
-Homebrew's `--adopt` workflow. Apps not managed by Homebrew also count as updates
-when the catalog has a newer version; Upkeep backs the app up before handing it
-to Homebrew.
+version. Automatic updates skip it until you unpin it.
+
+For standalone apps without a release feed, Upkeep can compare the installed
+version with Homebrew's public catalog even if Homebrew isn't installed. A
+notice needs an exact filename and bundle ID plus a comparable version for
+this Mac. If several apps share a filename, each must have a distinct,
+verified ID. **View Listing** opens the cask page. For Spotify,
+**Open App** lets Spotify check whether the release has reached your account.
+These notices never install an update or transfer control to Homebrew.
+
+Adoption is a separate action for eligible apps in `/Applications`. Upkeep
+backs up the app before using Homebrew's `--adopt` workflow. Self-updating
+casks, downloads without a usable version, versioned or preview channels,
+suites, package installer targets and ambiguous matches can't be adopted.
 
 Homebrew normally reports casks that update themselves (`auto_updates`) as
 current, and its recorded version goes stale once the app updates. Upkeep
 compares those casks with the version of the app actually installed, so an app
 that is behind its cask is reported and one that updated itself is not. A cask
-whose app isn't installed keeps Homebrew's answer. Casks are matched to apps by
-the app bundles they install as well as by name.
+whose app isn't installed keeps Homebrew's answer. For command-line casks such
+as GitHub Copilot CLI, Upkeep checks the linked Caskroom version. Adoption
+requires a single matching app destination in the catalog. Similar names and
+conflicting targets do not qualify.
 
 `brew info` never refreshes Homebrew's cached catalog, so before reading your
 packages Upkeep runs `brew update --auto-update`, the refresh Homebrew runs
@@ -257,20 +400,26 @@ Upkeep lists global packages for the managers you have installed:
 - **Python:** Python/pip, pipx, uv, pyenv Python versions, Poetry (official
   installer), Conda base environments, and pixi global packages
 - **Ruby and Rust:** RubyGems, rbenv Ruby versions, Rustup, and Cargo
-- **Other tools:** Go, Composer, .NET tools, GitHub CLI, and editor extensions for
-  VS Code, Cursor, VSCodium, and Windsurf (now Devin Desktop)
+- **Other tools** include Go, Composer, .NET tools, GitHub CLI, and extensions for
+  VS Code, Cursor, VSCodium, Windsurf, Devin Desktop, Grok Build,
+  Antigravity IDE, Kiro, Positron and RSCode.
 - **Language toolchains:** Flutter, Dart global packages, swiftly (Swift),
   juliaup (Julia), GHCup (Haskell), opam (OCaml), and SDKMAN! (Java and JVM tools)
 - **Kubernetes and cloud:** Krew kubectl plugins, the Google Cloud CLI, and Azure
   CLI extensions
 - **Xcode:** simulator runtimes for the selected Xcode
+- **Android SDK** includes the installed Android CLI and components in the
+  active SDK. Upkeep uses `ANDROID_HOME`, `ANDROID_SDK_ROOT` or
+  `~/Library/Android/sdk`, in that order. It runs `android sdk list` through an
+  existing CLI installation. Each update targets one installed component on
+  the stable channel with downgrades disabled. The CLI has its own update.
 - **AI tools:** Claude Code installed with its native installer, on the release
   channel set in its settings (npm and Homebrew copies update with those managers)
 - **System managers:** MacPorts, Nix, mise, and asdf
 - **Containers:** Docker images pulled from a public registry
 
 It keeps the executable path it found (such as an NVM Node install) when
-updating, and lets you pick a specific published version. pnpm keeps global
+updating, and lets you pick a specific release where supported. pnpm keeps global
 packages in one folder whichever Node.js runs it, so they are listed once.
 
 nvm is checked as a git checkout against its latest GitHub release and updated
@@ -281,9 +430,9 @@ SDKMAN! candidates keep their vendor (a Temurin JDK is not offered Zulu), and
 opam packages follow your last `opam update`. pyenv and rbenv versions are
 grouped by release line (Python 3.12, Ruby 3.4) and offered the newest patch the
 tool can install; the new patch is installed beside the old one, which you can
-then remove. RubyGems checks the Ruby rbenv or Homebrew provides before macOS's
-own. For macOS’s built-in Ruby, Upkeep lists system gems as read-only and
-updates gems installed in your user folder. With rubygems.org as the sole
+then remove. RubyGems checks the active rbenv or Homebrew Ruby and separately
+checks user-installed gems for macOS Ruby. When macOS Ruby is the only Ruby,
+its system gems appear as read-only. With rubygems.org as the sole
 source, Upkeep checks each release’s Ruby, RubyGems and platform requirements.
 npm is offered the newest release that supports the Node.js beside it. A
 simulator runtime is offered an update only when it is a beta or release
@@ -294,10 +443,12 @@ selfupdate` can refresh it. Poetry is checked only when the
 official installer put it there; Homebrew and pipx copies update with those
 managers.
 
-Editor extensions are checked against the gallery each editor installs from, read
-from its `product.json`: the Visual Studio Marketplace for VS Code, Open VSX for
-VSCodium, and Cursor's and Windsurf's own marketplaces. Their versions differ, so
-Upkeep only offers versions the editor can install.
+Upkeep reads each editor's `product.json` and checks extension versions and
+descriptions against that gallery. The same extension ID can refer to different
+software on the Visual Studio Marketplace and Open VSX. For Grok Build,
+Antigravity IDE, Kiro, Positron and RSCode, Upkeep checks the app's bundle ID
+and bundled CLI commands before reading extensions. It leaves managed gallery
+overrides in those editors to the editor itself.
 
 Docker images are compared by content digest and updated with `docker pull`.
 Upkeep only lists an image when its registry recognises the local digest, so

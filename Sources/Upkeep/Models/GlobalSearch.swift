@@ -205,6 +205,7 @@ struct GlobalSearch: Sendable {
             developerPackages: filtered(inventory.developerPackages, matching: { package, _ in
                 matches(package.name) || matches(package.manager.rawValue) || matches(package.currentVersion)
                     || matches(package.latestVersion) || matches(package.executablePath)
+                    || matches(package.installationLabel) || matches(package.registryIdentifier)
             }, by: { before($0.name, $1.name) }),
             models: filtered(inventory.models, matching: { model, _ in
                 matches(model.name) || matches(model.variant) || matches(model.runtime.rawValue)

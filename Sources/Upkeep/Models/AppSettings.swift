@@ -368,7 +368,11 @@ final class AppSettings: ObservableObject {
         sourceCheckFreshness = defaults.data(forKey: "sourceCheckFreshness")
             .flatMap { try? JSONDecoder().decode([String: CheckFreshness].self, from: $0) } ?? [:]
         let disabled = Set(defaults.stringArray(forKey: "disabledDeveloperManagers") ?? [])
-        enabledDeveloperManagers = completedSetup
+        // Older Applications and Homebrew profiles disabled every manager
+        // known at setup. Adding Android must not opt them into tool scans.
+        let developerChecksEnabled = (defaults.object(forKey: "developerChecksEnabled") as? Bool)
+            ?? DeveloperPackageManager.allCases.contains { $0 != .androidSDK && !disabled.contains($0.rawValue) }
+        enabledDeveloperManagers = completedSetup && developerChecksEnabled
             ? Set(DeveloperPackageManager.allCases.filter { !disabled.contains($0.rawValue) })
             : []
         updateExclusions = (defaults.data(forKey: "updateExclusions")
@@ -401,11 +405,10 @@ final class AppSettings: ObservableObject {
     }
 
     func setManager(_ manager: DeveloperPackageManager, enabled: Bool) {
-        if enabled { enabledDeveloperManagers.insert(manager) }
-        else { enabledDeveloperManagers.remove(manager) }
-        objectWillChange.send()
-        let disabled = DeveloperPackageManager.allCases.filter { !enabledDeveloperManagers.contains($0) }.map(\.rawValue)
-        defaults.set(disabled, forKey: "disabledDeveloperManagers")
+        var managers = enabledDeveloperManagers
+        if enabled { managers.insert(manager) }
+        else { managers.remove(manager) }
+        setEnabledManagers(managers)
     }
 
     func completeSetup(_ profile: SetupProfile, sidebarViewMode: SidebarViewMode = .basic) {
@@ -437,6 +440,7 @@ final class AppSettings: ObservableObject {
 
     private func setEnabledManagers(_ managers: Set<DeveloperPackageManager>) {
         enabledDeveloperManagers = managers
+        defaults.set(!managers.isEmpty, forKey: "developerChecksEnabled")
         let disabled = DeveloperPackageManager.allCases
             .filter { !managers.contains($0) }
             .map(\.rawValue)
@@ -579,10 +583,21 @@ final class AppSettings: ObservableObject {
         }
 
         // A disabled or incomplete inventory cannot confirm that a package disappeared.
+        let discoveredSources = report.map { report in
+            Dictionary(report.apps.map { app in
+                (app.id, Set(enabledAppUpdateSources(for: app, checkAppStore: true, checkSparkle: true,
+                                                     checkGitHub: true).map(\.source)))
+            }, uniquingKeysWith: { first, _ in first })
+        }
         let staleChecks = sourceCheckFreshness.keys.filter { key in
             guard !protected.contains(key) else { return false }
             switch CheckedSource(key) {
-            case let .app(id, _): return !appIDs.contains(id)
+            case let .app(id, source):
+                guard appIDs.contains(id) else { return true }
+                if source == .catalog && report?.homebrewCatalogStatus != .succeeded { return false }
+                // An app can switch from a repository to its own release service.
+                // Do not keep obsolete retries for a source the app no longer uses.
+                return discoveredSources?[id]?.contains(source) == false
             case let .homebrew(id, token):
                 guard let report, report.homebrewInventoryStatus == .succeeded,
                       !itemKeys.contains("homebrew|\(id)") else { return false }
