@@ -65,6 +65,7 @@ final class UpkeepAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     static var store: UpkeepStore?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
         if let store = Self.store {
             MenuBarController.shared.configure(store: store, settings: store.settings)
         }
@@ -73,6 +74,26 @@ final class UpkeepAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
             UNUserNotificationCenter.current().delegate = self
             UNUserNotificationCenter.current().setNotificationCategories([UpdateNotificationAction.category])
         }
+    }
+
+    /// Finder's Services menu can only present a fresh review. A service
+    /// invocation never selects optional data, quits an app or starts removal.
+    @objc(reviewUninstall:userData:error:)
+    func reviewUninstall(_ pasteboard: NSPasteboard, userData: String?,
+                         error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        guard let store = Self.store, store.settings.hasCompletedSetup,
+              MainWindow.window?.attachedSheet == nil, store.navigation.pendingUninstall == nil else {
+            error.pointee = "Finish the current action in Upkeep before reviewing another app."
+            MainWindow.open()
+            return
+        }
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              let request = FinderAppReview(urls) else {
+            error.pointee = "Select a single installed app from Applications."
+            return
+        }
+        store.navigation.finderReview = request
+        store.open(.show(.uninstaller))
     }
 
     /// `upkeep://` links; see `UpkeepLink`.

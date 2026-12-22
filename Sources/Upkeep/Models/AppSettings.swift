@@ -253,6 +253,7 @@ final class AppSettings: ObservableObject {
     @Published var dailyRefreshTimeMinutes: Int { didSet { save(dailyRefreshTimeMinutes, "dailyRefreshTimeMinutes") } }
     @Published var showMenuBarItem: Bool { didSet { save(showMenuBarItem, "showMenuBarItem") } }
     @Published var showMenuBarCount: Bool { didSet { save(showMenuBarCount, "showMenuBarCount") } }
+    @Published var menuBarMetric: MenuBarMetric { didSet { save(menuBarMetric.rawValue, "menuBarMetric") } }
     @Published var showDockBadge: Bool { didSet { save(showDockBadge, "showDockBadge") } }
     @Published var notificationsEnabled: Bool { didSet { save(notificationsEnabled, "notificationsEnabled") } }
     @Published var automaticUpdates: AutomaticUpdateScope { didSet { save(automaticUpdates.rawValue, "automaticUpdates") } }
@@ -348,6 +349,7 @@ final class AppSettings: ObservableObject {
         dailyRefreshTimeMinutes = defaults.integer(forKey: "dailyRefreshTimeMinutes")
         showMenuBarItem = defaults.bool(forKey: "showMenuBarItem")
         showMenuBarCount = defaults.bool(forKey: "showMenuBarCount")
+        menuBarMetric = MenuBarMetric(rawValue: defaults.string(forKey: "menuBarMetric") ?? "") ?? .off
         showDockBadge = defaults.bool(forKey: "showDockBadge")
         notificationsEnabled = defaults.bool(forKey: "notificationsEnabled")
         automaticUpdates = AutomaticUpdateScope(rawValue: defaults.string(forKey: "automaticUpdates") ?? "") ?? .off

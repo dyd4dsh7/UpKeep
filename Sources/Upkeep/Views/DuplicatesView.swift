@@ -104,9 +104,10 @@ struct DuplicatesView: View {
         ), titleVisibility: .visible, presenting: pending) { pending in
             switch pending {
             case let .keepOnly(member, group):
-                let count = removableOthers(of: member, in: group).count
+                let reviewedIDs = Set(removableOthers(of: member, in: group).map(\.id))
+                let count = reviewedIDs.count
                 Button("Keep This, Remove \(count) Other\(count == 1 ? "" : "s")", role: .destructive) {
-                    Task { await store.keepOnly(member, in: group) }
+                    Task { await store.keepOnly(member, in: group, reviewedIDs: reviewedIDs) }
                 }
             case let .remove(member):
                 Button(removeTitle(member), role: .destructive) {
@@ -227,7 +228,7 @@ struct DuplicatesView: View {
                               isRecommended: Bool, isWorking: Bool, groupBusy: Bool) -> some View {
         if group.kind == .runtimeVersions {
             // Projects can depend on any version, so versions go one at a time.
-            Button { pending = .remove(member) } label: {
+            Button { reviewRemoval(member) } label: {
                 WorkingActionLabel(isWorking: isWorking, idleTitle: "Remove", workingTitle: "Removing…")
                     .frame(minWidth: 64)
             }
@@ -258,7 +259,7 @@ struct DuplicatesView: View {
                 .disabled(removableOthers(of: member, in: group).isEmpty)
         }
         if store.canRemove(member) {
-            Button(removeTitle(member) + "…", role: .destructive) { pending = .remove(member) }
+            Button(removeTitle(member) + "…", role: .destructive) { reviewRemoval(member) }
         }
         Divider()
         switch member {
@@ -314,11 +315,16 @@ struct DuplicatesView: View {
     }
 
     private func removableOthers(of member: DuplicateMember, in group: DuplicateGroup) -> [DuplicateMember] {
-        group.members.filter { $0.id != member.id && store.canRemove($0) }
+        group.members.filter { $0.id != member.id && store.canRemoveAsDuplicate($0) }
+    }
+
+    private func reviewRemoval(_ member: DuplicateMember) {
+        if case let .app(app) = member { store.navigation.pendingUninstall = AppRemovalTarget(app: app) }
+        else { pending = .remove(member) }
     }
 
     private func removeTitle(_ member: DuplicateMember) -> String {
-        if case .app = member { return "Move to Trash" }
+        if case .app = member { return "Review Uninstall" }
         return "Uninstall"
     }
 
@@ -345,7 +351,7 @@ struct DuplicatesView: View {
             let staying = group.members.count - others.count - 1
             if staying > 0 { text += "\n\n\(staying) other cop\(staying == 1 ? "y" : "ies") can’t be removed by Upkeep and stay." }
             if others.contains(where: { if case .app = $0 { return true } else { return false } }) {
-                text += "\n\nApps go to the Trash, and History can put them back."
+                text += "\n\nOnly closed, standalone copies go to Trash. App data stays in place. Check History to put a copy back."
             }
             return text
         case let .remove(member):

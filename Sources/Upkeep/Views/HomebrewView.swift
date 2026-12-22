@@ -156,7 +156,7 @@ struct HomebrewView: View {
                 isUnmapped: store.isUnmapped(package),
                 exclusion: store.exclusion(for: package),
                 isWorking: store.isWorking(.homebrewPackage(package.id)),
-                requestUninstall: { packagePendingUninstall = package }
+                requestUninstall: { store.reviewRemoval(of: package, confirmation: $packagePendingUninstall) }
             )
             .equatable()
             .tag(package.id)
@@ -459,7 +459,7 @@ struct PackageDetail: View {
                     .disabled(isUpdating)
             }
             Divider()
-            Button("Uninstall…", role: .destructive) { packagePendingUninstall = package }
+            Button("Uninstall…", role: .destructive) { store.reviewRemoval(of: package, confirmation: $packagePendingUninstall) }
                 .disabled(isUpdating)
         }
     }
@@ -478,7 +478,7 @@ struct PackageDetail: View {
                       : "Keep \(package.token) at \(package.installedVersion); brew upgrade will skip it")
             }
             Spacer(minLength: 0)
-            Button(role: .destructive) { packagePendingUninstall = package } label: {
+            Button(role: .destructive) { store.reviewRemoval(of: package, confirmation: $packagePendingUninstall) } label: {
                 Label {
                     WorkingActionLabel(isWorking: isWorking, idleTitle: "Uninstall", workingTitle: "Uninstalling…")
                 } icon: {
@@ -522,6 +522,16 @@ struct PackageDetail: View {
     private func label(_ text: String) -> some View { Text(text).foregroundStyle(.secondary) }
 }
 
+private extension UpkeepStore {
+    func reviewRemoval(of package: HomebrewPackage, confirmation: Binding<HomebrewPackage?>) {
+        if package.kind == .cask, let app = homebrewPackageApp(for: package) {
+            navigation.pendingUninstall = AppRemovalTarget(app: app, package: package)
+        } else {
+            confirmation.wrappedValue = package
+        }
+    }
+}
+
 private struct HomebrewUninstallConfirmation: ViewModifier {
     @UpkeepStoreReference private var store
     @Binding var package: HomebrewPackage?
@@ -551,7 +561,9 @@ private struct HomebrewUninstallConfirmation: ViewModifier {
         if !dependents.isEmpty {
             parts.append("\(dependents.map(\.displayName).formatted()) \(dependents.count == 1 ? "depends" : "depend") on it, so Homebrew may refuse.")
         }
-        if package.kind == .cask { parts.append("Homebrew may ask for an administrator password in Terminal.") }
+        if package.kind == .cask {
+            parts.append("Homebrew may ask for an administrator password in Terminal. Its scripts can remove files outside Trash.")
+        }
         return parts.joined(separator: " ")
     }
 }

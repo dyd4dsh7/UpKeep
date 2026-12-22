@@ -184,10 +184,68 @@ in Settings › General to stop the automatic checks; the menu item still works.
 
 ## What stays on the Mac
 
+The Mac Dashboard reads local CPU and memory counters, disk and network byte
+counts, storage capacity, power and thermal status. It does not inspect network
+traffic contents. Expanding **Running apps** reads the names and resource use
+of running apps’ main processes. Collapsing the list stops those reads.
+Chart samples stay in memory for up to five minutes of displayed history and
+are discarded when you leave the dashboard. No readings go into diagnostics
+or leave your Mac. A menu bar monitor is optional and off by default. While
+the dashboard is hidden or paused, only a metric you pinned continues sampling.
+
+Storage Explorer measures file metadata on request. It reads local Simulator
+device descriptions to show names, runtimes and recorded state. It does not
+launch simulators or read the contents of their apps. Folder listings stay in
+memory. **What grew?** keeps up to 12 summary snapshots in local preferences
+with scan times, available disk space and totals for known categories. It
+does not store filenames, device names or custom folder paths in the snapshots.
+You can pause recording and clear these summaries separately from recovery
+history. Exploring temporary storage requires you to choose a private folder
+that you own. Upkeep skips other users’ files and never adds temporary paths
+to storage history. Only the shortcuts you choose open Finder, Photos, Xcode
+or Settings.
+
+Cleaner runs on request. It compares local application identifiers, signatures,
+installation paths, Homebrew receipts and file metadata. It checks executable
+paths for background helpers. For developer caches it also checks whether
+known runtimes have a file open inside the cache. The optional project scan
+checks the chosen folder and its direct children. It checks for a package.json
+file and compares build tools’ working directories and open cache paths with
+the projects. It does not read command arguments, source code, log contents
+or package manifests. Uninstaller lists local apps and measures
+bundle sizes when requested. Scanning and cancelling move nothing.
+
+Finder’s uninstall service reads the selected app URL from the service
+pasteboard. A drag into Uninstaller likewise supplies the selected app URL.
+Both open a review. For Homebrew apps, Upkeep reads the installed receipt to
+describe removal actions and checks it again before uninstalling. Cleaner
+exclusions save the app identifier or location you choose in local preferences
+until you include it again.
+
+All six personal file categories are off by default. Upkeep checks names
+and metadata in Downloads or a local folder you choose. You can include one
+level of subfolders. macOS may ask for access. A personal file scan skips app
+discovery. Upkeep checks whether partial downloads are open and looks for
+project markers to exclude source folders. Only **Duplicate files** reads
+personal file contents. It compares same-size candidates locally with SHA-256
+and discards the digests. Larger same-size groups require a separate action.
+Choosing **Compare Copies** asks macOS Quick Look for thumbnails of those
+two local files. Files and scan results are never uploaded by Upkeep.
+
+Only confirmed operations create recovery receipts. For personal files,
+receipts include the chosen folder path and identity and whether subfolders
+were included. Recovery checks the original folder and parent before restoring
+an item. An unlock applies to one folder and expires on deselection or rescan.
+
 Preferences, source selections, exclusions, repository mappings, and duplicate
 groups you marked **Not a Duplicate** use macOS UserDefaults. History records of
 uninstalls include where the item was and where it went in the Trash, so it can be
-put back. Diagnostics, update history, and app backups are stored under
+put back. Each confirmed Cleaner or app removal saves a local receipt under
+`~/Library/Application Support/Upkeep/TrashReceipts/`. Receipts include paths,
+app identifiers, file identities and the outcome of each move. They also
+identify matching data left behind during an uninstall. An interrupted move
+can be checked against the same file identity in Trash. Diagnostics, update
+history, and app backups are stored under
 `~/Library/Application Support/Upkeep/`. Diagnostics retain up to 2,000 entries;
 regular backups have a 5 GiB storage target with up to three per app and twenty
 in total. Protected recovery copies can exceed these limits. Installing an Upkeep
@@ -236,16 +294,18 @@ Upkeep.
 When the `mas` tool is installed, App Store updates run `sudo mas update` in a
 Terminal window, where macOS asks for your password; Upkeep never sees it.
 
-Uninstalling moves apps to the Trash or runs the package manager's own uninstall
-command. If you choose to remove an app's data too, only the `~/Library` folders
-listed in the confirmation are moved to the Trash. Anything moved to the Trash can
-be restored from the Trash or with **Put Back** in History; package-manager
-uninstalls can't be undone that way, so reinstall the package instead.
+Uninstalling moves apps to Trash or runs the package manager's own uninstall
+command. The latter can run its own scripts and may require reinstalling the
+package. Upkeep only requests moving the app data you selected and confirmed.
+It skips uncertain matches, system locations, containers and shared folders.
+History lets you put back individual items when they can be verified and the
+original locations are free. Upkeep never empties Trash.
 
 ## Permissions and changes
 
 macOS may request App Management access, notification permission, permission to
-control Terminal (used when a Homebrew or `mas` command needs your password) or
+access Desktop, Documents or Downloads for a scan you choose, or permission to
+control Terminal (used for Homebrew or `mas` commands that may need your password) or
 Finder (used to move administrator-owned apps to the Trash), or authentication for
 an operation. Grant only what you want to use. Homebrew, developer tooling,
 and local-model checks are optional. Updates, uninstalls, package adoption,

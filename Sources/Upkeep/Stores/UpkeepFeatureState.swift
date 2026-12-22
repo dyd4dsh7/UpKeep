@@ -12,6 +12,7 @@ enum OperationID: Hashable, Sendable {
     case historyRestore(UUID)
     case applicationRefresh(String)
     case applicationUninstall(String)
+    case cleaner
     case homebrewRefresh(String)
     case appManagementPermissionCheck
     case developerRefresh(String)
@@ -262,6 +263,9 @@ final class UpkeepNavigationState: ObservableObject {
     var inventoryReveal: InventoryReveal? { willSet { objectWillChange.send() } }
     var searchText = "" { willSet { objectWillChange.send() } }
     var pendingRevert: UpdateRecord? { willSet { objectWillChange.send() } }
+    var pendingUninstall: AppRemovalTarget? { willSet { objectWillChange.send() } }
+    var cleanerOptions: CleanerOptions?
+    var finderReview: FinderAppReview?
     var pendingRunningAppConfirmation: RunningAppConfirmation? { willSet { objectWillChange.send() } }
     var pendingHomebrewAuthorizationConfirmation: HomebrewAuthorizationConfirmation? { willSet { objectWillChange.send() } }
     var isShowingBatchReview = false { willSet { objectWillChange.send() } }
@@ -271,20 +275,16 @@ final class UpkeepNavigationState: ObservableObject {
 
 enum OperationAlert {
     case failure(String)
-    case appUninstalled(name: String, remaining: [AppDataLocator.Item])
 
     var title: String {
         switch self {
         case .failure: "The operation couldn’t be completed"
-        case let .appUninstalled(name, _): "\(name) was uninstalled"
         }
     }
 
     var message: String {
         switch self {
         case let .failure(message): message
-        case let .appUninstalled(_, remaining):
-            "Some data in \(AppDataLocator.locationSummary(remaining)) couldn’t be moved to the Trash. You can review it in Finder."
         }
     }
 }

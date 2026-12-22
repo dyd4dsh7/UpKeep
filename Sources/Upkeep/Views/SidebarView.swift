@@ -32,6 +32,10 @@ struct UpkeepSidebarView: View {
                                         density: settings.listDensity, checkMacOS: settings.checkMacOS)
         return List(selection: $store.navigation.selection) {
             Section {
+                item(.dashboard)
+                item(.storage)
+                item(.cleaner)
+                item(.uninstaller)
                 item(.updates)
             } header: {
                 WorkspaceSectionLabel(title: "Overview")
@@ -230,6 +234,10 @@ struct UpkeepSidebarView: View {
         .help(destination.rawValue)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(destination.rawValue)
-        .accessibilityValue(count > 0 ? WorkspaceSummary.count(count, "update", "updates") : "No updates")
+        .accessibilityValue(destination == .dashboard ? "Mac activity" :
+            destination == .storage ? "Explore disk usage" :
+            destination == .cleaner ? "Review storage" :
+            destination == .uninstaller ? "Review installed apps" :
+            (count > 0 ? WorkspaceSummary.count(count, "update", "updates") : "No updates"))
     }
 }

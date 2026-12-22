@@ -86,6 +86,11 @@ struct UpkeepApp: App {
                     .keyboardShortcut("f", modifiers: .command)
             }
             CommandGroup(after: .sidebar) {
+                Button("Show Dashboard") { store.open(.show(.dashboard)) }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("Show Storage Explorer") { store.open(.show(.storage)) }
+                Button("Show Cleaner") { store.open(.show(.cleaner)) }
+                Button("Show Uninstaller") { store.open(.show(.uninstaller)) }
                 Button("Hide Details") { store.clearInspectorSelection() }
                     .keyboardShortcut("i", modifiers: [.command, .control])
                     .disabled(!store.hasInspectorSelection)

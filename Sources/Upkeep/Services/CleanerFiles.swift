@@ -1,0 +1,237 @@
+import Darwin
+import Foundation
+
+/// An on-disk object, independent of its name. Birth time also guards against
+/// an inode being reused after the original object has been removed.
+struct FileIdentity: Codable, Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let birth: Int
+    let nanoseconds: Int
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        birth = info.st_birthtimespec.tv_sec
+        nanoseconds = info.st_birthtimespec.tv_nsec
+    }
+}
+
+/// Snapshot a local item without opening file contents. A folder is a single
+/// reviewable unit. If any child is unsafe or unreadable, protect the whole unit.
+struct CleanerFile: Equatable, Sendable {
+    let identity: FileIdentity
+    let parent: FileIdentity
+    let bytes: Int64
+    let logicalSize: Int64
+    let count: Int
+    let modified: Date
+    let lastChange: Date
+    let isDirectory: Bool
+    private let changedAt: Int
+    private let changedNS: Int
+    private let revision: Int
+
+    enum Problem: String, Error, LocalizedError {
+        case missing = "No longer in its original location."
+        case unsafe = "Contains a link, shared file, special item or protected location."
+        case unexpected = "Contains files outside the expected cache format. Review the folder in Finder."
+        case unavailable = "Couldn’t read all the metadata. This item will be kept."
+        case denied = "macOS denied access. Review folder permissions in Finder or Files & Folders in System Settings, then scan again."
+        case changed = "Changed since review. Scan again to review the current item."
+        case large = "Too many entries to check safely. Review this folder in Finder."
+        var errorDescription: String? { rawValue }
+        static var readFailure: Self { errno == EACCES || errno == EPERM ? .denied : .unavailable }
+    }
+
+    static func withDirectory<T>(_ url: URL, listing: Bool = false, distinguishMissing: Bool = false,
+                                 _ body: (Int32, stat) throws -> T) throws -> T {
+        // Looking up an exact child needs search permission only. In particular,
+        // checking a recorded Trash path should not ask to list all of Trash.
+        let mode = listing ? O_RDONLY | O_DIRECTORY : O_SEARCH
+        let fd = open(url.path, mode | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else {
+            if distinguishMissing && errno == ENOENT { throw Problem.missing }
+            throw errno == ELOOP ? Problem.unsafe : Problem.readFailure
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw Problem.unavailable }
+        return try body(fd, info)
+    }
+
+    static func attributes(in parent: Int32, name: String) throws -> stat? {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0)
+        else { throw Problem.unsafe }
+        var info = stat()
+        if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info }
+        if errno == ENOENT { return nil }
+        throw Problem.readFailure
+    }
+
+    /// Never use fileExists to decide that a missing or inaccessible path is free.
+    static func identity(at url: URL, distinguishMissing: Bool = false) throws -> FileIdentity? {
+        try withDirectory(url.deletingLastPathComponent(), distinguishMissing: distinguishMissing) { fd, _ in
+            guard let info = try attributes(in: fd, name: url.lastPathComponent) else { return nil }
+            guard [S_IFREG, S_IFDIR].contains(info.st_mode & S_IFMT) else { throw Problem.unsafe }
+            return FileIdentity(info)
+        }
+    }
+
+    /// Missing parent folders are normal during discovery. Permission failures
+    /// are not evidence that an optional location was empty.
+    static func scanExists(_ url: URL, warnings: inout [String]) -> Bool {
+        do { return try identity(at: url, distinguishMissing: true) != nil }
+        catch Problem.missing { return false }
+        catch Problem.unsafe { return false }
+        catch {
+            let short = (url.path as NSString).abbreviatingWithTildeInPath
+            warnings.append("Couldn’t inspect \(short). This location was skipped.")
+            return false
+        }
+    }
+
+    /// Only local metadata, never a cleanup candidate. Open the actual file
+    /// without following a redirected receipt or blocking on a special file.
+    static let receiptLimit = 16 * 1_024 * 1_024
+
+    static func readReceipt(_ url: URL, limit: Int = receiptLimit) throws -> Data {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw Problem.unavailable }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_flags & UInt32(SF_DATALESS) == 0, info.st_size > 0, info.st_size <= min(limit, receiptLimit),
+              let data = try file.read(upToCount: Int(info.st_size)), data.count == info.st_size
+        else { throw Problem.unavailable }
+        return data
+    }
+
+    typealias EntryRule = @Sendable (_ name: String, _ depth: Int, _ directory: Bool, _ parent: String) -> Bool
+
+    static func read(_ url: URL, regularFileOnly: Bool = false, entries: EntryRule? = nil) throws -> Self {
+        try withDirectory(url.deletingLastPathComponent()) { parent, info in
+            guard info.st_uid == geteuid() else { throw Problem.unsafe }
+            var tree = Tree(device: info.st_dev, regularFileOnly: regularFileOnly, permits: entries)
+            let root = try tree.visit(url.lastPathComponent, in: parent, depth: 0)
+            return Self(identity: FileIdentity(root), parent: FileIdentity(info),
+                        bytes: tree.bytes, logicalSize: root.st_size, count: tree.files,
+                        modified: Date(timeIntervalSince1970: Double(root.st_mtimespec.tv_sec)),
+                        lastChange: Date(timeIntervalSince1970: Double(tree.lastChange)),
+                        isDirectory: root.st_mode & S_IFMT == S_IFDIR,
+                        changedAt: root.st_ctimespec.tv_sec, changedNS: root.st_ctimespec.tv_nsec,
+                        revision: tree.metadata.finalize())
+        }
+    }
+
+    func checkRoot(_ url: URL) throws {
+        try Self.withDirectory(url.deletingLastPathComponent()) { fd, info in
+            guard FileIdentity(info) == parent,
+                  let current = try Self.attributes(in: fd, name: url.lastPathComponent),
+                  FileIdentity(current) == identity, current.st_ctimespec.tv_sec == changedAt,
+                  current.st_ctimespec.tv_nsec == changedNS else { throw Problem.changed }
+        }
+    }
+
+    static func names(in parent: Int32, limit: Int = 150_000) throws -> [String] {
+        let listing = try boundedNames(in: parent, limit: limit)
+        if let failure = listing.failure { throw failure }
+        guard !listing.truncated else { throw Problem.large }
+        return listing.names
+    }
+
+    /// Only an inventory of independent entries may use a partial listing.
+    /// Every tree considered for a move still requires a complete traversal.
+    static func boundedNames(in parent: Int32, limit: Int) throws -> (names: [String], truncated: Bool, failure: Problem?) {
+        let fd = dup(parent)
+        guard fd >= 0 else { throw Problem.unavailable }
+        guard let directory = fdopendir(fd) else {
+            close(fd)
+            throw Problem.unavailable
+        }
+        defer { closedir(directory) }
+        var children: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                return (children, false, errno == 0 ? nil : Problem.readFailure)
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let child = withUnsafeBytes(of: &entry.pointee.d_name) { raw in
+                String(bytes: raw.prefix(length), encoding: .utf8)
+            }
+            guard let child else { return (children, false, .unavailable) }
+            if child == "." || child == ".." { continue }
+            if children.count == limit { return (children, true, nil) }
+            children.append(child)
+            if children.count.isMultiple(of: 256) { try Task.checkCancellation() }
+        }
+    }
+
+    /// Hold the reviewed parent open while walking it. Only names relative to
+    /// that descriptor are read, including dotfiles. Never follow a symlink.
+    private struct Tree {
+        let device: dev_t
+        let regularFileOnly: Bool
+        let permits: EntryRule?
+        var entries = 0
+        var files = 0
+        var bytes: Int64 = 0
+        var lastChange = 0
+        // Only compared within this scan's process. No file names or contents
+        // from inside the folder need to be retained or stored in History.
+        var metadata = Hasher()
+
+        @discardableResult
+        mutating func visit(_ name: String, in parent: Int32, depth: Int, parentName: String = "") throws -> stat {
+            try Task.checkCancellation()
+            entries += 1
+            guard depth < 64, entries <= 150_000 else { throw Problem.large }
+            guard let info = try CleanerFile.attributes(in: parent, name: name) else { throw Problem.changed }
+            guard info.st_dev == device, info.st_uid == geteuid(),
+                  info.st_flags & UInt32(SF_RESTRICTED | SF_IMMUTABLE | UF_IMMUTABLE | SF_DATALESS | SF_FIRMLINK) == 0
+            else { throw Problem.unsafe }
+            if depth > 0, let permits, !permits(name, depth, info.st_mode & S_IFMT == S_IFDIR, parentName) {
+                throw Problem.unexpected
+            }
+            if regularFileOnly {
+                guard info.st_mode & S_IFMT == S_IFREG, info.st_flags & UInt32(UF_HIDDEN) == 0 else { throw Problem.unsafe }
+            }
+            lastChange = max(lastChange, info.st_ctimespec.tv_sec, info.st_mtimespec.tv_sec, info.st_birthtimespec.tv_sec)
+            metadata.combine(name)
+            metadata.combine(FileIdentity(info))
+            metadata.combine(info.st_mode)
+            metadata.combine(info.st_flags)
+            metadata.combine(info.st_size)
+            metadata.combine(info.st_ctimespec.tv_sec)
+            metadata.combine(info.st_ctimespec.tv_nsec)
+            metadata.combine(info.st_mtimespec.tv_sec)
+            metadata.combine(info.st_mtimespec.tv_nsec)
+            switch info.st_mode & S_IFMT {
+            case S_IFREG:
+                guard info.st_nlink == 1 else { throw Problem.unsafe }
+                let allocated = info.st_blocks.multipliedReportingOverflow(by: 512)
+                let sum = bytes.addingReportingOverflow(allocated.partialValue)
+                guard !allocated.overflow, allocated.partialValue >= 0, !sum.overflow else { throw Problem.large }
+                bytes = sum.partialValue
+                files += 1
+            case S_IFDIR:
+                guard !name.lowercased().hasSuffix(".app") else { throw Problem.unsafe }
+                let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+                guard fd >= 0 else { throw Problem.readFailure }
+                defer { close(fd) }
+                var check = stat()
+                guard fstat(fd, &check) == 0, FileIdentity(check) == FileIdentity(info) else { throw Problem.changed }
+                for child in try CleanerFile.names(in: fd, limit: 150_000 - entries).sorted() {
+                    try visit(child, in: fd, depth: depth + 1, parentName: name)
+                }
+                guard fstat(fd, &check) == 0,
+                      check.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+                      check.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { throw Problem.changed }
+            default: throw Problem.unsafe
+            }
+            return info
+        }
+    }
+}

@@ -4,6 +4,18 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.29.0 — 2026-12-22
+
+- Added a live Mac Dashboard with CPU, memory, storage, disk and network activity, running apps and optional menu bar monitoring.
+- Added **Storage Explorer** with read-only folder breakdowns, project output, simulator sizes and a local view of what grew between scans.
+- Added **Mac Cleaner** with 13 categories, scan presets, progress updates and separate Suggested, Review, Protected and Selected totals. Filter by category, size, age or protection reason.
+- Cleaner keeps independently checked results from partial scans, remembers exclusions and offers separate large-file comparisons with side-by-side duplicate previews.
+- Check browser, Steam, package and Xcode caches, logs and app leftovers. Optional project scans recognise Next.js, Webpack, Vite, Rspack, Brotli, ArkType and TypeScript caches. Next.js development chunks have a separate opt-in and require individual review.
+- Look for installers, archives, partial downloads, screen captures, large files and duplicates in a chosen folder. Include direct subfolders, adjust age and size limits, narrow large files by type and choose which matching copy to keep.
+- Protected results explain how to quit and rescan or review one eligible locked folder. Upkeep checks files again before moving them to Trash.
+- Added **Uninstaller** with Finder review, app search, filters and size sorting. Optional files start unchecked. Review declared Homebrew removal actions before confirming separately.
+- History records cleanup progress and offers per-item recovery from Trash. Put Back checks the original location and never replaces an existing file. Homebrew removals require reinstallation.
+
 ## 0.28.0 — 2026-12-22
 
 - Open Settings › Sources › Browse Catalog to look up Mac apps before installing them. Search publisher releases, Homebrew apps and formulae, or browse regional Mac App Store charts.

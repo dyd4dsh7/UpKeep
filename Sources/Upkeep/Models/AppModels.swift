@@ -785,6 +785,10 @@ struct ScanWarning: Identifiable, Hashable, Codable, Sendable {
 }
 
 enum SidebarDestination: String, CaseIterable, Identifiable {
+    case dashboard = "Dashboard"
+    case storage = "Storage"
+    case cleaner = "Cleaner"
+    case uninstaller = "Uninstaller"
     case updates = "Updates"
     case allApps = "Applications"
     case adoptable = "Adoptable"
@@ -834,6 +838,10 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .dashboard: "gauge.with.dots.needle.50percent"
+        case .storage: "internaldrive"
+        case .cleaner: "sparkles"
+        case .uninstaller: "trash"
         case .updates: "arrow.down.circle"
         case .allApps: "square.grid.2x2"
         case .adoptable: "arrow.down.app"
@@ -860,6 +868,10 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
 
     var headerSystemImage: String {
         switch self {
+        case .dashboard: "gauge.with.dots.needle.50percent"
+        case .storage: "internaldrive.fill"
+        case .cleaner: "sparkles"
+        case .uninstaller: "trash"
         case .updates: "arrow.down.circle.fill"
         case .allApps: "square.grid.2x2.fill"
         case .adoptable: "arrow.down.app.fill"
@@ -1055,6 +1067,7 @@ struct MacOSUpdate: Identifiable, Hashable, Sendable {
 
 enum UpdateRecordKind: String, Codable, Sendable {
     case app = "App"
+    case cleanup = "Cleanup"
     case homebrew = "Homebrew"
     case macOS = "macOS"
     case developer = "Developer"
@@ -1063,6 +1076,7 @@ enum UpdateRecordKind: String, Codable, Sendable {
     var systemImage: String {
         switch self {
         case .app: "app"
+        case .cleanup: "sparkles"
         case .homebrew: "shippingbox"
         case .macOS: "apple.logo"
         case .developer: "chevron.left.forwardslash.chevron.right"
@@ -1077,10 +1091,22 @@ enum UpdateRecordAction: String, Codable, Sendable {
     case uninstall
 }
 
-/// Where an uninstalled item went in the Trash, so History can put it back.
-struct TrashedItem: Codable, Hashable, Sendable {
+/// A receipt starts before the first move. Fields added to the original
+/// two-path format are optional so existing History remains readable.
+struct TrashedItem: Codable, Hashable, Sendable, Identifiable {
+    enum Outcome: String, Codable, Sendable {
+        case pending, moved, kept, unavailable, finder, homebrew
+    }
+    var id: String { originalPath }
     let originalPath: String
-    let trashPath: String
+    var trashPath: String
+    var identity: FileIdentity?
+    var parent: FileIdentity?
+    var owner: String?
+    var cleanupSource: CleanupSource?
+    var fileLocation: FileScanLocation?
+    var outcome: Outcome?
+    var note: String?
 }
 
 struct UpdateRecord: Identifiable, Codable, Hashable, Sendable {
@@ -1099,20 +1125,21 @@ struct UpdateRecord: Identifiable, Codable, Hashable, Sendable {
     var action: UpdateRecordAction? = nil
     /// The removed item first, then any app data moved with it.
     var trashedItems: [TrashedItem]? = nil
+    /// Retained Library objects actually observed at uninstall. A later scan
+    /// must match the same object, not just a folder with the same spelling.
+    var retainedData: [String: FileIdentity]? = nil
 
     var isUninstall: Bool { action == .uninstall }
-
-    /// The uninstalled item is still in the Trash and nothing has taken its place.
-    var canPutBack: Bool {
-        guard isUninstall, let item = trashedItems?.first else { return false }
-        return FileManager.default.fileExists(atPath: item.trashPath)
-            && !FileManager.default.fileExists(atPath: item.originalPath)
-    }
-
-    /// The uninstalled item is back where it was, by Put Back or reinstalling.
-    var isBackInPlace: Bool {
-        guard isUninstall, let item = trashedItems?.first else { return false }
-        return FileManager.default.fileExists(atPath: item.originalPath)
+    var isCleanup: Bool { kind == .cleanup }
+    var usesTrashReceipt: Bool { trashedItems?.contains { $0.outcome != nil } == true }
+    var removalLabel: String? {
+        if isCleanup { return "Cleanup" }
+        guard isUninstall else { return nil }
+        switch trashedItems?.first?.outcome {
+        case .pending: return "Check removal"
+        case .kept, .unavailable: return "App kept"
+        default: return "Uninstalled"
+        }
     }
 
     var fromVersionLabel: String { versionLabel(fromVersion, build: fromBuildVersion) }

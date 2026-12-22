@@ -57,7 +57,7 @@ private enum BatchUpdateError: LocalizedError {
 @MainActor
 final class UpkeepStore: ObservableObject {
     let settings: AppSettings
-    private let dependencies: UpkeepDependencies
+    let dependencies: UpkeepDependencies
 
     // Shared update routines record errors for single-item alerts. A batch item
     // reads the same information into its result without publishing a second
@@ -102,6 +102,8 @@ final class UpkeepStore: ObservableObject {
         }
     }
     let cveScanState = CVEScanState()
+    let macMonitor = MacMonitor()
+    let storageExplorer = StorageExplorerState()
     let postQuantumState: PostQuantumState
     private var automaticCVETask: Task<Void, Never>?
     private var automaticCVEGeneration: UUID?
@@ -495,7 +497,7 @@ final class UpkeepStore: ObservableObject {
         case .adoptable: adoptionSnapshot.updateCount
         case .homebrewPackages: outdatedPackageCount
         case .macOSUpdates: macOSUpdates.count { !$0.isFullInstaller }
-        case .history, .cveChecker, .postQuantum, .duplicates: 0
+        case .dashboard, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum, .duplicates: 0
         case .developerPackages: outdatedDeveloperPackageCount
         case .localModels: outdatedLocalModelCount
         default: visibleUpdateSourceCounts()[destination]
@@ -2260,29 +2262,6 @@ final class UpkeepStore: ObservableObject {
         updateHistory = await dependencies.history.records()
     }
 
-    /// Moves an uninstalled item, and any data removed with it, back from the
-    /// Trash. Items whose original location is taken again are left alone.
-    func putBack(_ record: UpdateRecord) async {
-        guard record.canPutBack, let items = record.trashedItems else { return }
-        let operationID = OperationID.historyRestore(record.id)
-        guard !isWorking(operationID) else { return }
-        updateExecutionState.activeOperations.insert(operationID)
-        defer { updateExecutionState.activeOperations.remove(operationID) }
-        let succeeded = await execute(label: "Put back \(record.name)", activity: operationID, metadata: [
-            "Source": "History", "Items": "\(items.count)"
-        ]) {
-            let fileManager = FileManager.default
-            for item in items where fileManager.fileExists(atPath: item.trashPath)
-                && !fileManager.fileExists(atPath: item.originalPath) {
-                let original = URL(fileURLWithPath: item.originalPath)
-                try fileManager.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fileManager.moveItem(at: URL(fileURLWithPath: item.trashPath), to: original)
-            }
-        }
-        updateHistory = await dependencies.history.records()
-        if succeeded, record.kind == .app { await scan() }
-    }
-
     /// Clears a selection without letting the list jump to the next item.
     private func clearSelectionAfterUninstall(_ clear: (UpkeepStore) -> Void) {
         clear(self)
@@ -2305,9 +2284,9 @@ final class UpkeepStore: ObservableObject {
         return !ids.contains(selection)
     }
 
-    /// Only bundles macOS protects with System Integrity Protection, such as Safari, cannot be removed.
+    /// Limit uninstall to recognized application roots and exclude protected bundles such as Safari.
     func canUninstall(_ app: InstalledApp) -> Bool {
-        !AppUninstaller.isSystemProtected(app.url)
+        CleanerScan.allowsApp(app.url) && !AppUninstaller.isSystemProtected(app.url)
     }
 
     /// The Homebrew cask that owns this app, when both sides map to each other.
@@ -2318,72 +2297,11 @@ final class UpkeepStore: ObservableObject {
         return package
     }
 
-    /// Settings and caches the app keeps in ~/Library that an uninstall can
-    /// also move to the Trash.
-    func appData(for app: InstalledApp) -> [AppDataLocator.Item] {
-        app.isUpkeep ? [] : AppDataLocator.items(for: app, otherApps: apps, library: dependencies.appDataLibrary)
-    }
-
-    func uninstallApp(_ app: InstalledApp, removingData: Bool = false) async {
-        var targets = mutationTargets(for: app)
-        if let cask = uninstallingCask(for: app) {
-            targets.formUnion([.homebrew(cask.id), .packageEnvironment("homebrew")])
+    func finishUninstall(_ app: InstalledApp, cask: HomebrewPackage?) {
+        if let cask {
+            homebrewPackages.removeAll { $0.id == cask.id }
+            if selectedPackageID == cask.id { clearSelectionAfterUninstall { $0.selectedPackageID = nil } }
         }
-        await mutationCoordinator.withAccess(to: targets, otherwise: ()) {
-            await uninstallAppUnlocked(app, removingData: removingData)
-        }
-    }
-
-    private func uninstallAppUnlocked(_ app: InstalledApp, removingData: Bool) async {
-        guard canUninstall(app) else {
-            errorMessage = "\(app.name) cannot be uninstalled by Upkeep."
-            return
-        }
-        let operationID = OperationID.applicationUninstall(app.id)
-        guard !isWorking(operationID) else { return }
-        updateExecutionState.activeOperations.insert(operationID)
-        defer { updateExecutionState.activeOperations.remove(operationID) }
-
-        let cask = uninstallingCask(for: app)
-        // Found before the app goes, while it can still be told apart from others.
-        let data = removingData ? appData(for: app) : []
-        var trashedApp: URL?
-        let succeeded = await execute(label: app.name, activity: operationID, metadata: [
-            "Source": cask.map { "Homebrew cask \($0.token)" } ?? "Trash",
-            "App data": removingData ? "\(data.count) items" : "Kept",
-            "Version": app.installedVersion,
-            "Path": app.url.path,
-            "Action": "Uninstall"
-        ]) {
-            if !app.isUpkeep, self.dependencies.applicationLifecycle.runningApplications().contains(app) {
-                try await self.dependencies.applicationLifecycle.quit([app])
-            }
-            if let cask {
-                try await self.dependencies.homebrew.uninstall(cask)
-            } else {
-                trashedApp = try await self.dependencies.appUninstaller.moveToTrash(app.url)
-            }
-        }
-        guard succeeded else { return }
-        var trashed = trashedApp.map { [TrashedItem(originalPath: app.url.path, trashPath: $0.path)] } ?? []
-        if app.isUpkeep {
-            // Upkeep is now in the Trash; quit so it is not left running from there.
-            NSApplication.shared.terminate(nil)
-            return
-        }
-        if !data.isEmpty {
-            let result = await dependencies.appUninstaller.moveDataToTrash(data.map(\.url))
-            trashed += result.moved
-            let remaining = data.filter { result.failed.contains($0.url) }
-            if !remaining.isEmpty {
-                scanState.operationAlert = .appUninstalled(name: app.name, remaining: remaining)
-            }
-        }
-        await recordUninstall(name: app.name, version: app.installedVersion, build: app.buildVersion, kind: .app,
-            note: cask.map { "Uninstalled with Homebrew (brew uninstall --cask \($0.token))." }
-                ?? (trashedApp == nil ? "Moved to the Trash by Finder. Use Put Back in the Trash to restore it." : "Moved to the Trash."),
-            trashed: trashed)
-        if let cask { homebrewPackages.removeAll { $0.id == cask.id } }
         apps.removeAll { $0.id == app.id }
         updates.removeAll { $0.app.id == app.id }
         adoptableApps.removeAll { $0.app.id == app.id }
@@ -2522,6 +2440,12 @@ final class UpkeepStore: ObservableObject {
         }
     }
 
+    func canRemoveAsDuplicate(_ member: DuplicateMember) -> Bool {
+        guard canRemove(member) else { return false }
+        guard case let .app(app) = member else { return true }
+        return !app.isUpkeep && !isRunningForDisplay(app) && uninstallingCask(for: app) == nil
+    }
+
     func isWorking(on member: DuplicateMember) -> Bool {
         switch member {
         case let .app(app): isWorking(.applicationUninstall(app.id))
@@ -2542,9 +2466,20 @@ final class UpkeepStore: ObservableObject {
 
     /// Keeps one copy and removes the others that can be removed. Developer
     /// packages are checked again once, after the last removal.
-    func keepOnly(_ kept: DuplicateMember, in group: DuplicateGroup) async {
-        let others = group.members.filter { $0.id != kept.id && canRemove($0) }
+    func keepOnly(_ kept: DuplicateMember, in group: DuplicateGroup, reviewedIDs: Set<String>? = nil) async {
+        let others = group.members.filter {
+            $0.id != kept.id && (reviewedIDs?.contains($0.id) ?? true) && canRemoveAsDuplicate($0)
+        }
         for member in others {
+            if case let .app(app) = kept {
+                guard let current = await dependencies.applicationDiscovery.discover(at: app.url),
+                      current.id == app.id, current.installedVersion == app.installedVersion,
+                      current.buildVersion == app.buildVersion, current.installedAt == app.installedAt,
+                      (try? CleanerScan.appIdentity(at: app.url)) != nil else {
+                    errorMessage = "The app you chose to keep is missing or changed. Upkeep stopped removing copies."
+                    return
+                }
+            }
             await remove(member, rescan: false)
         }
         if others.contains(where: { if case .developer = $0 { return true } else { return false } }) {
@@ -2568,20 +2503,22 @@ final class UpkeepStore: ObservableObject {
     }
 
     private func uninstallHomebrewPackageUnlocked(_ package: HomebrewPackage) async {
+        // A cask may have become linked since opening the package dialog.
+        // Only a reviewed app removal can quit and uninstall a mapped app.
+        guard package.kind != .cask || homebrewPackageApp(for: package) == nil else {
+            errorMessage = "This cask is linked to an app. Review its uninstall again."
+            return
+        }
         let operationID = OperationID.homebrewPackage(package.id)
         guard !isWorking(operationID) else { return }
         updateExecutionState.activeOperations.insert(operationID)
         defer { updateExecutionState.activeOperations.remove(operationID) }
 
-        let app = package.kind == .cask ? homebrewPackageApp(for: package) : nil
         let succeeded = await execute(label: package.displayName, activity: operationID, metadata: [
             "Source": "Homebrew \(package.kind.rawValue.lowercased()) \(package.token)",
             "Version": package.installedVersion,
             "Action": "Uninstall"
         ]) {
-            if let app, self.dependencies.applicationLifecycle.runningApplications().contains(app) {
-                try await self.dependencies.applicationLifecycle.quit([app])
-            }
             try await self.dependencies.homebrew.uninstall(package)
         }
         guard succeeded else { return }
@@ -2589,12 +2526,6 @@ final class UpkeepStore: ObservableObject {
             note: "Uninstalled with Homebrew (brew uninstall\(package.kind == .cask ? " --cask" : "") \(package.token)).")
         homebrewPackages.removeAll { $0.id == package.id }
         if selectedPackageID == package.id { clearSelectionAfterUninstall { $0.selectedPackageID = nil } }
-        if let app {
-            apps.removeAll { $0.id == app.id }
-            updates.removeAll { $0.app.id == app.id }
-            adoptableApps.removeAll { $0.app.id == app.id }
-            if selectedApp?.id == app.id { clearSelectionAfterUninstall { $0.selectedApp = nil } }
-        }
     }
 
     func uninstallLocalModel(_ model: LocalLLMModel) async {

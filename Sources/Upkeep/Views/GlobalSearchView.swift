@@ -293,7 +293,7 @@ struct GlobalSearchView: View {
 
     private func historyRow(_ record: UpdateRecord) -> some View {
         let timestamp = record.date.formatted(date: .abbreviated, time: .shortened)
-        let action = record.isUninstall ? "Uninstalled" : record.kind.rawValue
+        let action = record.removalLabel ?? record.kind.rawValue
         let date = record.date.formatted(date: .abbreviated, time: .omitted)
         return StandardItemRow(isSelected: selection == .history(record.id)) {
             WorkspaceGlyph(systemImage: record.isUninstall ? "trash" : record.kind.systemImage, size: 34,

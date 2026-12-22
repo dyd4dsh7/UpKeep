@@ -3,6 +3,10 @@ import AppKit
 struct RunningApplications: Equatable {
     var identifiers: Set<String>
     var paths: Set<String>
+    var activeTools: Set<String> = []
+    var uncheckedTools: Set<String> = []
+    var buildPaths: Set<String> = []
+    var buildPathsIncomplete = false
 
     func contains(_ app: InstalledApp) -> Bool {
         matches(app, path: app.url.resolvingSymlinksInPath().standardizedFileURL.path)

@@ -145,6 +145,15 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.29.0", date: "22 December 2026", changes: [
+            "Mac Dashboard shows live CPU, memory, disk and network activity, running apps and a menu bar monitor you can turn on.",
+            "Storage Explorer measures folders, project output and simulator devices on demand. What grew? compares completed measurements from the last two scans.",
+            "Mac Cleaner has 13 scan categories. Review suggestions, filter protected items by reason and exclude apps, projects or folders from future scans.",
+            "Check browser, Steam, package and Xcode caches, logs and app leftovers. Project caches and Next.js development chunks are optional.",
+            "Look for old installers, archives, partial downloads, screen captures, large files and duplicates. Compare matching copies side by side and choose which one to keep.",
+            "Uninstaller opens from the sidebar or Finder. Optional app data starts unchecked. Homebrew reviews list known removal actions and warn about changes outside Trash.",
+            "History offers Put Back for individual items moved to Trash. Upkeep checks each original location and never replaces a file already there."
+        ]),
         UpkeepRelease(version: "0.28.0", date: "22 December 2026", changes: [
             "Open Settings › Sources › Browse Catalog to look up Mac apps before installing them. Search publisher releases, Homebrew apps and formulae, or browse regional Mac App Store charts.",
             "Added 1,600 publisher channels across browsers, developer tools, design apps, cloud storage and more. Upkeep checks the installed edition, release channel, processor and macOS version when the publisher provides them.",

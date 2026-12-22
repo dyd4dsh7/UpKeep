@@ -76,6 +76,11 @@ struct ContentView: View {
         .sheet(item: $migrationApp) { app in
             AppleSiliconMigrationView(app: app).environment(\.upkeepStoreReference, store)
         }
+        // The inspector closes when its app is removed. Keep the per-item
+        // result and recovery actions on the window for as long as needed.
+        .sheet(item: $store.navigation.pendingUninstall) { target in
+            AppRemovalReviewView(app: target.app, package: target.package).environment(\.upkeepStoreReference, store)
+        }
         .sheet(isPresented: $showingOperations) {
             OperationCentreView(execution: store.updateExecutionState).environment(\.upkeepStoreReference, store)
         }
@@ -119,12 +124,7 @@ struct ContentView: View {
         .alert(store.scanState.operationAlert?.title ?? "", isPresented: Binding(
             get: { store.scanState.operationAlert != nil },
             set: { if !$0 { store.scanState.operationAlert = nil } }
-        ), presenting: store.scanState.operationAlert) { alert in
-            if case let .appUninstalled(_, remaining) = alert {
-                Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting(remaining.map(\.url))
-                }
-            }
+        ), presenting: store.scanState.operationAlert) { _ in
             Button("OK", role: .cancel) {}
         } message: { alert in
             Text(alert.message)
@@ -139,13 +139,13 @@ struct ContentView: View {
     }
 
     private var basicSidebarDestinations: Set<SidebarDestination> {
-        [.updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .postQuantum, .history]
+        [.dashboard, .storage, .cleaner, .uninstaller, .updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .postQuantum, .history]
     }
 
     @ViewBuilder private var detail: some View {
         VStack(spacing: 0) {
             SelfUpdateBanner()
-            if ![.history, .cveChecker, .postQuantum].contains(store.selection) {
+            if ![.dashboard, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum].contains(store.selection) {
                 ScanStatusNotice(isMacOS: store.selection == .macOSUpdates)
             }
             ZStack {
@@ -167,6 +167,10 @@ struct ContentView: View {
 
     @ViewBuilder private var destinationDetail: some View {
         switch store.selection {
+        case .dashboard: MacDashboardView(monitor: store.macMonitor)
+        case .storage: StorageExplorerView(model: store.storageExplorer)
+        case .cleaner: CleanerView()
+        case .uninstaller: UninstallerView()
         case .updates: UpdatesView()
         case .adoptable: AdoptableView()
         case .homebrewPackages: HomebrewView()
@@ -200,7 +204,7 @@ struct ContentView: View {
                 case .homebrewPackages: return selectedHomebrewPackage != nil
                 case .developerPackages: return selectedDeveloperPackage != nil
                 case .localModels: return selectedLocalModel != nil
-                case .macOSUpdates, .history, .duplicates, .postQuantum: return false
+                case .dashboard, .storage, .cleaner, .uninstaller, .macOSUpdates, .history, .duplicates, .postQuantum: return false
                 default: return store.selectedApp != nil
                 }
             },

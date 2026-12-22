@@ -188,6 +188,20 @@ struct HomebrewClient: Sendable {
         try await execute(["uninstall", package.kind.commandFlag, package.brewName])
     }
 
+    /// A cask can run multiple removal steps before an authorization error.
+    /// Start in Terminal when needed and never replay a partially run uninstall.
+    func uninstallReviewedCask(_ review: CleanerCask) async throws {
+        let executable = URL(fileURLWithPath: "/usr/bin/env")
+        let arguments = review.command
+        try review.verifyReceipt()
+        try Task.checkCancellation()
+        if review.usesTerminal {
+            _ = try await runInTerminal(executable, arguments, subject: "Homebrew uninstall")
+        } else {
+            _ = try await run(executable, arguments)
+        }
+    }
+
     private func execute(_ arguments: [String]) async throws {
         guard let brew = Self.brewURL else { throw BrewError.notInstalled }
         do {
@@ -381,7 +395,7 @@ private func runWithRetry(_ executable: URL, _ arguments: [String]) async throws
 
 private func run(_ executable: URL, _ arguments: [String]) async throws -> Data {
     let startedAt = Date()
-    let command = "brew " + arguments.joined(separator: " ")
+    let command = ([executable.lastPathComponent] + arguments).joined(separator: " ")
     // Progress and warnings on stderr are not part of a successful JSON document.
     let expectsJSON = arguments.contains("--json") || arguments.contains("--json=v2")
     let result: CommandRunner.Result

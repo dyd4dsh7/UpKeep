@@ -7,7 +7,6 @@ struct AllAppsView: View {
     private var title: String { destination == .allApps ? "All Apps" : destination.rawValue }
     @UpkeepState private var projection = AllAppsProjection()
     @UpkeepState private var compactHeader = false
-    @UpkeepState private var appPendingUninstall: InstalledApp?
 
     var body: some View {
         let snapshot = displayedApps
@@ -100,7 +99,7 @@ struct AllAppsView: View {
                         Button("View Details") { store.selectedApp = app }
                         if store.canUninstall(app) {
                             Divider()
-                            Button("Uninstall…", role: .destructive) { appPendingUninstall = app }
+                            Button("Uninstall…", role: .destructive) { store.navigation.pendingUninstall = AppRemovalTarget(app: app) }
                                 .disabled(store.isWorking(.applicationUninstall(app.id)))
                         }
                     }
@@ -150,7 +149,6 @@ struct AllAppsView: View {
             compactHeader = $0
         }
         .toolbar { listToolbar }
-        .appUninstallConfirmation($appPendingUninstall)
     }
 
     private func summary(_ snapshot: AllAppsProjection.Snapshot) -> String {
@@ -487,7 +485,6 @@ struct AppDetailView: View {
                     }
         }
         .frame(minHeight: 0)
-        .appUninstallConfirmation($detailState.appPendingUninstall)
         .task(id: app.id) {
             detailState.githubRepositoryEntry = settings.githubRepository(for: app.bundleIdentifier)
                 ?? app.githubRepository
@@ -833,7 +830,7 @@ struct AppDetailView: View {
             }
         }
         if store.canUninstall(app) {
-            Button(role: .destructive) { detailState.appPendingUninstall = app } label: {
+            Button(role: .destructive) { store.navigation.pendingUninstall = AppRemovalTarget(app: app) } label: {
                 Label {
                     WorkingActionLabel(
                         isWorking: store.isWorking(.applicationUninstall(app.id)),
@@ -845,7 +842,7 @@ struct AppDetailView: View {
                 }
             }
             .disabled(store.isWorking(.applicationUninstall(app.id)))
-            .help(store.uninstallingCask(for: app).map { "Uninstall with Homebrew (\($0.token))" } ?? "Move \(app.name) to the Trash")
+            .help("Review uninstall options for \(app.name)")
         }
     }
 
@@ -898,7 +895,7 @@ struct AppDetailView: View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([app.url]) }
         if store.canUninstall(app) {
             Divider()
-            Button("Uninstall…", role: .destructive) { detailState.appPendingUninstall = app }
+            Button("Uninstall…", role: .destructive) { store.navigation.pendingUninstall = AppRemovalTarget(app: app) }
                 .disabled(store.isWorking(.applicationUninstall(app.id)))
         }
     }
@@ -1072,7 +1069,6 @@ private final class AppDetailState: ObservableObject {
     @Published var showsTechnicalDetails = false
     @Published var githubRepositoryEntry = ""
     @Published var isSavingGitHubRepository = false
-    @Published var appPendingUninstall: InstalledApp?
 }
 
 
@@ -1155,57 +1151,5 @@ final class AllAppsProjection {
         }
         duplicates = (generation, shared)
         return shared
-    }
-}
-
-private struct AppUninstallConfirmation: ViewModifier {
-    @UpkeepStoreReference private var store
-    @Binding var app: InstalledApp?
-
-    func body(content: Content) -> some View {
-        content.confirmationDialog(
-            app.map { "Uninstall \($0.name)?" } ?? "Uninstall App?",
-            isPresented: Binding(get: { app != nil }, set: { if !$0 { app = nil } }),
-            titleVisibility: .visible,
-            presenting: app
-        ) { app in
-            let isCask = store.uninstallingCask(for: app) != nil
-            if !store.appData(for: app).isEmpty {
-                Button(isCask ? "Uninstall and Remove Data" : "Move App and Data to Trash", role: .destructive) {
-                    Task { await store.uninstallApp(app, removingData: true) }
-                }
-                Button(isCask ? "Uninstall, Keep Data" : "Move App to Trash, Keep Data", role: .destructive) {
-                    Task { await store.uninstallApp(app) }
-                }
-            } else {
-                Button(isCask ? "Uninstall" : "Move to Trash", role: .destructive) {
-                    Task { await store.uninstallApp(app) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { app in
-            Text(message(for: app))
-        }
-    }
-
-    private func message(for app: InstalledApp) -> String {
-        if app.isUpkeep {
-            return "Upkeep will move itself to the Trash and quit. Settings and data in your Library folder are kept."
-        }
-        let quit = store.isRunning(app) ? "Upkeep will quit \(app.name) first. " : ""
-        let data = store.appData(for: app)
-        let dataText = data.isEmpty
-            ? "No settings or caches were found in your Library folder."
-            : "Its settings and caches in \(AppDataLocator.locationSummary(data)) can also be moved to the Trash, so you can still restore them."
-        if let cask = store.uninstallingCask(for: app) {
-            return quit + "Homebrew will uninstall the \(cask.token) cask and remove \(app.name). " + dataText
-        }
-        return quit + "\(app.name) will be moved to the Trash. " + dataText + " macOS may ask for an administrator password."
-    }
-}
-
-extension View {
-    func appUninstallConfirmation(_ app: Binding<InstalledApp?>) -> some View {
-        modifier(AppUninstallConfirmation(app: app))
     }
 }

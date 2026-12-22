@@ -259,6 +259,18 @@ struct SettingsView: View {
                 }
                     .disabled(!settings.showMenuBarItem)
                 SettingsOptionRow(
+                    title: "Menu bar monitor",
+                    detail: "Keep one reading live when the dashboard is closed. Choose Off to stop background monitoring.",
+                    systemImage: "waveform.path.ecg"
+                ) {
+                    Picker("Menu bar monitor", selection: $settings.menuBarMetric) {
+                        ForEach(MenuBarMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 126)
+                }
+                .disabled(!settings.showMenuBarItem)
+                SettingsOptionRow(
                     title: "Show update count on Dock icon",
                     systemImage: "dock.rectangle"
                 ) {

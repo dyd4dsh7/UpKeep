@@ -8,6 +8,7 @@ actor UpdateHistoryStore {
     private let historyURL: URL
     private let backupRoot: URL
     private let recoveryRoot: URL
+    private var receiptRoot: URL { root.appendingPathComponent("TrashReceipts", isDirectory: true) }
     private let maximumBackupsPerApp: Int
     private let maximumBackupsTotal: Int
     private let maximumBackupBytes: Int64
@@ -33,6 +34,7 @@ actor UpdateHistoryStore {
         for record in loadRecoveryRecords() where !pendingBackupPaths.contains(record.backupPath ?? "") {
             if seen.insert(record.id).inserted { merged.append(record) }
         }
+        for record in trashReceipts() where seen.insert(record.id).inserted { merged.append(record) }
         merged.sort { $0.date > $1.date }
         return merged
     }
@@ -164,6 +166,24 @@ actor UpdateHistoryStore {
     }
 
     func add(_ record: UpdateRecord) throws {
+        // The receipt is written before the first move, then replaced after
+        // each outcome. Separate it from backup retention and legacy history.
+        if record.usesTrashReceipt {
+            let data = try JSONEncoder().encode(record)
+            guard data.count <= CleanerFile.receiptLimit else { throw CleanerFile.Problem.large }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try CleanerFile.withDirectory(root) { fd, info in
+                guard info.st_uid == geteuid(),
+                      mkdirat(fd, receiptRoot.lastPathComponent, 0o700) == 0 || errno == EEXIST
+                else { throw CocoaError(.fileWriteNoPermission) }
+            }
+            try CleanerFile.withDirectory(receiptRoot) { _, info in
+                guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw CocoaError(.fileWriteNoPermission) }
+                let url = receiptRoot.appendingPathComponent(record.id.uuidString + ".json")
+                try data.write(to: url, options: .atomic)
+            }
+            return
+        }
         defer {
             if let path = record.backupPath { pendingBackupPaths.remove(path) }
         }
@@ -266,6 +286,23 @@ actor UpdateHistoryStore {
 
     private func recoveryURL(for record: UpdateRecord) -> URL {
         recoveryRoot.appendingPathComponent("\(record.id.uuidString).json")
+    }
+
+    private func trashReceipts() -> [UpdateRecord] {
+        guard let names = try? CleanerFile.withDirectory(receiptRoot, listing: true, { fd, info in
+            guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw CocoaError(.fileReadNoPermission) }
+            return try CleanerFile.names(in: fd)
+        }) else { return [] }
+        return names.compactMap { name in
+            let url = receiptRoot.appendingPathComponent(name, isDirectory: false)
+            guard url.pathExtension == "json", let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+                  let data = try? CleanerFile.readReceipt(url),
+                  let record = try? JSONDecoder().decode(UpdateRecord.self, from: data),
+                  record.id == id, record.usesTrashReceipt, record.backupPath == nil,
+                  record.isCleanup || (record.isUninstall && record.kind == .app)
+            else { return nil }
+            return record
+        }
     }
 
     private func loadRecoveryRecords() -> [UpdateRecord] {

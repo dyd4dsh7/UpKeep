@@ -6,6 +6,7 @@ import Foundation
 ///
 ///     upkeep://updates            upkeep://check
 ///     upkeep://applications       upkeep://review
+///     upkeep://dashboard          upkeep://storage         upkeep://cleaner         upkeep://uninstaller
 ///     upkeep://homebrew           upkeep://search?q=firefox
 ///     upkeep://developer, models, macos, history, duplicates, cve, post-quantum, adoptable
 enum UpkeepLink: Equatable {
@@ -17,6 +18,10 @@ enum UpkeepLink: Equatable {
     static let scheme = "upkeep"
 
     static let destinations: [String: SidebarDestination] = [
+        "dashboard": .dashboard,
+        "storage": .storage,
+        "cleaner": .cleaner,
+        "uninstaller": .uninstaller,
         "updates": .updates,
         "applications": .allApps, "apps": .allApps,
         "adoptable": .adoptable,

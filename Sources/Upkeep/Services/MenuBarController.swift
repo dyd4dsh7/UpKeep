@@ -35,6 +35,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         settings.objectWillChange
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &observers)
+        store.macMonitor.$menuText
+            .sink { [weak self] text in self?.updateTitle(metric: text) }
+            .store(in: &observers)
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshDock(force: true) }
@@ -57,6 +60,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func refresh() {
         guard let store else { return }
         let settings = store.settings
+        store.macMonitor.setMenuMetric(settings.showMenuBarItem ? settings.menuBarMetric : .off)
         refreshDock(force: false)
         let presentation = Presentation(
             updateCount: store.totalUpdateCount,
@@ -96,10 +100,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         icon?.isTemplate = true
         button.image = icon
         button.imagePosition = .imageLeading
-        button.title = Self.buttonTitle(count: presentation.updateCount, showCount: presentation.showCount)
-        button.toolTip = health.tooltip
-        button.setAccessibilityLabel(health.tooltip)
+        updateTitle(metric: store?.macMonitor.menuText ?? "")
         item.length = NSStatusItem.variableLength
+    }
+
+    private func updateTitle(metric: String) {
+        guard let button = statusItem?.button, let presentation = appliedPresentation else { return }
+        let count = Self.buttonTitle(count: presentation.updateCount, showCount: presentation.showCount)
+        button.title = metric.isEmpty ? count : "\(count)  \(metric)"
+        let health = MenuBarHealth(count: presentation.updateCount, state: presentation.state,
+                                   lastChecked: presentation.lastChecked)
+        let description = metric.isEmpty ? health.tooltip : "\(health.tooltip) · \(metric)"
+        button.toolTip = description
+        button.setAccessibilityLabel(description)
     }
 
     /// Icon only at zero, so the item never reads " 0".
@@ -167,6 +180,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Open Upkeep", action: #selector(openUpkeep), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Show Dashboard", action: #selector(showDashboard), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Show Storage Explorer", action: #selector(showStorage), keyEquivalent: ""))
         let checking = store.updateCheckState == .checking
         let check = NSMenuItem(title: checking ? "Checking for Updates…" : "Check for Updates",
                                action: #selector(checkForUpdates), keyEquivalent: "")
@@ -180,6 +195,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openUpkeep() { store?.openMainWindow() }
+
+    @objc private func showDashboard() { store?.open(.show(.dashboard)) }
+
+    @objc private func showStorage() { store?.open(.show(.storage)) }
 
     @objc private func showUpdates() { store?.showUpdates() }
 

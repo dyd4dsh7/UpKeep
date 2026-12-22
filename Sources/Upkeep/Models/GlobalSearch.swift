@@ -8,7 +8,7 @@ enum SearchScope: String, CaseIterable, Identifiable {
     case developer = "Developer Packages"
     case models = "AI Models"
     case macOS = "macOS"
-    case history = "Update History"
+    case history = "History"
 
     var id: Self { self }
 }
@@ -26,11 +26,12 @@ enum SearchResultSelection: Hashable {
 enum InventoryReveal: Equatable {
     case macOS(String)
     case history(UUID)
+    case removalHistory
 
     var destination: SidebarDestination {
         switch self {
         case .macOS: .macOSUpdates
-        case .history: .history
+        case .history, .removalHistory: .history
         }
     }
 }
@@ -216,7 +217,8 @@ struct GlobalSearch: Sendable {
             }, by: { before($0.title, $1.title) }),
             history: filtered(inventory.history, matching: { record, _ in
                 matches(record.name) || matches(record.kind.rawValue) || matches(record.fromVersion)
-                    || matches(record.toVersion) || matches(record.recoveryNote)
+                    || matches(record.toVersion) || matches(record.recoveryNote) || matches(record.removalLabel)
+                    || record.trashedItems?.contains { matches($0.owner) || matches($0.originalPath) } == true
             }, by: { $0.date > $1.date })
         )
     }

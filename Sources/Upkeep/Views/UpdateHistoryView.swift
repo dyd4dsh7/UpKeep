@@ -7,13 +7,14 @@ private struct HistoryDay: Identifiable {
     var id: Date { day }
 }
 
-private enum HistoryFilter: Equatable {
-    case all, recoverable, kind(UpdateRecordKind)
+private enum HistoryFilter: Hashable {
+    case all, recoverable, removals, kind(UpdateRecordKind)
 
     var title: String {
         switch self {
-        case .all: "All update types"
+        case .all: "All activity"
         case .recoverable: "Can restore"
+        case .removals: "Cleanups and uninstalls"
         case .kind(let kind): kind.rawValue
         }
     }
@@ -33,12 +34,13 @@ private struct HistoryAvailability: Equatable, Sendable {
         var count = 0
         for record in records {
             guard !Task.isCancelled else { return nil }
-            if record.isUninstall {
-                if record.isBackInPlace {
-                    actions[record.id] = .backInPlace
-                } else if record.canPutBack {
+            if record.isUninstall || record.isCleanup {
+                let entries = TrashRecovery.inspect(record)
+                if entries.contains(where: \.canRestore) {
                     actions[record.id] = .putBack
                     count += 1
+                } else if !entries.isEmpty && entries.allSatisfy({ $0.status == .restored }) {
+                    actions[record.id] = .backInPlace
                 }
             } else if record.canRevertDirectly {
                 actions[record.id] = .restore
@@ -68,6 +70,7 @@ private struct HistorySnapshot {
     init(records: [UpdateRecord], key: Key, availability: HistoryAvailability?) {
         let filtered: [UpdateRecord] = switch key.filter {
         case .all: records
+        case .removals: records.filter { $0.isCleanup || $0.isUninstall }
         case .kind(let kind): records.filter { $0.kind == kind }
         case .recoverable: records.filter { availability?.canRecover($0.id) == true }
         }
@@ -91,12 +94,15 @@ private struct HistorySnapshot {
 struct UpdateHistoryView: View {
     @UpkeepStoreReference private var store
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var listFocused: Bool
     @UpkeepState private var filter = HistoryFilter.all
     @UpkeepState private var availability: HistoryAvailability?
     @UpkeepState private var refreshID: UInt64 = 0
     @UpkeepState private var availabilityRevision: UInt64 = 0
     @UpkeepState private var selectedRecordID: UUID?
     @UpkeepState private var showingStorage = false
+    @UpkeepState private var reviewing: UpdateRecord?
 
     @UpkeepState private var projection = ProjectionCache<HistorySnapshot, HistorySnapshot.Key>()
 
@@ -119,7 +125,7 @@ struct UpdateHistoryView: View {
                     .upkeepStateTransition()
             } else {
                 historyList(snapshot)
-                    .upkeepStateTransition()
+                    .id(filter)
             }
         }
         .task(id: generation &+ refreshID) {
@@ -134,12 +140,17 @@ struct UpdateHistoryView: View {
         .onChange(of: showingStorage) { _, showing in
             if !showing { refreshID &+= 1 }
         }
+        .onChange(of: store.navigation.inventoryReveal, initial: true) { _, reveal in
+            if reveal == .removalHistory {
+                filter = .removals
+                store.navigation.inventoryReveal = nil
+            }
+        }
         .onChange(of: revealedRecordID) { _, id in
             if let id, !snapshot.ids.contains(id) { filter = .all }
         }
-        .upkeepAnimated(for: snapshot.ids)
         .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSummary(title: "Update History",
+            WorkspaceSummary(title: "History",
                 detail: "\(WorkspaceSummary.count(snapshot.ids.count, "record", "records")) · \(filter.title)",
                 systemImage: "clock.arrow.circlepath") {
                 if filter != .all {
@@ -160,6 +171,7 @@ struct UpdateHistoryView: View {
                 Menu {
                     filterButton(.all)
                     filterButton(.recoverable)
+                    filterButton(.removals)
                     Divider()
                     ForEach(snapshot.availableKinds, id: \.self) { kind in
                         filterButton(.kind(kind))
@@ -173,6 +185,9 @@ struct UpdateHistoryView: View {
         }
         .sheet(isPresented: $showingStorage) {
             RecoveryStorageSheet()
+        }
+        .sheet(item: $reviewing, onDismiss: { refreshID &+= 1 }) { record in
+            TrashRecoverySheet(record: record)
         }
         .confirmationDialog(
             "Restore \(store.pendingRevert?.name ?? "this app")?",
@@ -199,14 +214,16 @@ struct UpdateHistoryView: View {
         switch filter {
         case .all: "No history yet"
         case .recoverable: "Nothing to restore"
+        case .removals: "No cleanups or uninstalls yet"
         case .kind: "No matching history"
         }
     }
 
     private var emptyDescription: String {
         switch filter {
-        case .all: "Updates and uninstalls made with Upkeep appear here, with a way to restore them where possible."
+        case .all: "Updates, cleanups and uninstalls appear here, with recovery options where available."
         case .recoverable: "No available app backups or items that can be put back from the Trash."
+        case .removals: "Items moved by Cleaner and uninstall actions will appear here."
         case .kind: "Choose another type to see its history."
         }
     }
@@ -224,18 +241,56 @@ struct UpdateHistoryView: View {
 
     private func historyList(_ snapshot: HistorySnapshot) -> some View {
         ScrollViewReader { proxy in
-            List(selection: $selectedRecordID) {
-                ForEach(snapshot.days) { group in
-                    Section(dayTitle(group.day)) {
+            // AppKit's self-sizing outline can re-enter row measurement as
+            // sections change. Like Updates, use explicit row selection and
+            // scrolling. Keep long histories lazy and allow wrapped versions.
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(snapshot.days) { group in
+                        Text(dayTitle(group.day))
+                            .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.top, 16).padding(.bottom, 8).padding(.horizontal, 10)
+                            .accessibilityAddTraits(.isHeader)
                         ForEach(group.records) { record in
                             historyRow(record)
-                                .tag(record.id)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background {
+                                    if selectedRecordID == record.id {
+                                        RoundedRectangle(cornerRadius: 8).fill(.tint.opacity(0.15))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    selectedRecordID = record.id
+                                    listFocused = true
+                                }
+                                .accessibilityElement(children: .contain)
+                                .accessibilityAddTraits(selectedRecordID == record.id ? [.isSelected] : [])
                                 .id(record.id)
+                            Divider().padding(.leading, 54)
                         }
                     }
                 }
+                .padding(.horizontal, 14).padding(.bottom, 20)
             }
-            .upkeepContentList()
+            .background(UpkeepPalette.surface(in: scheme))
+            .focusable().focused($listFocused).focusEffectDisabled()
+            .onMoveCommand { direction in
+                guard !snapshot.ids.isEmpty, direction == .up || direction == .down else { return }
+                let current = selectedRecordID.flatMap { snapshot.ids.firstIndex(of: $0) }
+                let next = direction == .up ? max(0, (current ?? snapshot.ids.count) - 1)
+                    : min(snapshot.ids.count - 1, (current ?? -1) + 1)
+                let id = snapshot.ids[next]
+                selectedRecordID = id
+                proxy.scrollTo(id)
+            }
+            .onKeyPress(.return) {
+                guard let id = selectedRecordID, snapshot.ids.contains(id),
+                      let record = store.updateHistory.first(where: { $0.id == id }),
+                      record.trashedItems != nil else { return .ignored }
+                reviewing = record
+                return .handled
+            }
             .onChange(of: revealedRecordID.flatMap { snapshot.ids.contains($0) ? $0 : nil }, initial: true) { _, id in
                 guard let id else { return }
                 selectedRecordID = id
@@ -252,7 +307,7 @@ struct UpdateHistoryView: View {
         } content: {
             ItemIdentityView(
                 title: record.name,
-                detail: [record.kind.rawValue, record.isUninstall ? "Uninstalled" : nil,
+                detail: [record.kind.rawValue, record.isUninstall ? record.removalLabel : nil,
                          record.date.formatted(date: .omitted, time: .shortened)]
                     .compactMap { $0 }.joined(separator: " · ")
             )
@@ -267,7 +322,7 @@ struct UpdateHistoryView: View {
     private func recoveryControl(for record: UpdateRecord) -> some View {
         if currentAvailability == nil, record.backupPath != nil || record.trashedItems != nil {
             Text("Checking…").font(.caption).foregroundStyle(.secondary)
-        } else if record.isUninstall {
+        } else if record.isUninstall || record.isCleanup {
             uninstallControl(for: record)
         } else if currentAvailability?.actions[record.id] == .restore {
             Button { store.pendingRevert = record } label: {
@@ -291,21 +346,14 @@ struct UpdateHistoryView: View {
 
     @ViewBuilder
     private func uninstallControl(for record: UpdateRecord) -> some View {
-        if currentAvailability?.actions[record.id] == .putBack {
-            Button { Task { await store.putBack(record) } } label: {
-                WorkingActionLabel(
-                    isWorking: store.isWorking(.historyRestore(record.id)),
-                    idleTitle: "Put Back",
-                    workingTitle: "Putting Back…"
-                )
+        if record.trashedItems != nil {
+            let action = currentAvailability?.actions[record.id]
+            Button(action == .putBack ? "Put Back…" : action == .backInPlace ? "Restored…" : "Details…") {
+                reviewing = record
             }
             .listRowPrimaryAction()
             .disabled(store.isWorking(.historyRestore(record.id)))
-            .help("Move \(record.name) back from the Trash to where it was")
-        } else if currentAvailability?.actions[record.id] == .backInPlace {
-            ItemStatusView(title: "Back in place", systemImage: "checkmark.circle")
-        } else if record.trashedItems != nil {
-            ItemStatusView(title: "Not in Trash", systemImage: "trash.slash")
+            .help("Check each item and choose what to put back from Trash")
         } else {
             ItemStatusView(title: "Uninstalled", systemImage: "trash")
         }
@@ -323,11 +371,16 @@ struct HistoryVersion: View {
     let record: UpdateRecord
 
     var body: some View {
-        if record.isUninstall {
+        if record.isCleanup {
+            let count = record.trashedItems?.filter { $0.outcome == .moved || $0.outcome == .finder }.count ?? 0
+            Text("\(count) moved").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+        } else if record.isUninstall {
             Text(record.fromVersionLabel)
                 .font(.callout.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .frame(maxWidth: 240, alignment: .trailing)
+                .help(record.fromVersionLabel)
         } else {
             VersionTransitionView(current: record.fromVersionLabel, latest: record.toVersionLabel)
         }

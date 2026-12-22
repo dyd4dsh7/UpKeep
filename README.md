@@ -39,8 +39,9 @@
 - **Tidy up as well as update.** Uninstall apps, Homebrew packages, developer
   packages, and AI models, optionally with an app's leftover data, and find tools
   and runtimes installed more than once.
-- **Safe by default.** App updates are backed up first, and uninstalled apps go
-  to the Trash; History can restore both. Batch review only preselects stable
+- **Safe by default.** Upkeep backs up supported app updates. Cleaner and
+  Uninstaller leave optional data unchecked. History shows what can still
+  be put back from Trash. Batch review only preselects stable
   updates Upkeep can finish itself, and automatic updates are off until you turn
   them on.
 - **Security checks built in.** The CVE Checker flags known advisories for
@@ -227,6 +228,168 @@ doesn't scan installed software or install updates.
 
 ## Features
 
+### Mac Dashboard
+
+Open **Dashboard** in the sidebar, choose **Show Dashboard** from the Upkeep
+menu bar item, or press **⇧⌘D**. This works without checking for updates.
+
+- See CPU use by logical processor, RAM and memory pressure, Wi-Fi and Ethernet
+  transfer rates, disk activity, startup disk capacity, power and thermal state.
+  Click **Cores** or the memory pressure reading for details and a shortcut
+  to the apps using the most CPU or memory.
+- Hover over a chart to read a sample or click to compare all four charts
+  at that time. Use **←** or **→** to step through samples and **Esc** to
+  return to the latest readings. Choose one or five minutes of history,
+  pause the dashboard, or use the sliders menu to refresh every 1, 2 or 5 seconds.
+  Gaps mark pauses or missing readings. A dash means a reading is unavailable
+  or still needs a second sample.
+- Expand **Running apps** to rank up to five main app processes by CPU or
+  resident memory. Helpers are excluded. Here 100% means one logical processor,
+  while the CPU chart above covers the whole Mac. **Activity Monitor** opens
+  Apple’s full process list.
+- Choose **Settings › General › Menu bar monitor** to keep a single metric
+  visible alongside the update count. The default is **Off**. When the dashboard
+  pauses or closes, only a pinned metric continues refreshing, every five seconds.
+
+Network rates include local traffic on Wi-Fi and Ethernet interfaces. Disk rates
+cover all reporting block devices. The storage bar shows the startup volume.
+RAM use is an estimate based on physical memory minus free and cached pages.
+macOS reports memory pressure independently. The dashboard never clears memory,
+changes fan speeds, stops processes or removes files.
+
+### Storage Explorer
+
+Open **Storage** in the sidebar or choose **Explore** on the Dashboard.
+**Scan Storage** measures common locations including Applications, caches,
+logs, Xcode data, simulator devices, package stores and Upkeep backups.
+Choose a row to see its largest entries. Upkeep reuses a completed breakdown
+from the scan when available. **Refresh Folder** measures it again. Use the
+folder button to reveal a location in Finder. **Stop** cancels the current
+scan and keeps the last result.
+
+- **Choose Folder** can explore a local folder in your home directory.
+  **Measure Project Output** looks for installed dependencies, Next.js
+  development output and caches in a JavaScript project or its direct children.
+- **Explore Temporary Folder** accepts a name, path or folder dropped from
+  Finder. It measures one private folder you own directly inside `/private/tmp`.
+  This is useful for checking large build folders.
+  They can contain running apps and are always outside Cleaner.
+- In Applications, choose **Review** beside an app to open Uninstaller. Its
+  identity is checked again and optional app data starts unselected.
+- **What grew?** compares fully measured categories from the last two storage
+  scans. Pause recording or clear up to 12 saved summaries here. The dashboard
+  shows available space across recent scans. Custom folders stay out of history.
+- **Manage storage** explains how to handle device backups, iCloud downloads,
+  duplicate photos, simulator devices, shared runtimes and Upkeep backups.
+  A shut-down simulator can still contain work.
+
+The estimates use allocated disk blocks. Files can share blocks and a **+**
+marks a partial measurement. Explorer offers no delete action. A shortcut into
+Cleaner opens scan options for a fresh review.
+
+### Mac Cleaner
+
+Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
+
+1. Choose the locations to check or use **Scan Presets** to set up a scan.
+   Review the settings, then choose **Scan My Mac**. A scan never moves files.
+2. Open **Suggested**, **Review**, **Protected** or **Selected**. Filter by category,
+   minimum size and time since the last change. Sort by size, last change
+   or name. Expand a group to inspect individual paths. Use the folder
+   button to check them in Finder.
+3. **Select** in **Suggested** shows the count and size of visible standard
+   caches and logs. In **Review**, choose personal files, project and game
+   caches, workflow logs, leftovers and unlocked folders individually.
+   The selected total includes items hidden by a filter.
+4. Choose **Review Selection** to see every path. **Move to Trash** is a
+   separate confirmation. Sizes estimate allocated bytes, which can include
+   shared disk blocks. Space remains in use while files are in Trash.
+
+The six standard categories cover app and web caches, game caches, logs and
+reports, package caches, Xcode caches and leftovers. You can turn each off.
+
+- **App & web caches** checks bundle IDs and verifies the publisher for
+  specific profile folders, including Chrome, Brave, Firefox, Edge, Claude,
+  T3 Code and Docker Desktop. It skips bookmarks, passwords, browsing history and
+  Docker images. **Game caches** checks Steam artwork and web caches. It
+  skips games and saves.
+- **Logs & reports** includes app logs. Diagnostic reports and npm debug logs
+  must be at least seven days old, and cached GitHub Actions logs must be at
+  least 30 days old. Keep any copies you need. Online logs may expire.
+- **Package caches** includes npm, pnpm registry metadata, Bun’s transpiler
+  cache, pip, Yarn, SwiftPM, Homebrew’s catalog and completed Homebrew
+  downloads at least 120 days old. **Xcode caches** covers compiler caches,
+  build intermediates and indexes. Upkeep skips archives and installed tools.
+
+**Scan Presets** can focus on app caches and logs, developer caches, old
+downloads, large videos in Downloads or screen captures on the Desktop.
+Presets replace the scan settings. They never start a scan or select files.
+
+The other seven categories are off by default.
+
+- **Project caches** checks the chosen folder or its direct children for
+  a local package.json and known Next.js, Webpack, Vite, Rspack, Brotli,
+  ArkType and TypeScript build caches. Upkeep skips source files and installed
+  packages. It protects unfamiliar cache contents, active projects and caches
+  changed in the last hour. **Include Next.js development chunks** adds
+  recognised Turbopack scripts, styles and source maps in the server and
+  browser chunk folders under `.next/dev`. This is off by default. Stop the
+  server first. A development lock keeps these folders protected. Choose
+  each folder individually and expect a rebuild on the next run.
+- **Installers** finds DMG, PKG and XIP files. **Archives** finds ZIP, 7z,
+  RAR, tar and other supported compressed files.
+- **Partial downloads** finds .part and .crdownload files with a supported
+  original extension. They must be unchanged for at least 30 days. Moving a
+  partial file can prevent a download from resuming.
+- **Screen captures** recognises dated English macOS screenshot and screen
+  recording names. The Desktop preset looks for captures unchanged for 30
+  days. If your Desktop syncs to the cloud, choose another local folder.
+- **Large files** starts at 100 MB. Narrow it to videos, audio, images,
+  documents or archives and ISO files.
+- **Duplicate files** starts at 1 MB. Upkeep compares equal-size files locally
+  with SHA-256, up to 8 GB automatically. **Review** lists larger groups
+  separately. Choose **Compare** to check a whole group or cancel to leave
+  it protected. Upkeep reserves the oldest matching copy across all categories.
+  **Compare Copies** shows the two local previews. **Keep This File Instead**
+  changes the reserved copy for this scan and clears selections for that set.
+  Both files are checked again before any move. Dates and tags can differ.
+
+The six personal file categories start in Downloads. **Choose Folder** lets
+you check another local folder in your home directory. **Include one level
+of subfolders** covers up to 100 direct subfolders with a total limit of
+10,000 entries. Upkeep skips projects, packages, links, known backup folders
+and cloud locations. When it recognises projects, **Review Project Caches**
+opens a separate scan setup.
+
+A partial scan keeps independently checked results and explains what was
+skipped. Unverified groups of possible duplicates stay out of other categories.
+Choose a smaller folder or review Files & Folders access in System Settings.
+
+Use the **…** menu beside a file to exclude that location, its app or its
+project where available. **Exclusions** also lets you choose a folder.
+Choose **Include Again** and rescan to see the location again. Cleaner
+exclusions don’t change Storage Explorer, update checks or Uninstaller.
+
+Set the minimum time since the last change to 24 hours or 7, 14, 30 or 90
+days. The default is seven days. Large files and duplicates have independent
+size limits from 1 MB to 1 GB. Results explain which limits excluded files.
+Each match counts once, even if it fits several categories.
+
+**Protected** filters by activity, recent changes, ownership, access and incomplete
+checks. An incomplete tool check keeps the affected caches locked.
+**Quit & Rescan** asks one app to quit
+normally. Save your work first. Quit Steam, Docker Desktop and T3 Code
+yourself after finishing games, container work or active sessions.
+**Review Anyway** is available for a recently
+changed developer cache when no use is detected, or an unverified cache or
+log folder with a bundle-style name and no known owner. **Unlock & Select**
+applies to that folder for this scan and requires another acknowledgement at
+confirmation. Deselecting or rescanning locks it again. Other app data needs
+a matching Upkeep uninstall record and file identity. Files that change after
+review, shared copies, active apps and helpers, links and inaccessible folders
+stay protected. Cleaner skips system locations, shared containers and Upkeep
+backups. It never runs automatically or empties Trash.
+
 ### Update review
 
 Skip one release without hiding later ones, or ignore an update until you restore
@@ -315,11 +478,34 @@ keeps up to 3 backups per app and 20 overall, with a 5 GiB storage target.
 Copies needed for pending or interrupted updates can take storage above that
 target. If a backup cannot be measured, Upkeep keeps it.
 
-History also records uninstalls. Anything Upkeep moved to the Trash has a **Put
-Back** button that returns it, and any app data removed with it, to where it was.
-Homebrew and package-manager uninstalls show the command that was run.
+Choose **History** in Cleaner or Uninstaller to see **Cleanups and uninstalls**. **Put Back** or
+**Details** checks each original location and the corresponding Trash item.
+Select only the items you want back. A reinstalled app or a file already
+restored won’t block the others. Existing files are never overwritten.
+If Upkeep can’t verify an item or its original folder, check Finder’s Trash.
+Package-manager removals require reinstalling the package.
 
 ### Uninstall
+
+Open **Uninstaller** in the sidebar or choose **Show Uninstaller** from the
+View menu. Find an app by name, path or bundle ID, filter running, App Store or
+protected apps, or sort by installation date. **Largest first** shows sizes
+as it measures apps, then sorts the list when it finishes. Choose **Stop**
+to pause and **Largest first** to resume while the list is open. Choose
+**Review** to see the app and optional files before confirming. No Cleaner
+scan or update check is required.
+
+You can also drop a single installed app onto **Uninstaller** or use Finder’s
+**Services › Review Uninstall in Upkeep**. Either route opens the same review.
+If Upkeep finds a signed removal tool from the same publisher, you can reveal
+it in Finder. Upkeep never runs it for you.
+
+For a Homebrew app, review declared deletions, services and other actions from
+the installed receipt. Uninstaller disables automatic removal of unused
+dependencies for this command. If the review says Terminal will open, expect
+a possible administrator prompt. Upkeep never retries that command on its own.
+Some scripts can have additional effects. Homebrew changes cannot be undone
+with **Put Back**. If the receipt changes, reopen the review before proceeding.
 
 Apps, Homebrew formulae and casks, developer packages, and local AI models can be
 uninstalled from their details panel, options menu, or context menu:
@@ -328,11 +514,14 @@ uninstalled from their details panel, options menu, or context menu:
   Homebrew cask use `brew uninstall --cask`. Administrator-owned apps, such as App
   Store apps, are moved by Finder, which asks for your password. Apps macOS
   protects, such as Safari, can't be removed.
-- **App data:** the confirmation can also move the app's settings and caches in
-  `~/Library` to the Trash. Folders are found by the app's bundle identifier, or
-  by its exact name when no other app shares it; Apple apps and apps with more
-  than one copy installed are left alone, and the dialog lists which folders it
-  found.
+- **App data** stays unchecked by default. Review each optional cache, log,
+  preference, saved state, web store or Application Support item separately.
+  Settings, sessions and local work can be lost. Sensitive items require an
+  extra acknowledgement. Name-only matches are for Finder review. Upkeep
+  rechecks the app and selected files before moving them and keeps anything
+  it can’t verify. For a Homebrew cask, the review shows the exact command
+  and requires a separate acknowledgement. Upkeep never adds `--zap`. The
+  cask’s own uninstall scripts may remove files outside Trash.
 - **Packages and models** use their own tool (`brew uninstall`, `npm uninstall
   -g`, `ollama rm`, and so on), or move a self-contained install such as Bun or
   Deno to the Trash. Remove any lines a tool added to your shell profile yourself.
@@ -347,9 +536,10 @@ with several versions installed.
 - The copy in use is marked: for tools, the one that runs first on the `PATH`
   your Terminal uses (including folders nvm and similar tools add); for apps, the
   copy macOS opens by default.
-- **Keep** keeps one copy and removes the others with the normal uninstall steps,
-  so every removal is recorded in History. The copy in use, or else the newest, is
-  the recommended one. Runtime versions are removed one at a time instead.
+- **Keep** rechecks the app you want to keep before moving each reviewed copy
+  to Trash. It skips open apps and Homebrew casks and leaves app data alone.
+  Review an individual copy to see all its uninstall options. Each removal
+  appears in History. Runtime versions are removed one at a time.
 - With nvm, each Node.js version has its own global packages, so a copy only runs
   while its version is active. For JavaScript tools that Homebrew also packages,
   such as pnpm, **Use Homebrew Instead** installs the tool once for every Node.js
@@ -612,6 +802,10 @@ Shortcuts' **Open URL** action. Links never install or remove anything.
 | Link | Opens |
 | --- | --- |
 | `upkeep://updates` | Updates (also `upkeep://`) |
+| `upkeep://dashboard` | Mac Dashboard |
+| `upkeep://storage` | Storage Explorer, without starting a scan |
+| `upkeep://cleaner` | Mac Cleaner, without starting a scan or moving files |
+| `upkeep://uninstaller` | Uninstaller, without starting a removal |
 | `upkeep://applications`, `homebrew`, `developer`, `models`, `macos`, `history`, `duplicates`, `cve`, `post-quantum`, `adoptable` | That section |
 | `upkeep://search?q=firefox` | Search results |
 | `upkeep://review` | Update review |

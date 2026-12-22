@@ -100,6 +100,7 @@ protocol HomebrewManaging: Sendable {
     func adopt(_ item: AdoptableApp) async throws
     func installOrReplace(_ item: AdoptableApp) async throws
     func upgradeCask(token: String) async throws
+    func uninstallReviewedCask(_ review: CleanerCask) async throws
     func uninstall(_ package: HomebrewPackage) async throws
     /// Runs `brew pin` or `brew unpin` for a formula.
     func setPinned(_ package: HomebrewPackage, _ pinned: Bool) async throws
@@ -110,6 +111,7 @@ protocol HomebrewManaging: Sendable {
 
 extension HomebrewManaging {
     func services() async throws -> [HomebrewService] { throw ScopedScanError.unavailable }
+    func uninstallReviewedCask(_ review: CleanerCask) async throws { throw ScopedScanError.unavailable }
     func uninstall(_ package: HomebrewPackage) async throws { throw ScopedScanError.unavailable }
     func setPinned(_ package: HomebrewPackage, _ pinned: Bool) async throws { throw ScopedScanError.unavailable }
     func formulaExists(_ name: String) async -> Bool { false }
