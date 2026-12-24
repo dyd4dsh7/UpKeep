@@ -4,6 +4,10 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.30.1 — 2026-12-25
+
+- Fixed a false Rustup scan warning when a Rust toolchain update is available. Upkeep now shows the update in Developer Packages.
+
 ## 0.30.0 — 2026-12-25
 
 ### Monitor and the menu bar

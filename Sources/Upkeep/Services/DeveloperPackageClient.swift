@@ -889,7 +889,10 @@ private func scanPyPIToolInventory(
 
 func scanRustup(_ path: String) async -> ManagerScanResult {
     let result = await captureDeveloperCommandAsync(URL(fileURLWithPath: path), ["check"])
-    guard result.status == 0 else { return failedManagerScan(.rustup, command: "toolchain check", result: result) }
+    // rustup check returns 100 when it finds updates. Older versions also use 0 for that case.
+    guard result.status == 0 || result.status == 100 else {
+        return failedManagerScan(.rustup, command: "toolchain check", result: result)
+    }
     let packages = DeveloperInventoryParsers.parseRustupCheck(result.data).filter { $0.name != "rustup" }.map { toolchain in
         DeveloperPackage(
             name: toolchain.name,

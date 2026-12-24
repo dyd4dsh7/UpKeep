@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.30.1", date: "25 December 2026", changes: [
+            "Fixed a false Rustup scan warning when a Rust toolchain update is available. Upkeep now shows the update in Developer Packages."
+        ]),
         UpkeepRelease(version: "0.30.0", date: "25 December 2026", changes: [
             "Open Monitor to customise up to 18 menu bar readings. Use Mini Columns to fit CPU, GPU, RAM, disk usage, network speeds and battery together.",
             "Click a reading for details. Save separate layouts for your laptop, desktop and external display. Adaptive refresh slows on battery and in Low Power Mode.",
