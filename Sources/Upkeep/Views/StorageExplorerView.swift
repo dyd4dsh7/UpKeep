@@ -62,6 +62,7 @@ struct StorageExplorerView: View {
                                 }.foregroundStyle(.secondary).monospacedDigit()
                             } else { ProgressView().controlSize(.small) }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(18).upkeepSurface()
+                        MeasuredStorageAreas(model: model, compact: compact)
                     } else {
                         switch section {
                         case .usage: usage
@@ -108,8 +109,8 @@ struct StorageExplorerView: View {
                 Label("Temporary files may belong to running builds or apps. Leave them in place while in use.",
                       systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if let folder = listing.request.url {
-                folderActions(folder)
+            } else if let folder = listing.request.url, let action = listing.folderAction {
+                folderActions(folder, action)
             } else if case .overview = listing.request {
                 Text("Common locations, largest first. Sizes include managed data and may share disk blocks. They don’t represent space you can free.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -189,10 +190,11 @@ struct StorageExplorerView: View {
         }
     }
 
-    @ViewBuilder private func folderActions(_ folder: URL) -> some View {
-        if ProjectCache.recognizes(folder, in: AppDataLocator.defaultLibrary) {
+    @ViewBuilder private func folderActions(_ folder: URL, _ action: StorageListing.FolderAction) -> some View {
+        switch action {
+        case .projectOutput:
             Button("Measure Project Output…") { model.scan(.projects(folder)) }
-        } else if (try? FileScanLocation.pin(folder, in: AppDataLocator.defaultLibrary, includeSubfolders: false)) != nil {
+        case .largeFiles:
             Button("Review Large Files in Cleaner…") {
                 configureCleaner(.init(groups: [.downloads], downloads: .init(folder: folder)))
             }
@@ -243,6 +245,39 @@ struct StorageExplorerView: View {
             case .personal: model.scan(.folder(url))
             case .projects: model.scan(.projects(url))
             }
+        }
+    }
+}
+
+/// Keep completed areas in arrival order so new results don't move rows
+/// under the pointer. Folder navigation stays on the completed snapshot.
+private struct MeasuredStorageAreas: View {
+    let model: StorageExplorerState
+    let compact: Bool
+
+    var body: some View {
+        let rows = model.measuredAreas
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                WorkspaceSectionLabel(title: "Measured so far")
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: compact ? 1 : 2),
+                          alignment: .leading, spacing: 12) {
+                    ForEach(rows) { row in
+                        HStack(spacing: 9) {
+                            Image(systemName: row.area?.symbol ?? "folder").foregroundStyle(.tint)
+                                .frame(width: 20).accessibilityHidden(true)
+                            Text(row.title).lineLimit(1).help(row.title)
+                            Spacer(minLength: 0)
+                            Text(row.size).monospacedDigit().fontWeight(.medium).fixedSize()
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                if rows.contains(where: \.incomplete) {
+                    Text("A + marks a partial size.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(18).upkeepSurface()
         }
     }
 }

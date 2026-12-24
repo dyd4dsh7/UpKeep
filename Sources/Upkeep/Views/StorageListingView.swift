@@ -12,11 +12,12 @@ struct StorageListingView: View {
 
     var body: some View {
         let measured = listing.entries.filter { $0.identity != nil || $0.incomplete }
-        let filtered = measured.filter { row in
-            state == nil || (row.deviceState ?? .unknown) == state
-        }
-        let visible = search.isEmpty ? filtered : filtered.filter {
-            $0.title.localizedCaseInsensitiveContains(search) || $0.detail?.localizedCaseInsensitiveContains(search) == true
+        let query = search
+        let selectedState = state
+        let visible = query.isEmpty && selectedState == nil ? measured : measured.filter { row in
+            (selectedState == nil || (row.deviceState ?? .unknown) == selectedState)
+                && (query.isEmpty || row.title.localizedCaseInsensitiveContains(query)
+                    || row.detail?.localizedCaseInsensitiveContains(query) == true)
         }
         let largest = max(1, visible.first?.bytes ?? 0)
         LazyVStack(alignment: .leading, spacing: 0) {

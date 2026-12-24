@@ -44,6 +44,7 @@ struct UpkeepApp: App {
         let appSettings = AppSettings()
         _settings = StateObject(wrappedValue: appSettings)
         let appStore = UpkeepStore(settings: appSettings)
+        if appSettings.startsInMenuBar { appStore.navigation.workspace = .awaitingMenu }
         UpkeepAppDelegate.store = appStore
         _store = UpkeepState(initialValue: appStore)
     }
@@ -88,6 +89,22 @@ struct UpkeepApp: App {
             CommandGroup(after: .sidebar) {
                 Button("Show Dashboard") { store.open(.show(.dashboard)) }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
+                Button(settings.showMenuBarItem ? "Show Menu Bar Dashboard" : "Enable Menu Bar Dashboard") {
+                    MenuBarController.shared.toggleDashboard()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .option, .shift])
+                if settings.showMenuBarItem {
+                    Menu("Inspect Reading") {
+                        ForEach(settings.monitorPreferences.order, id: \.self) { metric in
+                            if metric.permitted(by: settings.monitorPreferences) {
+                                Button(metric.title, systemImage: metric.symbol) {
+                                    MenuBarController.shared.toggleDashboard(metric)
+                                }
+                            }
+                        }
+                    }
+                }
+                Button("Show Monitor Settings") { store.open(.show(.monitor)) }
                 Button("Show Storage Explorer") { store.open(.show(.storage)) }
                 Button("Show Cleaner") { store.open(.show(.cleaner)) }
                 Button("Show Uninstaller") { store.open(.show(.uninstaller)) }
@@ -102,18 +119,14 @@ struct UpkeepApp: App {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(store.isScanning)
 
-                Button("Show Updates") {
-                    store.searchText = ""
-                    store.selection = .updates
-                }
-                .keyboardShortcut("u", modifiers: [.command, .shift])
+                Button("Show Updates") { store.showUpdates() }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
 
                 Menu("Filter Updates") {
                     ForEach(UpdateListFilter.allCases) { filter in
                         Button {
-                            store.searchText = ""
-                            store.selection = .updates
                             updateViewState.filter = filter
+                            store.showUpdates()
                         } label: {
                             if updateViewState.filter == filter {
                                 Label(filter.rawValue, systemImage: "checkmark")
@@ -126,13 +139,9 @@ struct UpkeepApp: App {
 
                 Divider()
 
-                Button("Review All Updates…") {
-                    store.searchText = ""
-                    store.selection = .updates
-                    store.isShowingBatchReview = true
-                }
-                .keyboardShortcut("u", modifiers: [.command, .option])
-                .disabled(!store.updatePlan.hasBatchItems)
+                Button("Review All Updates…") { store.showBatchReview() }
+                    .keyboardShortcut("u", modifiers: [.command, .option])
+                    .disabled(!store.updatePlan.hasBatchItems || store.isWorking(.unifiedBatch))
             }
         }
 

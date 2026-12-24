@@ -184,14 +184,47 @@ in Settings › General to stop the automatic checks; the menu item still works.
 
 ## What stays on the Mac
 
-The Mac Dashboard reads local CPU and memory counters, disk and network byte
-counts, storage capacity, power and thermal status. It does not inspect network
-traffic contents. Expanding **Running apps** reads the names and resource use
-of running apps’ main processes. Collapsing the list stops those reads.
-Chart samples stay in memory for up to five minutes of displayed history and
-are discarded when you leave the dashboard. No readings go into diagnostics
-or leave your Mac. A menu bar monitor is optional and off by default. While
-the dashboard is hidden or paused, only a metric you pinned continues sampling.
+The Dashboard and menu bar read local CPU, GPU and memory counters, disk
+and network byte counts, volume capacities, uptime, power and thermal
+status. Upkeep reads interface, storage and volume names for display.
+It does not inspect packets or contact a speed service. Optional
+temperature and fan readings are read-only. Upkeep never sets fan speeds.
+
+With **Bluetooth accessory batteries** enabled, Upkeep reads battery levels
+and product names already published by connected Bluetooth input devices
+in the Mac’s hardware registry. It does not initiate discovery, pair
+devices or save accessory names or addresses. This option starts off.
+
+Expanding **Running apps** or inspecting CPU or memory reads app names,
+process IDs, executable paths and resource counters. Upkeep matches helpers
+to app bundles using the executable paths of the current user’s processes.
+It does not request command arguments, window titles or document names.
+Closing the list or detail view stops those reads. App lists and process
+details stay out of chart history.
+
+Chart samples and network totals stay in memory. The short history covers
+up to five minutes. **Keep 24 hours of trends in memory** adds 10-second
+snapshots for the past hour and two-minute snapshots for the past day.
+Disabling the option discards both longer histories. Quitting clears all
+three. When the dashboards are closed, pins and enabled alerts can keep
+sampling. Both start off. Hiding the menu item pauses those ongoing reads
+and alerts. Local notifications can include your chosen thresholds.
+
+On laptops, Upkeep reads battery charge, time estimates, power, cycles and
+condition. It can request the local System Information power report while a
+dashboard is open or when recording a daily entry. It discards the report,
+including device identifiers. **Save daily battery health** starts off.
+When enabled, Upkeep can record once a day while running, including when
+the menu is hidden. It keeps up to 365 dates with maximum capacity, whether
+the value was estimated, and the cycle count when available. Turning the
+option off preserves existing entries. **Clear History** in the battery
+health panel removes them and stops recording.
+
+These readings stay on your Mac and are excluded from diagnostics. Upkeep
+saves pins, custom labels, layouts, refresh settings, expanded cards, alert
+thresholds and selected sources in local preferences. Source selections use
+an interface code or volume identifier without storing Wi-Fi names or mount
+paths.
 
 Storage Explorer measures file metadata on request. It reads local Simulator
 device descriptions to show names, runtimes and recorded state. It does not
@@ -206,7 +239,11 @@ to storage history. Only the shortcuts you choose open Finder, Photos, Xcode
 or Settings.
 
 Cleaner runs on request. It compares local application identifiers, signatures,
-installation paths, Homebrew receipts and file metadata. It checks executable
+installation paths, Homebrew receipts and file metadata. App Coverage shows
+the inventory for this scan in memory. For supported Electron apps, Cleaner
+checks signed product information, the presence of profile markers and the
+names and metadata of generated cache entries. It does not read the contents
+of preferences, cookies, logs or cached web pages. It checks executable
 paths for background helpers. For developer caches it also checks whether
 known runtimes have a file open inside the cache. The optional project scan
 checks the chosen folder and its direct children. It checks for a package.json
@@ -242,7 +279,9 @@ groups you marked **Not a Duplicate** use macOS UserDefaults. History records of
 uninstalls include where the item was and where it went in the Trash, so it can be
 put back. Each confirmed Cleaner or app removal saves a local receipt under
 `~/Library/Application Support/Upkeep/TrashReceipts/`. Receipts include paths,
-app identifiers, file identities and the outcome of each move. They also
+app identifiers, file identities and the outcome of each move. For an Electron
+cache, the receipt also records the verified product, signing team and profile
+folder identity so recovery can check the destination. Receipts also
 identify matching data left behind during an uninstall. An interrupted move
 can be checked against the same file identity in Trash. Diagnostics, update
 history, and app backups are stored under

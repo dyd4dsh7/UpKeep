@@ -18,11 +18,11 @@ enum AppBrand {
     }
 
     private static func makeDockImage(from artwork: NSImage) -> NSImage {
-        // The source plate occupies about 976 of 1024 pixels. Drawing its
-        // canvas at 864 pixels gives the plate an approximately 824px footprint.
-        // Runtime applicationIconImage replacements need this transparent margin.
-        NSImage(size: NSSize(width: 1024, height: 1024), flipped: false) { _ in
-            artwork.draw(in: NSRect(x: 80, y: 80, width: 864, height: 864),
+        // Match the packaged 512px art at 2x. AppKit can retain multiple
+        // full-resolution backing images for a single Dock icon. Keep the
+        // same transparent margin when the Dock scales the tile.
+        NSImage(size: NSSize(width: 256, height: 256), flipped: false) { _ in
+            artwork.draw(in: NSRect(x: 20, y: 20, width: 216, height: 216),
                          from: .zero, operation: .sourceOver, fraction: 1)
             return true
         }
@@ -68,6 +68,9 @@ enum AppBrand {
 
     @MainActor private static func applyDockPresentation(updateCount: Int, force: Bool) {
         let application = NSApplication.shared
+        // MenuBarController owns Dock visibility. Refreshing artwork after a
+        // launch, activation or appearance change must never reveal the icon.
+        guard application.activationPolicy() == .regular else { return }
         if appearanceObserver == nil {
             appearanceObserver = application.publisher(for: \.effectiveAppearance).sink { _ in
                 Task { @MainActor in
@@ -81,7 +84,6 @@ enum AppBrand {
         // AppKit sizes the image and draws the badge. Only choose the artwork;
         // never replace the Dock tile with a custom drawing view.
         if force || appliedDarkAppearance != isDark {
-            if application.activationPolicy() != .regular { application.setActivationPolicy(.regular) }
             application.dockTile.contentView = nil
             application.applicationIconImage = dockImage(for: isDark ? .dark : .light)
         }

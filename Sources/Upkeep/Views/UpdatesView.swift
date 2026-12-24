@@ -13,11 +13,7 @@ private struct UpdateListSnapshot {
             && developerPackages.isEmpty && models.isEmpty
     }
 
-    struct Identity: Equatable {
-        let selectable: [String]
-        let system: [String]
-    }
-    let identity: Identity
+    let selectableIDs: [String]
 
     init(applications: [AvailableUpdate], homebrewPackages: [HomebrewPackage], macOSUpdates: [MacOSUpdate],
          developerPackages: [DeveloperPackage], models: [LocalLLMModel]) {
@@ -34,7 +30,7 @@ private struct UpdateListSnapshot {
         for package in homebrewPackages { ids.append(UpdateInspectorSelection.homebrew(package.id).listID) }
         for package in developerPackages { ids.append(UpdateInspectorSelection.developer(package.id).listID) }
         for model in models { ids.append(UpdateInspectorSelection.model(model.id).listID) }
-        identity = Identity(selectable: ids, system: macOSUpdates.map(\.id))
+        selectableIDs = ids
     }
 }
 
@@ -50,8 +46,9 @@ struct UpdatesView: View {
     @UpkeepState private var projection = ProjectionCache<UpdateListSnapshot, ListProjectionKey<Options>>()
 
     var body: some View {
-        let snapshot = listSnapshot
-        let selectedID = inspectorID.flatMap { snapshot.identity.selectable.contains($0) ? $0 : nil }
+        let options = Options(filter: viewState.filter, sort: viewState.sortOrder, ascending: viewState.sortAscending)
+        let snapshot = listSnapshot(for: options)
+        let selectedID = inspectorID.flatMap { snapshot.selectableIDs.contains($0) ? $0 : nil }
         ScrollViewReader { proxy in
             ScrollView {
                 // Eager measurement keeps selection from correcting estimated
@@ -92,11 +89,13 @@ struct UpdatesView: View {
         .onChange(of: viewState.filter) { _, _ in
             // A source change can hide the row whose primary action is still
             // visible in the inspector. Keep it open if it remains in the list.
-            if let inspectorID, !snapshot.identity.selectable.contains(inspectorID) {
+            if let inspectorID, !snapshot.selectableIDs.contains(inspectorID) {
                 store.clearInspectorSelection()
             }
         }
-        .upkeepAnimated(for: snapshot.identity)
+        // Keep user-driven sorting and filtering animated. Background sources
+        // finish in batches and shouldn't animate the entire queue on each one.
+        .upkeepAnimated(for: options)
         .sheet(isPresented: $store.navigation.isShowingBatchReview) {
             BatchUpdateSheet(items: store.availableBatchUpdateItems)
                 .environment(\.upkeepStoreReference, store)
@@ -201,7 +200,7 @@ struct UpdatesView: View {
 
     private func moveSelection(_ direction: MoveCommandDirection, snapshot: UpdateListSnapshot, selectedID: String?, proxy: ScrollViewProxy) {
         guard direction == .up || direction == .down else { return }
-        let ids = snapshot.identity.selectable
+        let ids = snapshot.selectableIDs
         guard !ids.isEmpty else { return }
         let current = selectedID.flatMap { ids.firstIndex(of: $0) }
         let next = current.map { min(max(0, $0 + (direction == .down ? 1 : -1)), ids.count - 1) }
@@ -213,7 +212,7 @@ struct UpdatesView: View {
     private func handleReturn(_ press: KeyPress, snapshot: UpdateListSnapshot, selectedID: String?,
                               proxy: ScrollViewProxy) -> KeyPress.Result {
         guard let selectedID else {
-            guard let first = snapshot.identity.selectable.first else { return .ignored }
+            guard let first = snapshot.selectableIDs.first else { return .ignored }
             selectItem(first)
             proxy.scrollTo(first)
             return .handled
@@ -347,9 +346,8 @@ struct UpdatesView: View {
         return keys.map { updates[$0.index] }
     }
 
-    private var listSnapshot: UpdateListSnapshot {
+    private func listSnapshot(for options: Options) -> UpdateListSnapshot {
         // The same inventory and expiry inputs as the store's visible update plan.
-        let options = Options(filter: viewState.filter, sort: viewState.sortOrder, ascending: viewState.sortAscending)
         let key = ListProjectionKey(generation: store.library.primaryUpdateGeneration,
             relatedGeneration: store.library.appGeneration, exclusions: store.settings.exclusionCacheRevision,
             query: store.searchText, filter: options)

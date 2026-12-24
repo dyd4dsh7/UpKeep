@@ -145,6 +145,15 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.30.0", date: "25 December 2026", changes: [
+            "Open Monitor to customise up to 18 menu bar readings. Use Mini Columns to fit CPU, GPU, RAM, disk usage, network speeds and battery together.",
+            "Click a reading for details. Save separate layouts for your laptop, desktop and external display. Adaptive refresh slows on battery and in Low Power Mode.",
+            "Explore activity trends, CPU cores, GPU memory, disks and network interfaces. Battery health history, Bluetooth batteries, temperature and fan readings, and local alerts are optional.",
+            "Monitor updates live values without rebuilding the editor. Upkeep also reuses network buffers and avoids saving a full-window image for restoration.",
+            "Cleaner shows which apps it checked and skipped. Review more browser and Electron caches individually. Incomplete scans keep unverified app data and duplicate files protected.",
+            "Storage Explorer shows results as each area finishes. Stopping a rescan restores the previous view. Uninstaller opens reviews while it measures app sizes.",
+            "Upkeep now includes native Apple silicon and Intel builds for macOS 14 or newer. The updater checks your processor and macOS version before installation."
+        ]),
         UpkeepRelease(version: "0.29.0", date: "22 December 2026", changes: [
             "Mac Dashboard shows live CPU, memory, disk and network activity, running apps and a menu bar monitor you can turn on.",
             "Storage Explorer measures folders, project output and simulator devices on demand. What grew? compares completed measurements from the last two scans.",

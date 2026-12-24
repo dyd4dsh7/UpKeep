@@ -27,8 +27,9 @@ enum UpdateNotificationAction: String {
 @MainActor
 enum MainWindow {
     static let id = "main"
-    /// Captured from a view in the scene; the action stays valid after that view closes.
+    /// Both scene actions stay valid after the main window closes.
     static var openAction: OpenWindowAction?
+    static var settingsAction: OpenSettingsAction?
 
     static var window: NSWindow? {
         NSApplication.shared.windows.first { $0.identifier?.rawValue == id }
@@ -36,7 +37,19 @@ enum MainWindow {
 
     static var isVisible: Bool { window?.isVisible == true }
 
+    // Restore the window normally, but never show a saved picture of stale
+    // readings or inventory. AppKit counts disable calls, so apply this once
+    // per window, including a new window created after the previous one closed.
+    private static weak var liveWindow: NSWindow?
+
+    static func useLiveContent(in window: NSWindow?) {
+        guard let window, liveWindow !== window else { return }
+        window.disableSnapshotRestoration()
+        liveWindow = window
+    }
+
     static func open() {
+        UpkeepAppDelegate.store?.navigation.workspace = .open
         NSApplication.shared.activate(ignoringOtherApps: true)
         if let openAction {
             openAction(id: id)
@@ -120,6 +133,10 @@ final class UpkeepAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
         didReceive response: UNNotificationResponse
     ) async {
         let action = response.actionIdentifier
+        if response.notification.request.identifier.hasPrefix(MonitorAlertDelivery.prefix) {
+            await MainActor.run { Self.store?.open(.show(.dashboard)) }
+            return
+        }
         await MainActor.run {
             guard let store = Self.store else { return }
             switch action {
@@ -137,7 +154,8 @@ final class UpkeepAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        await MainActor.run {
+        if notification.request.identifier.hasPrefix(MonitorAlertDelivery.prefix) { return [.banner, .list] }
+        return await MainActor.run {
             // Skip the banner when the Updates page is already in front.
             let showingUpdates = NSApp.isActive && MainWindow.window?.isKeyWindow == true
                 && Self.store?.selection == .updates

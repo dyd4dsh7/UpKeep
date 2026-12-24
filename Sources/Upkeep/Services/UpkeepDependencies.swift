@@ -28,11 +28,21 @@ enum ScopedScanError: LocalizedError {
 
 protocol ApplicationDiscovering: Sendable {
     func discover() async -> [InstalledApp]
+    func discoverForCleanup(ownersOnly: Bool) async throws -> AppDiscovery.Inventory
     func discover(at url: URL) async -> InstalledApp?
+}
+
+extension ApplicationDiscovering {
+    func discoverForCleanup(ownersOnly: Bool) async throws -> AppDiscovery.Inventory {
+        AppDiscovery.Inventory(apps: await discover())
+    }
 }
 
 struct LiveApplicationDiscovery: ApplicationDiscovering {
     func discover() async -> [InstalledApp] { await AppDiscovery.discover() }
+    func discoverForCleanup(ownersOnly: Bool) async throws -> AppDiscovery.Inventory {
+        try await AppDiscovery.discoverForCleanup(ownersOnly: ownersOnly)
+    }
     func discover(at url: URL) async -> InstalledApp? { await AppDiscovery.discover(at: url) }
 }
 

@@ -69,8 +69,14 @@ struct TrashRecovery: Identifiable, Sendable {
               !item.originalPath.utf8.contains(0), !url.lastPathComponent.hasPrefix(".") else { return nil }
         if let source = item.cleanupSource {
             guard item.identity != nil, item.parent != nil, item.outcome != nil,
-                  source.allows(url, owner: item.owner, library: AppDataLocator.defaultLibrary, location: item.fileLocation)
+                  source.allows(url, owner: item.owner, library: AppDataLocator.defaultLibrary,
+                                location: item.fileLocation, electron: item.electronProfile)
             else { return nil }
+            if let profile = item.electronProfile {
+                guard source == .application else { return nil }
+                do { try profile.validateProfile(in: AppDataLocator.defaultLibrary, requireIdle: true) }
+                catch { return nil }
+            }
             return url
         }
         if CleanerScan.allowsApp(url) { return url }

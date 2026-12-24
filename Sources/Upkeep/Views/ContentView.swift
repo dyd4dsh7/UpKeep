@@ -11,6 +11,62 @@ struct ContentView: View {
     @UpkeepState private var migrationApp: InstalledApp?
 
     var body: some View {
+        ZStack {
+            switch store.navigation.workspace {
+            case .awaitingMenu, .menuOnly: Color.clear
+            case .open, .closed: windowContent
+            }
+        }
+        .task {
+            #if DEBUG
+            if UIFixture.settingsSection != nil { openSettings() }
+            #endif
+            // Keep background startup and both open actions independent of
+            // the lifetime of the sidebar and destination views.
+            MainWindow.openAction = openWindow
+            MainWindow.settingsAction = openSettings
+            MainWindow.useLiveContent(in: MainWindow.window)
+            if settings.hasCompletedSetup { await store.start() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { change in
+            guard let window = change.object as? NSWindow, window.identifier?.rawValue == MainWindow.id else { return }
+            if change.name == NSWindow.didBecomeKeyNotification {
+                MainWindow.useLiveContent(in: window)
+                if store.navigation.workspace != .awaitingMenu { store.navigation.workspace = .open }
+                return
+            }
+            // Leave unfinished reviews, drafts, searches and inspectors in place.
+            if store.navigation.workspace == .open, settings.hasCompletedSetup,
+               window.attachedSheet == nil, !isSearching, !store.navigation.isShowingBatchReview,
+               !inspectorPresented.wrappedValue, [.updates, .monitor, .dashboard].contains(store.selection) {
+                store.navigation.workspace = .closed
+            }
+            MemoryRelief.scheduleRelease()
+        }
+        .onChange(of: settings.hasCompletedSetup) { _, completed in
+            guard completed else { return }
+            Task { await store.start() }
+        }
+        .onChange(of: settings.sidebarViewMode) { _, mode in
+            if mode == .basic, !basicSidebarDestinations.contains(store.selection) {
+                store.selection = .allApps
+            }
+        }
+        .onChange(of: store.selection) { _, _ in
+            store.selectedApp = nil
+            store.updateInspectorSelection = nil
+            store.searchText = ""
+            store.navigation.requestedSearchResult = nil
+            if store.navigation.inventoryReveal?.destination != store.selection {
+                store.navigation.inventoryReveal = nil
+            }
+            store.completeCVESoftwareNavigation()
+            store.completePendingUpdateReveal()
+        }
+    }
+
+    private var windowContent: some View {
         GeometryReader { geometry in
             workspace
                 .onChange(of: inspectorPresented.wrappedValue) { _, _ in
@@ -43,7 +99,7 @@ struct ContentView: View {
 
     private var workspace: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            UpkeepSidebarView()
+            sidebar
                 .navigationSplitViewColumnWidth(min: 210, ideal: 225, max: 300)
                 // Keep independent alerts on separate branches. Chaining multiple
                 // alert modifiers on the split-view root causes the last alert to
@@ -93,34 +149,6 @@ struct ContentView: View {
                 .environmentObject(settings)
                 .interactiveDismissDisabled()
         }
-        .task {
-            #if DEBUG
-            if UIFixture.settingsSection != nil { openSettings() }
-            #endif
-            // The menu bar, Dock and notifications reopen this window through it.
-            MainWindow.openAction = openWindow
-            if settings.hasCompletedSetup { await store.start() }
-        }
-        .onChange(of: settings.hasCompletedSetup) { _, completed in
-            guard completed else { return }
-            Task { await store.start() }
-        }
-        .onChange(of: settings.sidebarViewMode) { _, mode in
-            if mode == .basic, !basicSidebarDestinations.contains(store.selection) {
-                store.selection = .allApps
-            }
-        }
-        .onChange(of: store.selection) { _, _ in
-            store.selectedApp = nil
-            store.updateInspectorSelection = nil
-            store.searchText = ""
-            store.navigation.requestedSearchResult = nil
-            if store.navigation.inventoryReveal?.destination != store.selection {
-                store.navigation.inventoryReveal = nil
-            }
-            store.completeCVESoftwareNavigation()
-            store.completePendingUpdateReveal()
-        }
         .alert(store.scanState.operationAlert?.title ?? "", isPresented: Binding(
             get: { store.scanState.operationAlert != nil },
             set: { if !$0 { store.scanState.operationAlert = nil } }
@@ -131,6 +159,10 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder private var sidebar: some View {
+        if store.navigation.workspace == .open { UpkeepSidebarView() }
+    }
+
     private var operationsHelp: String {
         let running = store.updateExecutionState.activities.count
         return running == 0
@@ -139,14 +171,16 @@ struct ContentView: View {
     }
 
     private var basicSidebarDestinations: Set<SidebarDestination> {
-        [.dashboard, .storage, .cleaner, .uninstaller, .updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .postQuantum, .history]
+        [.dashboard, .monitor, .storage, .cleaner, .uninstaller, .updates, .allApps, .homebrewPackages, .macOSUpdates, .cveChecker, .postQuantum, .history]
     }
 
     @ViewBuilder private var detail: some View {
         VStack(spacing: 0) {
-            SelfUpdateBanner()
-            if ![.dashboard, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum].contains(store.selection) {
-                ScanStatusNotice(isMacOS: store.selection == .macOSUpdates)
+            if store.navigation.workspace == .open {
+                SelfUpdateBanner()
+                if ![.dashboard, .monitor, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum].contains(store.selection) {
+                    ScanStatusNotice(isMacOS: store.selection == .macOSUpdates)
+                }
             }
             ZStack {
                 if isSearching {
@@ -168,10 +202,12 @@ struct ContentView: View {
     @ViewBuilder private var destinationDetail: some View {
         switch store.selection {
         case .dashboard: MacDashboardView(monitor: store.macMonitor)
+        case .monitor: MonitorView(settings: settings)
         case .storage: StorageExplorerView(model: store.storageExplorer)
         case .cleaner: CleanerView()
         case .uninstaller: UninstallerView()
-        case .updates: UpdatesView()
+        case .updates:
+            if store.navigation.workspace == .open { UpdatesView() }
         case .adoptable: AdoptableView()
         case .homebrewPackages: HomebrewView()
         case .macOSUpdates: MacOSUpdatesView()
@@ -204,7 +240,7 @@ struct ContentView: View {
                 case .homebrewPackages: return selectedHomebrewPackage != nil
                 case .developerPackages: return selectedDeveloperPackage != nil
                 case .localModels: return selectedLocalModel != nil
-                case .dashboard, .storage, .cleaner, .uninstaller, .macOSUpdates, .history, .duplicates, .postQuantum: return false
+                case .dashboard, .monitor, .storage, .cleaner, .uninstaller, .macOSUpdates, .history, .duplicates, .postQuantum: return false
                 default: return store.selectedApp != nil
                 }
             },

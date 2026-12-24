@@ -88,19 +88,23 @@ struct CleanerView: View {
                 configuring = true
             }
         }
-        .task(id: scanID) {
-            guard let id = scanID else { return }
+        .task(id: scanID) { [id = scanID] in
+            guard let id, id == scanID, !Task.isCancelled else { return }
+            defer { if scanID == id { scanID = nil } }
             do {
                 let latest = try await store.scanForCleanup(options) { stage in
                     guard !Task.isCancelled, scanID == id else { return }
                     scanStage = stage
                 }
                 guard !Task.isCancelled, id == scanID else { return }
-                let previous = Dictionary(grouping: result?.items ?? [], by: \.id)
                 // Preserve only unchanged selections. Unlocks expire on rescan.
-                selection.formIntersection(latest.items.filter {
-                    $0.selectable && selection.contains($0.id) && previous[$0.id]?.first == $0
-                }.map(\.id))
+                if !selection.isEmpty {
+                    let selected = selection
+                    let previous = Dictionary(grouping: (result?.items ?? []).lazy.filter { selected.contains($0.id) }, by: \.id)
+                    selection = Set(latest.items.lazy.filter {
+                        $0.selectable && previous[$0.id]?.first == $0
+                    }.map(\.id))
+                }
                 result = latest
                 scannedOptions = options
                 configuring = false
@@ -110,7 +114,6 @@ struct CleanerView: View {
                 guard !Task.isCancelled, scanID == id else { return }
                 self.error = error.localizedDescription
             }
-            if scanID == id { scanID = nil }
         }
         .sheet(isPresented: $showingExclusions) {
             CleanerExclusionsView(exclusions: $exclusions)

@@ -12,12 +12,50 @@ struct CleanerScan: Sendable {
     let apps: [InstalledApp]
     let running: RunningApplications
     let history: [UpdateRecord]
+    let incompleteInventory: Bool
+    let unreadableApps: Set<URL>
+    let installed: [String: [InstalledApp]]
+    let namedApps: [String: [InstalledApp]]
+
+    static let inventoryWarning = "Some applications couldn’t be checked. App data stays protected until Upkeep can rule out other copies."
+
+    init(library: URL, apps: [InstalledApp], running: RunningApplications, history: [UpdateRecord],
+         incompleteInventory: Bool = false, unreadableApps: Set<URL> = []) {
+        self.library = library
+        self.apps = apps
+        self.running = running
+        self.history = history
+        self.incompleteInventory = incompleteInventory
+        self.unreadableApps = unreadableApps
+        installed = Dictionary(grouping: apps, by: { $0.bundleIdentifier?.lowercased() ?? "" })
+        var names = [String: [InstalledApp]]()
+        for app in apps {
+            for name in Set(Self.displayNames(app).map({ $0.lowercased() })) {
+                names[name, default: []].append(app)
+            }
+        }
+        namedApps = names
+    }
+
+    /// Build the lookup tables off the main actor. An unlock or move gets
+    /// its own inventory, so neither can reuse stale scan-time ownership.
+    @concurrent
+    static func snapshot(library: URL, inventory: AppDiscovery.Inventory, running: RunningApplications,
+                         history: [UpdateRecord]) async throws -> Self {
+        try Task.checkCancellation()
+        return Self(library: library, apps: inventory.apps, running: running, history: history,
+                    incompleteInventory: inventory.incomplete, unreadableApps: inventory.unreadableApps)
+    }
 
     static func allowsApp(_ url: URL) -> Bool {
         let roots = ["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
         return url.isFileURL && url.path == url.standardizedFileURL.path && url.pathExtension.lowercased() == "app"
             && roots.contains { url.path.hasPrefix($0 + "/") }
             && !url.deletingLastPathComponent().pathComponents.contains { $0.lowercased().hasSuffix(".app") }
+    }
+
+    static func canUninstall(_ url: URL) -> Bool {
+        allowsApp(url) && !AppUninstaller.isSystemProtected(url)
     }
 
     static func appIdentity(at url: URL) throws -> (FileIdentity, FileIdentity) {
@@ -29,20 +67,6 @@ struct CleanerScan: Sendable {
             else { throw CleanerFile.Problem.unsafe }
             return (FileIdentity(item), FileIdentity(parent))
         }
-    }
-
-    /// Measure just the bundle, never its link destinations or mounted volumes.
-    /// Keep this display estimate separate from the per-file checks for a move.
-    @concurrent
-    static func appSize(at url: URL) async -> Int64? {
-        guard !Task.isCancelled, let original = try? appIdentity(at: url),
-              let result = try? await CommandRunner.run(URL(fileURLWithPath: "/usr/bin/du"),
-                  ["-skPx", url.path], environment: ["LC_ALL": "C"], timeout: 60, maximumOutputBytes: 32_768),
-              result.status == 0, !Task.isCancelled, let current = try? appIdentity(at: url),
-              original == current, let tab = result.stdout.firstIndex(of: 9),
-              let kibibytes = Int64(String(decoding: result.stdout[..<tab], as: UTF8.self)),
-              kibibytes >= 0, kibibytes <= Int64.max / 1_024 else { return nil }
-        return kibibytes * 1_024
     }
 
     /// Copies outside the normal Applications directories matter too. An
@@ -66,13 +90,14 @@ struct CleanerScan: Sendable {
     }
 
     private func protection(for owner: Owner, duringUninstall: Bool, formerPath: String? = nil) -> String? {
+        if incompleteInventory { return Self.inventoryWarning }
         let id = owner.identifier
         if let formerPath, !Self.formerAppIsAbsent(formerPath) {
             return "Couldn’t confirm that the original app is still absent."
         }
         // Launch Services can briefly remember the exact path we just
         // verified as absent. Continue to protect every other registered copy.
-        if apps.contains(where: { $0.bundleIdentifier?.caseInsensitiveCompare(id) == .orderedSame && $0.url.path != owner.appPath })
+        if installed[id.lowercased()]?.contains(where: { $0.url.path != owner.appPath }) == true
             || Self.otherCopy(of: id, except: owner.appPath ?? formerPath) {
             return "Another copy of the app may use this data."
         }
@@ -86,17 +111,39 @@ struct CleanerScan: Sendable {
     private func inspect(_ url: URL, kind: Kind, owner: Owner, protected reason: String? = nil,
                          expected: FileIdentity? = nil) throws -> Item {
         try Task.checkCancellation()
-        let rule = SignedAppLocations.entryRule(for: url, library: library)
+        if owner.appPath != nil || owner.removalID != nil {
+            guard kind.allows(url, identifier: owner.identifier, library: library, electron: owner.electronProfile) else {
+                return Item(url: url, kind: kind, owner: owner, file: nil,
+                            protection: "The name differs on this disk. Check the location in Finder.", lock: .owner)
+            }
+            if conflictingOwner(url, kind: kind, identifier: owner.identifier) {
+                return Item(url: url, kind: kind, owner: owner, file: nil,
+                            protection: "This name could belong to another app.", lock: .owner)
+            }
+        }
+        let store = owner.electronProfile?.store(at: url, owner: owner.identifier, library: library)
+        let rule = store?.entries ?? SignedAppLocations.entryRule(for: url, library: library)
+        func measure() throws -> CleanerFile {
+            try owner.electronProfile?.validate(url, in: library, requireIdle: reason == nil)
+            let file = try CleanerFile.preview(url, entries: rule)
+            if SignedAppLocations(owner.identifier)?.allows(url, kind: kind, library: library) == true,
+               !file.isDirectory { throw CleanerFile.Problem.unsafe }
+            try kind.validateStandardFile(file, url: url, identifier: owner.identifier)
+            guard expected == nil || file.identity == expected else { throw CleanerFile.Problem.changed }
+            guard file.identity.device == (try CleanerFile.identity(at: library))?.device
+            else { throw CleanerFile.Problem.unsafe }
+            return file
+        }
         if let reason {
             // Only walk a locked folder when its app identity is known.
             // Changing files can be remeasured once that app has quit.
             let canMeasure = owner.appIdentity != nil && !kind.sensitive && isActive(owner.identifier, path: owner.appPath)
-                && kind.allows(url, identifier: owner.identifier, library: library)
+                && kind.allows(url, identifier: owner.identifier, library: library, electron: owner.electronProfile)
                 && protection(for: owner, duringUninstall: true) == nil
             guard canMeasure else { return Item(url: url, kind: kind, owner: owner, file: nil, protection: reason, lock: .owner) }
             let action: Item.Resolution? = RunningApplications.manualQuitReason(owner.identifier) == nil ? .quit : nil
             do {
-                return Item(url: url, kind: kind, owner: owner, file: try CleanerFile.read(url, entries: rule),
+                return Item(url: url, kind: kind, owner: owner, file: try measure(),
                             protection: reason, resolution: action, lock: .active)
             } catch is CancellationError { throw CancellationError() }
             catch CleanerFile.Problem.changed {
@@ -108,33 +155,38 @@ struct CleanerScan: Sendable {
             }
         }
         do {
-            let file = try CleanerFile.read(url, entries: rule)
-            if SignedAppLocations(owner.identifier)?.allows(url, kind: kind, library: library) == true,
-               !file.isDirectory { throw CleanerFile.Problem.unsafe }
-            guard expected == nil || file.identity == expected else { throw CleanerFile.Problem.changed }
-            guard file.identity.device == (try CleanerFile.identity(at: library))?.device
-            else { throw CleanerFile.Problem.unsafe }
+            let file = try measure()
+            if kind == .log && !file.isDirectory { try CleanerFile.checkClosed(url) }
             return Item(url: url, kind: kind, owner: owner, file: file, protection: nil)
         } catch is CancellationError { throw CancellationError() }
+        catch CleanerError.inUse {
+            return Item(url: url, kind: kind, owner: owner, file: nil,
+                        protection: CleanerError.inUse.localizedDescription, lock: .active)
+        }
         catch {
             return Item(url: url, kind: kind, owner: owner, file: nil, protection: error.localizedDescription,
                         lock: .inspectionFailure(error))
         }
     }
 
-    private func names(_ kind: Kind, warnings: inout [String]) throws -> Set<String> {
+    private func names(_ kind: Kind, matching wanted: Set<String>? = nil, warnings: inout [String]) throws -> Set<String> {
         let folder = library.appendingPathComponent(kind.folder, isDirectory: true)
         do {
-            guard try CleanerFile.identity(at: folder) != nil else { return [] }
-            return try CleanerFile.withDirectory(folder, listing: true) { fd, info in
+            try Task.checkCancellation()
+            return try CleanerFile.withDirectory(folder, listing: true, distinguishMissing: true) { fd, info in
                 guard info.st_uid == geteuid() else { throw CleanerFile.Problem.unsafe }
-                let listing = try CleanerFile.boundedNames(in: fd, limit: 150_000)
+                // A negative lookup avoids listing an entire Library folder.
+                // Always keep the exact spelling from disk for review and Put Back.
+                let present = try wanted?.filter { try CleanerFile.attributes(in: fd, name: $0) != nil }
+                let listing = try CleanerFile.boundedNames(in: fd, limit: 150_000, matching: present,
+                                                          ignoringCase: !kind.sensitive && wanted != nil)
                 if listing.truncated || listing.failure != nil {
                     warnings.append("Couldn’t finish listing ~/Library/\(kind.folder). Only fully checked items are shown.")
                 }
                 return Set(listing.names)
             }
-        } catch is CancellationError { throw CancellationError() }
+        } catch CleanerFile.Problem.missing { return [] }
+        catch is CancellationError { throw CancellationError() }
         catch {
             warnings.append("Couldn’t inspect ~/Library/\(kind.folder). Its contents are protected.")
             return []
@@ -143,7 +195,24 @@ struct CleanerScan: Sendable {
 
     private func publishedItems(_ app: InstalledApp, groups: Set<CleanupGroup>, duringUninstall: Bool,
                                 result: inout CleanupScan) throws {
-        guard let id = app.bundleIdentifier, let locations = SignedAppLocations(id) else { return }
+        guard let id = app.bundleIdentifier else { return }
+        guard let locations = SignedAppLocations(id) else {
+            guard groups.contains(.caches), let profile = ElectronCacheProfile.verified(app, among: apps, library: library)
+            else { return }
+            let owner = Owner(name: app.name, identifier: id, appPath: app.url.path,
+                              appIdentity: try? Self.appIdentity(at: app.url).0, electronProfile: profile)
+            let reason = protection(for: owner, duringUninstall: duringUninstall)
+            for store in ElectronCacheProfile.Store.allCases {
+                try Task.checkCancellation()
+                let url = profile.url(store, in: library)
+                guard !result.exclusions.excludes(url, protectContents: true),
+                      CleanerFile.scanExists(url.appendingPathComponent("index"), warnings: &result.warnings)
+                else { continue }
+                let item = try inspect(url, kind: .cache, owner: owner, protected: reason)
+                if item.file?.count != 0 { result.items.append(item) }
+            }
+            return
+        }
         do {
             var candidates: [(URL, Kind)] = []
             for kind in [Kind.cache, .log] where groups.contains(kind == .cache ? .caches(for: id) : .logs) {
@@ -169,7 +238,22 @@ struct CleanerScan: Sendable {
         let groups = options.groups
         let exclusions = CleanerExclusions.saved
         var result = CleanupScan(exclusions: exclusions)
-        let installed = Dictionary(grouping: apps, by: { $0.bundleIdentifier?.lowercased() ?? "" })
+        if incompleteInventory { result.warnings.append(Self.inventoryWarning) }
+        if !groups.isDisjoint(with: [.caches, .games, .logs]) {
+            for app in apps {
+                try Task.checkCancellation()
+                if let entry = CleanerAppCoverage(app, groups: groups, exclusions: exclusions) {
+                    result.appCoverage.append(entry)
+                }
+            }
+            if !unreadableApps.isEmpty, !groups.isDisjoint(with: [.caches, .logs]) {
+                var paths = Set(result.appCoverage.map(\.id))
+                for url in unreadableApps where paths.insert(url.path).inserted {
+                    result.appCoverage.append(CleanerAppCoverage(unreadable: url))
+                }
+                result.appCoverage.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            }
+        }
         var seen = Set<String>()
         // Only the newest uninstall of each ID counts. Receipts for a failed
         // uninstall or an older copy may not authorize removal.
@@ -178,51 +262,66 @@ struct CleanerScan: Sendable {
         for record in history where groups.contains(.leftovers) && record.isUninstall && record.kind == .app {
             try Task.checkCancellation()
             guard let app = record.trashedItems?.first, let id = app.owner,
-                  AppDataLocator.validIdentifier(id), !exclusions.excludes(app: id), owners.insert(id.lowercased()).inserted,
+                  AppDataLocator.validIdentifier(id, allowUnderscore: true), !exclusions.excludes(app: id),
+                  owners.insert(id.lowercased()).inserted,
                   installed[id.lowercased()] == nil, [.moved, .finder, .homebrew].contains(app.outcome),
                   let retained = record.retainedData, !retained.isEmpty else { continue }
-            let owner = Owner(name: record.name, identifier: id, appPath: nil, removalID: record.id)
+            var owner = Owner(name: record.name, identifier: id, appPath: nil, removalID: record.id)
             let reason = protection(for: owner, duringUninstall: false, formerPath: app.originalPath)
             for (path, expected) in retained {
                 let url = URL(fileURLWithPath: path, isDirectory: false)
+                owner.electronProfile = app.electronProfile.flatMap {
+                    $0.store(at: url, owner: id, library: library) == nil ? nil : $0
+                }
                 guard !exclusions.excludes(url, protectContents: true),
-                      let kind = Kind.allCases.first(where: { $0.allows(url, identifier: id, library: library) }),
+                      let kind = Kind.allCases.first(where: {
+                          $0.allows(url, identifier: id, library: library, electron: owner.electronProfile)
+                      }),
                       (try? CleanerFile.identity(at: url)) == expected,
                       seen.insert(url.path).inserted else { continue }
                 result.items.append(try inspect(url, kind: kind, owner: owner, protected: reason, expected: expected))
             }
         }
 
-        if !groups.isDisjoint(with: [.caches, .games, .logs]) {
-            await progress("Checking verified app locations…")
-            for group in installed.values {
-                try Task.checkCancellation()
-                if let app = group.first, !exclusions.excludes(app: app.bundleIdentifier ?? "") {
-                    try publishedItems(app, groups: groups, duringUninstall: false, result: &result)
-                }
-            }
-        }
+        try await measureLocations(groups, result: &result, progress: progress)
+        // Never present an entire profile or developer folder again by name.
+        let measuredPaths = result.items.map { $0.id.lowercased() }
+        seen.formUnion(result.items.map(\.id))
         for kind in [Kind.cache, .log] {
             let includeInstalled = kind == .cache ? !groups.isDisjoint(with: [.caches, .games]) : groups.contains(.logs)
             guard includeInstalled || groups.contains(.leftovers) else { continue }
             await progress(kind == .cache ? "Measuring app caches…" : "Checking app logs…")
             let entries = try names(kind, warnings: &result.warnings)
-            for id in entries where AppDataLocator.validIdentifier(id) {
+            for name in entries {
                 try Task.checkCancellation()
-                let url = kind.url(for: id, library: library)
-                guard !exclusions.excludes(app: id), !exclusions.excludes(url, protectContents: true),
+                let key = name.lowercased()
+                let base = kind.baseIdentifier(for: name)
+                let identified = installed[key]?.first ?? base.flatMap { installed[$0.lowercased()]?.first }
+                let byName = namedApps[key]
+                guard identified != nil || byName != nil || groups.contains(.leftovers) else { continue }
+                let url = kind.url(for: name, library: library)
+                guard !exclusions.excludes(app: name), !exclusions.excludes(url, protectContents: true),
                       seen.insert(url.path).inserted else { continue }
-                if let app = installed[id.lowercased()]?.first {
-                    guard includeInstalled, app.bundleIdentifier == id,
+                if let app = identified ?? byName?.first {
+                    guard includeInstalled, !app.isUpkeep, let id = app.bundleIdentifier,
+                          AppDataLocator.validIdentifier(id, allowUnderscore: true), !exclusions.excludes(app: id),
                           groups.contains(kind == .cache ? .caches(for: id) : .logs) else { continue }
                     let owner = Owner(name: app.name, identifier: id, appPath: app.url.path,
                                       appIdentity: try? Self.appIdentity(at: app.url).0)
+                    guard identified != nil else {
+                        let path = url.path.lowercased()
+                        if byName?.count == 1, !measuredPaths.contains(where: { $0 == path || $0.hasPrefix(path + "/") }),
+                           try !Self.emptyNameMatch(url) {
+                            result.items.append(nameOnlyItem(url, kind: kind, owner: owner))
+                        }
+                        continue
+                    }
                     let item = try inspect(url, kind: kind, owner: owner,
                                            protected: protection(for: owner, duringUninstall: false))
                     if item.file?.count != 0 { result.items.append(item) }
-                } else if groups.contains(.leftovers), Self.unverifiedLocation(url, id: id, kind: kind, library: library) {
-                    let owner = Owner(name: id, identifier: id, appPath: nil)
-                    var item = try inspect(url, kind: kind, owner: owner, protected: unverifiedProtection(id))
+                } else if groups.contains(.leftovers), Self.unverifiedLocation(url, id: name, kind: kind, library: library) {
+                    let owner = Owner(name: name, identifier: name, appPath: nil)
+                    var item = try inspect(url, kind: kind, owner: owner, protected: unverifiedProtection(name))
                     if item.file?.count == 0 { continue }
                     item.source = .unverified
                     if let file = item.file, file.isDirectory {
@@ -236,10 +335,6 @@ struct CleanerScan: Sendable {
                     result.items.append(item)
                 }
             }
-        }
-        if !groups.isDisjoint(with: [.developer, .xcode]) {
-            await progress("Measuring developer caches…")
-            try developerItems(groups: groups, result: &result)
         }
         if groups.contains(.logs) {
             await progress("Checking older logs and reports…")
@@ -258,38 +353,103 @@ struct CleanerScan: Sendable {
         result.applyExclusions(exclusions)
         result.items.sort { lhs, rhs in
             if lhs.selectable != rhs.selectable { return lhs.selectable }
-            if lhs.file?.bytes != rhs.file?.bytes { return (lhs.file?.bytes ?? 0) > (rhs.file?.bytes ?? 0) }
-            return lhs.owner.name.localizedStandardCompare(rhs.owner.name) == .orderedAscending
+            let left = lhs.file?.bytes ?? -1, right = rhs.file?.bytes ?? -1
+            if left != right { return left > right }
+            let order = lhs.owner.name.localizedStandardCompare(rhs.owner.name)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
+        try Task.checkCancellation()
         result.finished = Date()
         return result
+    }
+
+    /// App publishers and developer tools have separate location rules. Give
+    /// the next one to whichever worker finishes first. Only the parent task
+    /// merges results, and no removal or unlock uses this queue.
+    private func measureLocations(_ groups: Set<CleanupGroup>, result: inout CleanupScan, progress: Progress) async throws {
+        enum Location: Sendable {
+            case developer
+            case publisher(InstalledApp)
+        }
+        let exclusions = result.exclusions
+        var locations = [Location]()
+        if !groups.isDisjoint(with: [.developer, .xcode]) { locations.append(.developer) }
+        if !groups.isDisjoint(with: [.caches, .games, .logs]) {
+            for group in installed.values {
+                try Task.checkCancellation()
+                guard let app = group.first, let id = app.bundleIdentifier, !exclusions.excludes(app: id),
+                      SignedAppLocations(id) != nil || (groups.contains(.caches) && ElectronCacheProfile.mayHaveProfile(app))
+                else { continue }
+                locations.append(.publisher(app))
+            }
+        }
+        guard !locations.isEmpty else { return }
+        let label: String
+        if case .developer = locations.first {
+            label = locations.count == 1 ? "Measuring developer caches…" : "Checking app and developer locations…"
+        } else {
+            label = "Checking verified app locations…"
+        }
+        let workers = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 2
+        var pending = locations.makeIterator()
+        var completed = 0
+        var active = 0
+        var nextUpdate = ContinuousClock.now
+        try await withThrowingTaskGroup(of: CleanupScan.self) { tasks in
+            while completed < locations.count {
+                try Task.checkCancellation()
+                if ContinuousClock.now >= nextUpdate {
+                    await progress(locations.count == 1 ? label : "\(label) \(completed) of \(locations.count)")
+                    nextUpdate = .now + .milliseconds(120)
+                }
+                while active < workers, let location = pending.next() {
+                    active += 1
+                    tasks.addTask {
+                        try Task.checkCancellation()
+                        var scan = CleanupScan(exclusions: exclusions)
+                        switch location {
+                        case .developer: try developerItems(groups: groups, result: &scan)
+                        case .publisher(let app):
+                            try publishedItems(app, groups: groups, duringUninstall: false, result: &scan)
+                        }
+                        return scan
+                    }
+                }
+                guard let scan = try await tasks.next() else { break }
+                active -= 1
+                completed += 1
+                result.items += scan.items
+                result.warnings += scan.warnings
+            }
+        }
     }
 
     @concurrent
     func review(_ app: InstalledApp, cask: CleanerCask?, includeData: Bool = true) async throws -> UninstallReview {
         try Task.checkCancellation()
         let (identity, parent) = try Self.appIdentity(at: app.url)
-        let bytes = includeData ? await Self.appSize(at: app.url) : nil
-        try Task.checkCancellation()
         var data = CleanupScan()
-        if includeData, !app.isUpkeep, let id = app.bundleIdentifier, AppDataLocator.validIdentifier(id) {
+        if includeData, incompleteInventory { data.warnings.append(Self.inventoryWarning) }
+        if includeData, !app.isUpkeep, let id = app.bundleIdentifier,
+           AppDataLocator.validIdentifier(id, allowUnderscore: true) {
             let owner = Owner(name: app.name, identifier: id, appPath: app.url.path, appIdentity: identity)
             let reason = protection(for: owner, duringUninstall: true)
-            let name = app.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let aliases = Self.displayNames(app)
             try publishedItems(app, groups: [.caches, .games, .logs], duringUninstall: true, result: &data)
             var seen = Set(data.items.map(\.id))
             for kind in Kind.allCases where !kind.protected {
-                let entries = try names(kind, warnings: &data.warnings)
-                let url = kind.url(for: id, library: library)
-                if entries.contains(url.lastPathComponent), seen.insert(url.path).inserted {
-                    data.items.append(try inspect(url, kind: kind, owner: owner, protected: reason))
-                }
-                if [.cache, .log, .support].contains(kind), name.count >= 3, !name.hasPrefix("."),
-                   !name.contains("/"), name.lowercased() != "upkeep", entries.contains(name) {
-                    let possible = kind.url(for: name, library: library)
-                    if seen.insert(possible.path).inserted {
-                        data.items.append(try inspect(possible, kind: kind, owner: owner,
-                            protected: "Only the name matches. Other apps may share this folder."))
+                let standard = kind.standardNames(for: id)
+                guard !standard.isEmpty else { continue }
+                let wanted = [.cache, .log, .support].contains(kind) ? standard.union(aliases) : standard
+                let entries = try names(kind, matching: wanted, warnings: &data.warnings)
+                for name in entries.sorted() {
+                    let url = library.appendingPathComponent(kind.folder, isDirectory: true)
+                        .appendingPathComponent(name, isDirectory: false)
+                    guard seen.insert(url.path).inserted else { continue }
+                    if standard.contains(name) || kind.standardName(for: name, identifier: id) != nil {
+                        data.items.append(try inspect(url, kind: kind, owner: owner, protected: reason))
+                    } else {
+                        data.items.append(nameOnlyItem(url, kind: kind, owner: owner))
                     }
                 }
             }
@@ -300,7 +460,9 @@ struct CleanerScan: Sendable {
             RunningApplications.manualQuitReason($0) != nil && isActive($0, path: app.url.path)
         } ?? false
         let vendor = includeData ? SignedAppLocations.uninstaller(for: app.url) : nil
-        return UninstallReview(app: app, identity: identity, parent: parent, homebrew: cask, vendorTool: vendor, bytes: bytes,
+        try Task.checkCancellation()
+        guard try Self.appIdentity(at: app.url) == (identity, parent) else { throw CleanerFile.Problem.changed }
+        return UninstallReview(app: app, identity: identity, parent: parent, homebrew: cask, vendorTool: vendor,
                                wasRunning: running.contains(app) || activeLauncher, data: data)
     }
 }

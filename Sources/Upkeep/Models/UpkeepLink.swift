@@ -19,6 +19,7 @@ enum UpkeepLink: Equatable {
 
     static let destinations: [String: SidebarDestination] = [
         "dashboard": .dashboard,
+        "monitor": .monitor,
         "storage": .storage,
         "cleaner": .cleaner,
         "uninstaller": .uninstaller,

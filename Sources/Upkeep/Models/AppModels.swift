@@ -786,6 +786,7 @@ struct ScanWarning: Identifiable, Hashable, Codable, Sendable {
 
 enum SidebarDestination: String, CaseIterable, Identifiable {
     case dashboard = "Dashboard"
+    case monitor = "Monitor"
     case storage = "Storage"
     case cleaner = "Cleaner"
     case uninstaller = "Uninstaller"
@@ -839,6 +840,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .dashboard: "gauge.with.dots.needle.50percent"
+        case .monitor: "waveform.path.ecg"
         case .storage: "internaldrive"
         case .cleaner: "sparkles"
         case .uninstaller: "trash"
@@ -869,6 +871,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
     var headerSystemImage: String {
         switch self {
         case .dashboard: "gauge.with.dots.needle.50percent"
+        case .monitor: "waveform.path.ecg"
         case .storage: "internaldrive.fill"
         case .cleaner: "sparkles"
         case .uninstaller: "trash"
@@ -1105,6 +1108,7 @@ struct TrashedItem: Codable, Hashable, Sendable, Identifiable {
     var owner: String?
     var cleanupSource: CleanupSource?
     var fileLocation: FileScanLocation?
+    var electronProfile: ElectronCacheProfile?
     var outcome: Outcome?
     var note: String?
 }

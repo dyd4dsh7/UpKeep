@@ -16,6 +16,10 @@ enum CleanupScope: String, CaseIterable {
     }
 }
 
+extension AppDataLocator.Item {
+    var cleanupScope: CleanupScope { !selectable ? .protected : bulkEligible ? .suggested : .individual }
+}
+
 extension CleanupScan {
     var firstScope: CleanupScope {
         if items.contains(where: \.bulkEligible) { return .suggested }
@@ -59,50 +63,73 @@ struct CleanerResultsView: View {
     @UpkeepState private var minimum = CleanerMinimum.all
     @UpkeepState private var age: CleanupAge?
     @UpkeepState private var lock: CleanupLock?
+    @UpkeepState private var showingCoverage = false
+    @UpkeepState private var appFilter: CleanerAppCoverage?
     @Environment(\.colorScheme) private var scheme
 
     private var filtering: Bool {
-        category != nil || minimum != .all || age != nil || lock != nil || !search.isEmpty
+        appFilter != nil || category != nil || minimum != .all || age != nil || lock != nil || !search.isEmpty
+    }
+
+    /// Count every tab in a single pass. Keep full items only for the tab
+    /// being displayed and the exact selection passed on to review.
+    private struct Results {
+        var totals = [CleanupScope: CleanupScan.Totals]()
+        var categories = [CleanupGroup: CleanupScan.Totals]()
+        var reasons = [CleanupLock: CleanupScan.Totals]()
+        var scoped = [Item]()
+        var chosen = [Item]()
+
+        init(_ scan: CleanupScan, selection: Set<String>, scope: CleanupScope) {
+            for item in scan.items {
+                let tab = item.cleanupScope
+                totals[tab, default: .init()].add(item)
+                let selected = tab != .protected && !selection.isEmpty && selection.contains(item.id)
+                if selected {
+                    totals[.selected, default: .init()].add(item)
+                    chosen.append(item)
+                }
+                guard tab == scope || (scope == .selected && selected) else { continue }
+                categories[item.group, default: .init()].add(item)
+                if scope == .protected { reasons[item.lock, default: .init()].add(item) }
+                if scope != .selected { scoped.append(item) }
+            }
+            if scope == .selected { scoped = chosen }
+        }
     }
 
     var body: some View {
-        let suggested = scan.items.filter(\.bulkEligible)
-        let individual = scan.items.filter { $0.selectable && !$0.bulkEligible }
-        let locked = scan.items.filter { !$0.selectable }
-        let chosen = scan.items.filter { $0.selectable && selection.contains($0.id) }
-        let scoped = switch scope {
-        case .suggested: suggested
-        case .individual: individual
-        case .protected: locked
-        case .selected: chosen
-        }
-        let visible = scoped.filter { item in
+        let results = Results(scan, selection: selection, scope: scope)
+        let chosen = results.chosen
+        let visible = !filtering ? results.scoped : results.scoped.filter { item in
             (category == nil || item.group == category)
             && (lock == nil || item.lock == lock)
             && (item.file?.bytes ?? 0) >= minimum.rawValue
             && (age?.includes(item.file, at: scan.finished) ?? true)
-            && (search.isEmpty || [item.owner.name, item.url.path, item.keeper?.url.path ?? "", item.label, item.group.rawValue].contains {
-                $0.localizedCaseInsensitiveContains(search)
-            })
+            && (appFilter == nil || item.owner.appPath == appFilter?.id)
+            && (search.isEmpty || item.owner.name.localizedCaseInsensitiveContains(search)
+                || item.owner.identifier.localizedCaseInsensitiveContains(search)
+                || item.url.path.localizedCaseInsensitiveContains(search)
+                || item.keeper?.url.path.localizedCaseInsensitiveContains(search) == true
+                || item.label.localizedCaseInsensitiveContains(search) || item.group.rawValue.localizedCaseInsensitiveContains(search))
         }
-        let hidden = chosen.count - visible.filter { selection.contains($0.id) }.count
+        let hidden = chosen.isEmpty ? 0 : chosen.count - visible.count { $0.selectable && selection.contains($0.id) }
         return VStack(spacing: 0) {
             VStack(spacing: 13) {
                 HStack(spacing: compact ? 6 : 10) {
-                    summary(.suggested, items: suggested)
-                    summary(.individual, items: individual)
-                    summary(.protected, items: locked)
-                    summary(.selected, items: chosen)
+                    ForEach(CleanupScope.allCases, id: \.self) { tab in
+                        summary(tab, totals: results.totals[tab] ?? .init())
+                    }
                 }
-                filters(scoped, visible: visible)
-                if scope == .protected, !locked.isEmpty {
+                filters(results, visible: visible)
+                if scope == .protected, !results.reasons.isEmpty {
                     HStack {
                         Picker("Why protected", selection: $lock) {
                             Text("All reasons").tag(nil as CleanupLock?)
                             ForEach(CleanupLock.allCases, id: \.self) { reason in
-                                let matches = locked.filter { $0.lock == reason }
-                                if !matches.isEmpty || lock == reason {
-                                    Text("\(reason.rawValue) · \(matches.count) · \(CleanupScan.sizeEstimate(matches))")
+                                let matches = results.reasons[reason] ?? .init()
+                                if matches.count > 0 || lock == reason {
+                                    Text("\(reason.rawValue) · \(matches.count) · \(matches.estimate)")
                                         .tag(Optional(reason))
                                 }
                             }
@@ -112,6 +139,7 @@ struct CleanerResultsView: View {
                 }
                 if filtering {
                     HStack(spacing: 8) {
+                        if let appFilter { Text(appFilter.name).lineLimit(1).truncationMode(.middle) }
                         Text("\(WorkspaceSummary.count(visible.count, "item", "items")) · \(CleanupScan.sizeEstimate(visible))")
                             .monospacedDigit().fontWeight(.medium)
                         if minimum != .all { Text("· \(minimum.label)") }
@@ -126,6 +154,15 @@ struct CleanerResultsView: View {
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 9) {
+                    if !scan.appCoverage.isEmpty, scope != .selected {
+                        HStack(spacing: 8) {
+                            Button("App Coverage…", systemImage: "square.grid.2x2") { showingCoverage = true }
+                                .buttonStyle(.link)
+                            let checked = scan.appCoverage.count { $0.skipped == nil }
+                            Text("\(checked) of \(scan.appCoverage.count) apps checked")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     if scope != .selected { ScanWarnings(messages: scan.warnings) }
                     if !scan.exclusions.rules.isEmpty, scope != .selected {
                         Button("\(WorkspaceSummary.count(scan.exclusions.rules.count, "exclusion", "exclusions")) · Manage…",
@@ -184,7 +221,7 @@ struct CleanerResultsView: View {
             }.id(scope.rawValue + (category?.rawValue ?? "") + order.rawValue + minimum.label + String(age?.rawValue ?? 0))
             WorkspaceDialogFooter {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(chosen.count) selected · \(CleanupScan.size(CleanupScan.total(chosen)))")
+                    Text("\(chosen.count) selected · \(CleanupScan.size(results.totals[.selected]?.bytes ?? 0))")
                         .font(.headline.monospacedDigit())
                     Text(hidden > 0 ? "\(hidden) outside this view" : "Review before moving to Trash")
                         .font(.caption).foregroundStyle(.secondary)
@@ -195,7 +232,19 @@ struct CleanerResultsView: View {
                     .buttonStyle(.borderedProminent).disabled(chosen.isEmpty)
             }
         }
-        .onChange(of: scope) { _, _ in resetFilters() }
+        .sheet(isPresented: $showingCoverage) {
+            CleanerAppCoverageView(scan: scan) { app, tab in
+                resetFilters()
+                scope = tab
+                appFilter = app
+                showingCoverage = false
+            }
+        }
+        .onChange(of: scope) { _, tab in
+            let app = appFilter
+            resetFilters()
+            if tab != .selected { appFilter = app }
+        }
         .onChange(of: chosen.isEmpty) { _, empty in
             if empty, scope == .selected { scope = scan.firstScope }
         }
@@ -222,6 +271,7 @@ struct CleanerResultsView: View {
     }
 
     private func resetFilters() {
+        appFilter = nil
         category = nil
         search = ""
         minimum = .all
@@ -279,11 +329,11 @@ struct CleanerResultsView: View {
         .help("Open a project-only scan for \(WorkspaceSummary.count(summary.skippedProjects, "project", "projects")).")
     }
 
-    private func summary(_ value: CleanupScope, items: [Item]) -> some View {
+    private func summary(_ value: CleanupScope, totals: CleanupScan.Totals) -> some View {
         let selected = value == scope
         let accent = UpkeepPalette.accent(in: scheme)
-        let size = value == .individual && items.isEmpty && !scan.comparisons.isEmpty ? "Compare" : CleanupScan.sizeEstimate(items)
-        let count = WorkspaceSummary.count(items.count, "item", "items")
+        let size = value == .individual && totals.count == 0 && !scan.comparisons.isEmpty ? "Compare" : totals.estimate
+        let count = WorkspaceSummary.count(totals.count, "item", "items")
         return Button {
             scope = value
         } label: {
@@ -292,7 +342,7 @@ struct CleanerResultsView: View {
                     if !compact { Image(systemName: value.symbol) }
                     Text(value.rawValue).font(.callout.weight(.medium)).lineLimit(1).minimumScaleFactor(0.83)
                     Spacer(minLength: 0)
-                    Text(items.count.formatted()).font(.caption.weight(.semibold).monospacedDigit())
+                    Text(totals.count.formatted()).font(.caption.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.primary.opacity(0.07), in: Capsule())
                 }.foregroundStyle(selected ? accent : .secondary)
@@ -313,17 +363,17 @@ struct CleanerResultsView: View {
         .help(value == .protected ? "Measured protected files. These bytes can’t be selected." : "Show \(count)")
     }
 
-    private func filters(_ items: [Item], visible: [Item]) -> some View {
-        let eligible = Set(visible.filter(\.bulkEligible).map(\.id))
+    private func filters(_ results: Results, visible: [Item]) -> some View {
+        let eligible = scope == .suggested ? Set(visible.lazy.filter(\.bulkEligible).map(\.id)) : []
         let all = !eligible.isEmpty && selection.isSuperset(of: eligible)
         return HStack(spacing: compact ? 7 : 10) {
             Menu {
                 Picker("Category", selection: $category) {
-                    Text("All categories (\(items.count))").tag(nil as CleanupGroup?)
+                    Text("All categories (\(results.scoped.count))").tag(nil as CleanupGroup?)
                     ForEach(CleanupGroup.allCases, id: \.self) { group in
-                        let matches = items.filter { $0.group == group }
-                        if !matches.isEmpty || category == group {
-                            Label("\(group.rawValue) (\(matches.count)) · \(CleanupScan.sizeEstimate(matches))",
+                        let matches = results.categories[group] ?? .init()
+                        if matches.count > 0 || category == group {
+                            Label("\(group.rawValue) (\(matches.count)) · \(matches.estimate)",
                                   systemImage: group.symbol).tag(Optional(group))
                         }
                     }

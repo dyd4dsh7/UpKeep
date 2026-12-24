@@ -2,18 +2,12 @@ import SwiftUI
 
 struct UninstallerView: View {
     @UpkeepStoreReference private var store
-    @UpkeepState private var apps: [InstalledApp]?
+    @UpkeepState private var inventory: UninstallerInventory?
     @UpkeepState private var reload = UUID()
     @UpkeepState private var search = ""
     @UpkeepState private var filter = Filter.all
     @UpkeepState private var sort = Sort.name
-    @UpkeepState private var sizes: [String: Measurement] = [:]
     @UpkeepState private var reviewing: InstalledApp?
-
-    /// A completed measurement can have an unknown size, e.g. a protected app.
-    private struct Measurement {
-        let bytes: Int64?
-    }
 
     private enum Filter: String, CaseIterable {
         case all = "All apps"
@@ -28,8 +22,14 @@ struct UninstallerView: View {
         case newest = "Newest first"
     }
 
-    private func visible(_ apps: [InstalledApp]) -> [InstalledApp] {
+    private func visible(_ inventory: UninstallerInventory) -> [InstalledApp] {
+        let apps = switch sort {
+        case .name: inventory.apps
+        case .largest: inventory.largest ?? inventory.apps
+        case .newest: inventory.newest
+        }
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty && filter == .all { return apps }
         return apps.filter { app in
             guard query.isEmpty || [app.name, app.url.path, app.bundleIdentifier ?? ""].contains(where: {
                 $0.localizedCaseInsensitiveContains(query)
@@ -38,17 +38,7 @@ struct UninstallerView: View {
             case .all: return true
             case .running: return store.isRunningForDisplay(app)
             case .appStore: return app.hasAppStoreReceipt
-            case .protected: return !store.canUninstall(app)
-            }
-        }.sorted { lhs, rhs in
-            switch sort {
-            case .largest where sizes.count == apps.count && sizes[lhs.id]?.bytes != sizes[rhs.id]?.bytes:
-                return (sizes[lhs.id]?.bytes ?? -1) > (sizes[rhs.id]?.bytes ?? -1)
-            case .newest where lhs.installedAt != rhs.installedAt:
-                return (lhs.installedAt ?? .distantPast) > (rhs.installedAt ?? .distantPast)
-            default:
-                let order = lhs.name.localizedStandardCompare(rhs.name)
-                return order == .orderedSame ? lhs.url.path < rhs.url.path : order == .orderedAscending
+            case .protected: return inventory.protectedIDs.contains(app.id)
             }
         }
     }
@@ -58,22 +48,22 @@ struct UninstallerView: View {
             WorkspaceSummary(title: "Uninstaller", detail: "Choose an app or drop one here from Finder to review it.",
                              systemImage: SidebarDestination.uninstaller.headerSystemImage) {
                 Button("Refresh Apps", systemImage: "arrow.clockwise", action: refresh)
-                    .labelStyle(.iconOnly).help("Refresh installed apps").disabled(apps == nil)
+                    .labelStyle(.iconOnly).help("Refresh installed apps").disabled(inventory == nil)
                 RemovalHistoryButton()
             }
-            if let apps {
-                inventory(apps)
+            if let inventory {
+                appList(inventory)
             } else {
                 WorkspaceScanningState(title: "Finding apps…", detail: "Checking the Applications folders on this Mac.")
             }
         }
-        .task(id: reload) {
-            let inventory = await store.installedAppsForUninstall()
-            guard !Task.isCancelled else { return }
-            apps = inventory
+        .task(id: reload) { [reload] in
+            guard let snapshot = await store.installedAppsForUninstall(),
+                  self.reload == reload, !Task.isCancelled else { return }
+            inventory = snapshot
             if let request = store.navigation.finderReview {
                 store.navigation.finderReview = nil
-                guard let app = inventory.first(where: { $0.url.path == request.url.path }),
+                guard let app = snapshot.apps.first(where: { $0.url.path == request.url.path }),
                       store.canUninstall(app),
                       let current = try? CleanerScan.appIdentity(at: app.url),
                       current == (request.identity, request.parent), reviewing == nil else {
@@ -96,18 +86,19 @@ struct UninstallerView: View {
             return true
         }
         .sheet(item: $reviewing) { app in
-            AppRemovalReviewView(app: app, onChanged: refresh)
+            AppRemovalReviewView(app: app, inventory: inventory, measuringList: sort == .largest, onChanged: refresh)
         }
     }
 
     private func refresh() {
-        apps = nil
-        sizes.removeAll()
+        inventory = nil
         reload = UUID()
     }
 
-    private func inventory(_ apps: [InstalledApp]) -> some View {
-        let results = visible(apps)
+    private func appList(_ inventory: UninstallerInventory) -> some View {
+        let results = visible(inventory)
+        let apps = inventory.apps
+        let measured = inventory.sizes.count
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 SettingsSearchField(prompt: "Find an app", text: $search)
@@ -124,11 +115,11 @@ struct UninstallerView: View {
             HStack {
                 WorkspaceSectionLabel(title: "Applications", count: results.count)
                 Spacer()
-                if sort == .largest, sizes.count < apps.count {
-                    ProgressView(value: Double(sizes.count), total: Double(apps.count))
+                if sort == .largest, measured < apps.count {
+                    ProgressView(value: Double(measured), total: Double(apps.count))
                         .frame(width: 72)
                         .accessibilityLabel("App sizes")
-                    Text("Measured \(sizes.count) of \(apps.count)").monospacedDigit()
+                    Text("Measured \(measured) of \(apps.count)").monospacedDigit()
                     Button("Stop") { sort = .name }.controlSize(.small)
                 } else {
                     Label("App data starts unchecked", systemImage: "checkmark.shield")
@@ -146,7 +137,7 @@ struct UninstallerView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(results) { app in
-                            row(app)
+                            row(app, in: inventory)
                             Divider().padding(.leading, 56)
                         }
                     }
@@ -155,32 +146,13 @@ struct UninstallerView: View {
                 .id(filter)
             }
         }
-        .task(id: sort, priority: .utility) {
-            guard sort == .largest, sizes.count < apps.count else { return }
-            await measure(apps.filter { sizes[$0.id] == nil })
+        .task(id: sort == .largest ? ObjectIdentifier(inventory) : nil, priority: .utility) {
+            guard sort == .largest else { return }
+            await inventory.measure()
         }
     }
 
-    // Publish sizes as they arrive but keep rows in place until the last
-    // result. Stopping and switching back resumes the same inventory.
-    private func measure(_ apps: [InstalledApp]) async {
-        await withTaskGroup(of: (String, Int64?).self) { group in
-            var pending = apps.makeIterator()
-            for _ in 0..<2 {
-                guard let app = pending.next() else { break }
-                group.addTask { (app.id, await CleanerScan.appSize(at: app.url)) }
-            }
-            for await (id, bytes) in group {
-                guard !Task.isCancelled else { return }
-                sizes[id] = Measurement(bytes: bytes)
-                if let app = pending.next() {
-                    group.addTask { (app.id, await CleanerScan.appSize(at: app.url)) }
-                }
-            }
-        }
-    }
-
-    private func row(_ app: InstalledApp) -> some View {
+    private func row(_ app: InstalledApp, in inventory: UninstallerInventory) -> some View {
         HStack(spacing: 12) {
             AppIcon(app: app, size: 42)
             VStack(alignment: .leading, spacing: 4) {
@@ -197,13 +169,13 @@ struct UninstallerView: View {
                     .help(app.url.path)
             }
             Spacer(minLength: 0)
-            if sort == .largest, let measurement = sizes[app.id] {
+            if sort == .largest, let measurement = inventory.sizes[app.id] {
                 Text(CleanupScan.size(measurement.bytes)).monospacedDigit().foregroundStyle(.secondary)
             } else if sort == .newest, let date = app.installedAt {
                 Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary)
             }
             RevealFileButton(url: app.url)
-            if store.canUninstall(app) {
+            if !inventory.protectedIDs.contains(app.id) {
                 Button("Review…") { reviewing = app }
                     .accessibilityLabel("Review uninstall of \(app.name)")
                     .disabled(store.isWorking(.applicationUninstall(app.id)))

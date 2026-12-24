@@ -145,6 +145,7 @@ struct DownloadScan {
             if remaining == 0 { entryLimit = true; break }
             if index > 0 { await progress("Checking subfolder \(index) of \(folders.count - 1)…") }
             defer { index += 1 }
+            let initialFiles = files.count
             do {
                 try CleanerFile.withDirectory(folder, listing: true) { fd, info in
                     guard FileIdentity(info) == identity else { throw CleanerFile.Problem.changed }
@@ -206,7 +207,7 @@ struct DownloadScan {
                             continue
                         }
                         let file: CleanerFile
-                        do { file = try CleanerFile.read(url, regularFileOnly: true) }
+                        do { file = try CleanerFile.read(name, in: fd, parent: info, regularFileOnly: true) }
                         catch is CancellationError { throw CancellationError() }
                         catch CleanerFile.Problem.unsafe { summary.excluded += 1; continue }
                         catch {
@@ -226,8 +227,10 @@ struct DownloadScan {
                         files.append(entry)
                     }
                 }
+                guard try CleanerFile.identity(at: folder) == identity else { throw CleanerFile.Problem.changed }
             } catch is CancellationError { throw CancellationError() }
             catch {
+                files.removeLast(files.count - initialFiles)
                 summary.incomplete = true
                 summary.foldersSkipped += 1
                 if case CleanerFile.Problem.denied = error { summary.needsFolderAccess = true }
@@ -265,6 +268,8 @@ struct DownloadScan {
             var budget: Int64 = 8_000_000_000
             let count = bySize.values.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
             var compared = 0
+            var buffer = [UInt8]()
+            var nextUpdate = ContinuousClock.now
             for (size, matches) in bySize.sorted(by: { $0.key < $1.key }) where matches.count > 1 {
                 try Task.checkCancellation()
                 // Unverified groups never fall through to Large files or Archives.
@@ -276,10 +281,13 @@ struct DownloadScan {
                     continue
                 }
                 budget -= size * Int64(matches.count)
-                await progress("Comparing files \(compared + 1)–\(compared + matches.count) of \(count)…")
+                if .now >= nextUpdate {
+                    await progress("Comparing files \(compared + 1)–\(compared + matches.count) of \(count)…")
+                    nextUpdate = .now + .milliseconds(100)
+                }
                 compared += matches.count
                 do {
-                    let verified = try compare(batch)
+                    let verified = try compare(batch, buffer: &buffer)
                     result.items += verified
                     summary.withoutCopy += matches.count - verified.count - Set(verified.compactMap { $0.keeper?.url.path }).count
                 } catch is CancellationError { throw CancellationError() }
@@ -315,6 +323,12 @@ struct DownloadScan {
     /// Compare the complete size group before releasing any of its members.
     /// Reserve one copy for each distinct digest across all file categories.
     func compare(_ batch: DuplicateComparison, progress: ((Int64) -> Void)? = nil) throws -> [AppDataLocator.Item] {
+        var buffer = [UInt8]()
+        return try compare(batch, buffer: &buffer, progress: progress)
+    }
+
+    private func compare(_ batch: DuplicateComparison, buffer: inout [UInt8],
+                         progress: ((Int64) -> Void)? = nil) throws -> [AppDataLocator.Item] {
         guard batch.rules == rules, batch.location.path == root.path, batch.files.count > 1 else {
             throw CleanerFile.Problem.changed
         }
@@ -324,12 +338,13 @@ struct DownloadScan {
         var finished: Int64 = 0
         var parents = Set<String>()
         for file in batch.files {
+            try Task.checkCancellation()
             let parent = file.url.deletingLastPathComponent().path
             if parents.insert(parent).inserted, !batch.location.allows(file.url, in: library) {
                 throw CleanerFile.Problem.changed
             }
             guard eligible(file, as: .duplicate), Self.localFile(file.url) else { throw CleanerFile.Problem.changed }
-            let hash = try digest(file) { bytes in progress?(finished + bytes) }
+            let hash = try digest(file, buffer: &buffer) { bytes in progress?(finished + bytes) }
             if let keeper = originals[hash] {
                 keepers.insert(keeper.url.path)
                 copies.append(item(file, location: batch.location, source: .duplicate, keeper: keeper))
@@ -370,17 +385,18 @@ struct DownloadScan {
               item.downloadRules == rules, Self.localFile(item.url), eligible(chosen, as: item.source)
         else { throw CleanerFile.Problem.unsafe }
         if item.source == .duplicate {
+            var buffer = [UInt8]()
             guard let keeper = item.keeper, keeper.file.identity != file.identity,
                   location.allows(keeper.url, in: library), Self.localFile(keeper.url),
                   eligible(keeper, as: .duplicate), keeper.file.logicalSize == file.logicalSize,
-                  try digest(chosen) == digest(keeper) else { throw CleanerFile.Problem.changed }
+                  try digest(chosen, buffer: &buffer) == digest(keeper, buffer: &buffer) else { throw CleanerFile.Problem.changed }
         }
         try CleanerFile.checkClosed(item.url)
     }
 
     // Read bounded chunks from a pinned descriptor only for potential matches.
     // Check metadata at both ends, including after the final read.
-    private func digest(_ entry: DownloadKeeper, progress: ((Int64) -> Void)? = nil) throws -> SHA256.Digest {
+    private func digest(_ entry: DownloadKeeper, buffer: inout [UInt8], progress: ((Int64) -> Void)? = nil) throws -> SHA256.Digest {
         try entry.file.checkRoot(entry.url)
         let fd = open(entry.url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard fd >= 0 else { throw CleanerFile.Problem.unavailable }
@@ -394,11 +410,12 @@ struct DownloadScan {
         let resourceBytes = fgetxattr(fd, "com.apple.ResourceFork", nil, 0, 0, 0)
         guard resourceBytes == 0 || (resourceBytes < 0 && errno == ENOATTR) else { throw CleanerFile.Problem.unsafe }
         var hash = SHA256()
-        var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
+        if buffer.isEmpty { buffer = [UInt8](repeating: 0, count: 1024 * 1024) }
         var remaining = info.st_size
         while remaining > 0 {
             try Task.checkCancellation()
             let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, min($0.count, Int(remaining))) }
+            if count < 0 && errno == EINTR { continue }
             guard count > 0 else { throw CleanerFile.Problem.changed }
             buffer.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
             remaining -= Int64(count)

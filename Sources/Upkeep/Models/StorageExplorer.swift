@@ -3,7 +3,9 @@ import Foundation
 /// Disjoint, local storage areas. The raw keys, never folder or device
 /// names, identify the totals kept between on-demand scans.
 enum StorageArea: String, CaseIterable, Sendable {
-    case applications, userApplications, caches, logs, xcode, simulators, archives
+    // Give even a single worker two quick locations first. On normal
+    // power, the deep simulator tree can then overlap the remaining work.
+    case userApplications, logs, simulators, caches, applications, xcode, archives
     case pnpm, bun, npm, npx, corepack, recovery
 
     var title: String {
@@ -169,11 +171,16 @@ enum StorageRequest: Sendable {
 }
 
 struct StorageListing: Sendable {
+    enum FolderAction: Sendable { case projectOutput, largeFiles }
+
     let request: StorageRequest
     let entries: [StorageEntry]
     let notices: [String]
     let date = Date()
-    // One level of the current, fully measured overview. These snapshots
+    var folderAction: FolderAction?
+
+    // A complete first-level listing can contain lower estimates for individual
+    // children. Preserve their warnings in these in-memory snapshots, which
     // are never persisted or used as authorization for Cleaner.
     var breakdowns: [StorageArea: StorageListing] = [:]
 }

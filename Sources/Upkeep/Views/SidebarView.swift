@@ -33,6 +33,7 @@ struct UpkeepSidebarView: View {
         return List(selection: $store.navigation.selection) {
             Section {
                 item(.dashboard)
+                item(.monitor)
                 item(.storage)
                 item(.cleaner)
                 item(.uninstaller)
@@ -235,6 +236,7 @@ struct UpkeepSidebarView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(destination.rawValue)
         .accessibilityValue(destination == .dashboard ? "Mac activity" :
+            destination == .monitor ? "Menu bar and monitoring settings" :
             destination == .storage ? "Explore disk usage" :
             destination == .cleaner ? "Review storage" :
             destination == .uninstaller ? "Review installed apps" :

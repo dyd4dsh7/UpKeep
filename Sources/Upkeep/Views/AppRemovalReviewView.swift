@@ -9,8 +9,11 @@ struct AppRemovalReviewView: View {
     var app: InstalledApp?
     var package: HomebrewPackage?
     var selected: [AppDataLocator.Item] = []
+    var inventory: UninstallerInventory?
+    var measuringList = false
     var onChanged: () -> Void = {}
     @UpkeepState private var review: UninstallReview?
+    @UpkeepState private var appSize: UninstallerInventory.Measurement?
     @UpkeepState private var selection: Set<String> = []
     @UpkeepState private var request: CleanupRequest?
     @UpkeepState private var error: String?
@@ -53,9 +56,20 @@ struct AppRemovalReviewView: View {
             if let app {
                 do {
                     let snapshot = try await store.reviewUninstall(app, package: package)
-                    if !Task.isCancelled { review = snapshot }
+                    guard !Task.isCancelled else { return }
+                    review = snapshot
+                    // Let the user inspect the verified choices immediately.
+                    // Dismissing the sheet also cancels its optional size walk.
+                    guard !measuringList, inventory?.sizes[app.id] == nil else { return }
+                    let size = await UninstallerInventory.Measurement.read(snapshot.app.url, matching: snapshot)
+                    guard !Task.isCancelled else { return }
+                    appSize = size
+                    inventory?.remember(size, for: snapshot)
                 } catch is CancellationError { return }
-                catch { self.error = error.localizedDescription }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    self.error = error.localizedDescription
+                }
             } else {
                 request = CleanupRequest(uninstall: nil, items: selected)
             }
@@ -118,7 +132,10 @@ struct AppRemovalReviewView: View {
                 HStack {
                     Text(app.name).font(.headline).lineLimit(2).help(app.name)
                     Spacer(minLength: 0)
-                    Text(CleanupScan.size(review.bytes)).monospacedDigit()
+                    let size = inventory?.sizes[app.id] ?? appSize
+                    Text(size.map { CleanupScan.size($0.bytes(for: review)) } ?? "Measuring…")
+                        .monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                        .help("Estimated size of this app on disk")
                 }
                 Text(app.url.path).font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled).foregroundStyle(.secondary)
@@ -193,6 +210,7 @@ struct AppRemovalReviewView: View {
             items.contains { $0.source.isPersonalFile } ? "personal files" : nil,
             items.contains { $0.source == .project } ? "project caches" : nil,
             items.contains { $0.report == .actions } ? "workflow logs" : nil,
+            items.contains(where: \.additionalAppLocation) ? "additional app caches or logs" : nil,
             items.contains { $0.developer?.isArchive == true } ? "Homebrew downloads" : nil,
             items.contains { $0.group == .games } ? "game caches" : nil
         ].compactMap { $0 }

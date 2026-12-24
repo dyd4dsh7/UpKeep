@@ -251,9 +251,31 @@ final class AppSettings: ObservableObject {
     @Published var checkOnLaunch: Bool { didSet { save(checkOnLaunch, "checkOnLaunch") } }
     @Published var refreshInterval: RefreshInterval { didSet { save(refreshInterval.rawValue, "refreshInterval") } }
     @Published var dailyRefreshTimeMinutes: Int { didSet { save(dailyRefreshTimeMinutes, "dailyRefreshTimeMinutes") } }
-    @Published var showMenuBarItem: Bool { didSet { save(showMenuBarItem, "showMenuBarItem") } }
+    @Published var monitorLayouts: [MonitorSlot: MonitorLayout] = [:] {
+        didSet {
+            if let data = try? JSONEncoder().encode(monitorLayouts) { save(data, "monitorLayouts.v1") }
+        }
+    }
+    @Published var previousMonitorLayout: MonitorLayout?
+    var startsInMenuBar: Bool { showMenuBarItem && monitorPreferences.menuOnly && hasCompletedSetup }
+    @Published var monitorPreferences: MonitorPreferences {
+        didSet {
+            if let data = try? JSONEncoder().encode(monitorPreferences) { save(data, "monitorPreferences.v1") }
+        }
+    }
+    @Published var showMenuBarItem: Bool {
+        didSet {
+            save(showMenuBarItem, "showMenuBarItem")
+            if !showMenuBarItem && monitorPreferences.menuOnly { monitorPreferences.menuOnly = false }
+        }
+    }
     @Published var showMenuBarCount: Bool { didSet { save(showMenuBarCount, "showMenuBarCount") } }
-    @Published var menuBarMetric: MenuBarMetric { didSet { save(menuBarMetric.rawValue, "menuBarMetric") } }
+    @Published var menuBarMetrics: Set<MenuBarMetric> {
+        didSet { save(MenuBarMetric.allCases.filter(menuBarMetrics.contains).map(\.rawValue), "menuBarMetrics") }
+    }
+    @Published var stackMenuReadings: Bool { didSet { save(stackMenuReadings, "stackMenuReadings") } }
+    @Published var useMenuSymbols: Bool { didSet { save(useMenuSymbols, "useMenuSymbols") } }
+    @Published var compactMenuDashboard: Bool { didSet { save(compactMenuDashboard, "compactMenuDashboard") } }
     @Published var showDockBadge: Bool { didSet { save(showDockBadge, "showDockBadge") } }
     @Published var notificationsEnabled: Bool { didSet { save(notificationsEnabled, "notificationsEnabled") } }
     @Published var automaticUpdates: AutomaticUpdateScope { didSet { save(automaticUpdates.rawValue, "automaticUpdates") } }
@@ -323,6 +345,8 @@ final class AppSettings: ObservableObject {
             "dailyRefreshTimeMinutes": 9 * 60,
             "showMenuBarItem": true,
             "showMenuBarCount": true,
+            "stackMenuReadings": true,
+            "compactMenuDashboard": true,
             "showDockBadge": true,
             "notificationsEnabled": false,
             "automaticUpdates": AutomaticUpdateScope.off.rawValue,
@@ -349,7 +373,15 @@ final class AppSettings: ObservableObject {
         dailyRefreshTimeMinutes = defaults.integer(forKey: "dailyRefreshTimeMinutes")
         showMenuBarItem = defaults.bool(forKey: "showMenuBarItem")
         showMenuBarCount = defaults.bool(forKey: "showMenuBarCount")
-        menuBarMetric = MenuBarMetric(rawValue: defaults.string(forKey: "menuBarMetric") ?? "") ?? .off
+        menuBarMetrics = MenuBarMetric.saved(in: defaults)
+        monitorPreferences = MonitorPreferences.saved(in: defaults)
+        if let data = defaults.data(forKey: "monitorLayouts.v1"),
+           let layouts = try? JSONDecoder().decode([MonitorSlot: MonitorLayout].self, from: data) {
+            monitorLayouts = layouts
+        }
+        stackMenuReadings = defaults.bool(forKey: "stackMenuReadings")
+        useMenuSymbols = defaults.bool(forKey: "useMenuSymbols")
+        compactMenuDashboard = defaults.bool(forKey: "compactMenuDashboard")
         showDockBadge = defaults.bool(forKey: "showDockBadge")
         notificationsEnabled = defaults.bool(forKey: "notificationsEnabled")
         automaticUpdates = AutomaticUpdateScope(rawValue: defaults.string(forKey: "automaticUpdates") ?? "") ?? .off

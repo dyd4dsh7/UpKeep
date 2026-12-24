@@ -2,9 +2,9 @@ import AppKit
 
 @MainActor
 extension UpkeepStore {
-    private func cleanerInventory(for groups: Set<CleanupGroup>? = nil) async throws -> CleanerScan {
+    private func cleanerInventory(for groups: Set<CleanupGroup>? = nil, includeHistory: Bool = true) async throws -> CleanerScan {
         let needsApps = groups?.isDisjoint(with: [.caches, .games, .logs, .leftovers]) != true
-        let needsHistory = groups?.contains(.leftovers) != false
+        let needsHistory = includeHistory && groups?.contains(.leftovers) != false
         let checkTools = groups?.isDisjoint(with: [.developer, .xcode]) == false
         let checkProjects = groups?.contains(.projects) == true
         // Personal file scans skip app discovery and process enumeration.
@@ -12,15 +12,18 @@ extension UpkeepStore {
             return CleanerScan(library: dependencies.appDataLibrary, apps: [],
                                running: RunningApplications(identifiers: [], paths: []), history: [])
         }
-        async let localApps = needsApps ? dependencies.applicationDiscovery.discover() : []
+        let discovery = dependencies.applicationDiscovery
+        async let inventory = !needsApps ? AppDiscovery.Inventory()
+            : discovery.discoverForCleanup(ownersOnly: groups != nil)
         async let records = needsHistory ? dependencies.history.records() : []
         async let active = dependencies.applicationLifecycle.runningApplications()
             .includingHelpers(checkTools: checkTools, checkProjects: checkProjects)
-        return try await CleanerScan(library: dependencies.appDataLibrary, apps: localApps, running: active, history: records)
+        return try await CleanerScan.snapshot(library: dependencies.appDataLibrary, inventory: inventory,
+                                              running: active, history: records)
     }
 
-    func installedAppsForUninstall() async -> [InstalledApp] {
-        await dependencies.applicationDiscovery.discover()
+    func installedAppsForUninstall() async -> UninstallerInventory? {
+        await UninstallerInventory.load(dependencies.applicationDiscovery)
     }
 
     func scanForCleanup(_ options: CleanerOptions, progress: CleanerScan.Progress) async throws -> CleanupScan {
@@ -49,7 +52,8 @@ extension UpkeepStore {
               let path = owner.appPath, let identity = owner.appIdentity,
               let app = await dependencies.applicationDiscovery.discover(at: URL(fileURLWithPath: path)),
               app.url.path == path, !app.isUpkeep, app.bundleIdentifier == owner.identifier,
-              item.kind.allows(item.url, identifier: owner.identifier, library: dependencies.appDataLibrary)
+              item.kind.allows(item.url, identifier: owner.identifier, library: dependencies.appDataLibrary,
+                               electron: owner.electronProfile)
         else { throw CleanerFile.Problem.unsafe }
         let result: Result<Void, Error> = await mutationCoordinator.withAccess(
             to: mutationTargets(for: app), otherwise: .failure(CleanerError.inUse)
@@ -73,7 +77,10 @@ extension UpkeepStore {
     func reviewUninstall(_ app: InstalledApp, package: HomebrewPackage? = nil,
                          includeData: Bool = true) async throws -> UninstallReview {
         guard canUninstall(app) else { throw CleanerFile.Problem.unsafe }
-        let inventory = try await cleanerInventory()
+        // Review checks current ownership. Historical receipts are only
+        // relevant to the separate leftovers scan and move validation.
+        let inventory = try await cleanerInventory(includeHistory: false)
+        try Task.checkCancellation()
         guard let current = inventory.apps.first(where: { $0.url.path == app.url.path }),
               current.id == app.id, current.installedVersion == app.installedVersion,
               current.buildVersion == app.buildVersion, current.installedAt == app.installedAt,
@@ -166,7 +173,7 @@ extension UpkeepStore {
         var stopped = false
         if let review {
             do {
-                let destination = try await removeReviewedApp(review)
+                let destination = try await removeReviewedApp(review, profile: request.items.compactMap(\.owner.electronProfile).first)
                 result.removedApp = true
                 record.trashedItems?[0].trashPath = destination?.path ?? ""
                 record.trashedItems?[0].outcome = review.cask != nil ? .homebrew : destination == nil ? .finder : .moved
@@ -226,7 +233,7 @@ extension UpkeepStore {
         return result
     }
 
-    private func removeReviewedApp(_ review: UninstallReview) async throws -> URL? {
+    private func removeReviewedApp(_ review: UninstallReview, profile: ElectronCacheProfile?) async throws -> URL? {
         let app = review.app
         guard review.manualQuitReason == nil else { throw CleanerError.running }
         try await checkInstallation(review)
@@ -246,6 +253,11 @@ extension UpkeepStore {
             guard !active.contains(app),
                   app.bundleIdentifier.map({ active.usesAppData(identifier: $0, path: app.url.path) }) != true
             else { throw CleanerError.running }
+        }
+        if let profile {
+            let current = try await dependencies.applicationDiscovery.discoverForCleanup(ownersOnly: true)
+            guard !current.incomplete else { throw CleanerError.shared }
+            try await profile.recheck(app, among: current.apps, library: dependencies.appDataLibrary)
         }
         guard try CleanerScan.appIdentity(at: app.url) == (review.identity, review.parent)
         else { throw CleanerFile.Problem.changed }
@@ -305,7 +317,7 @@ extension UpkeepStore {
                 try await revalidate()
                 try await CleanerScan.verifyFile(item, library: inventory.library)
                 try Task.checkCancellation()
-                try CleanerScan.checkAtMove(item, respectExclusions: uninstall == nil)
+                try CleanerScan.checkAtMove(item, library: inventory.library, respectExclusions: uninstall == nil)
                 return try await withCheckedThrowingContinuation { continuation in
                     NSWorkspace.shared.recycle([item.url]) { destinations, failure in
                         if let destination = destinations.first(where: { $0.key.path == item.id })?.value {
@@ -353,7 +365,8 @@ extension UpkeepStore {
             }
             return
         }
-        let matches = inventory.apps.filter { $0.bundleIdentifier?.caseInsensitiveCompare(id) == .orderedSame }
+        guard !inventory.incompleteInventory else { throw CleanerError.shared }
+        let matches = inventory.installed[id.lowercased()] ?? []
         let reviewedPath: String
         if let uninstall {
             guard owner.appPath == uninstall.app.url.path, owner.appIdentity == uninstall.identity,
@@ -368,6 +381,7 @@ extension UpkeepStore {
             else { throw CleanerError.shared }
             if let locations = SignedAppLocations(id), locations.allows(item.url, kind: item.kind, library: inventory.library),
                !locations.verifies(current.url) { throw CleanerError.shared }
+            try await owner.electronProfile?.recheck(current, among: inventory.apps, library: inventory.library)
             reviewedPath = path
         } else {
             guard matches.isEmpty, let receipt = inventory.history.first(where: {
@@ -376,9 +390,12 @@ extension UpkeepStore {
                   [.moved, .finder, .homebrew].contains(first.outcome), receipt.retainedData?[item.id] == item.file?.identity,
                   CleanerScan.formerAppIsAbsent(first.originalPath)
             else { throw CleanerError.shared }
+            if let profile = owner.electronProfile, profile != first.electronProfile { throw CleanerError.shared }
             reviewedPath = first.originalPath
         }
-        guard !CleanerScan.otherCopy(of: id, except: reviewedPath) else { throw CleanerError.shared }
+        guard !CleanerScan.otherCopy(of: id, except: reviewedPath),
+              !inventory.conflictingOwner(item.url, kind: item.kind, identifier: id)
+        else { throw CleanerError.shared }
         let running = try await dependencies.applicationLifecycle.runningApplications().includingHelpers()
         guard !running.usesAppData(identifier: id, path: reviewedPath) else { throw CleanerError.running }
     }
@@ -407,12 +424,20 @@ private extension CleanerScan {
     private static func verifySnapshot(_ item: Item, library: URL) throws {
         let id = item.owner.identifier
         guard item.selectable, let file = item.file,
-              item.source.allows(item.url, owner: id, library: library, location: item.fileLocation),
-              item.source != .application || item.kind.allows(item.url, identifier: id, library: library),
+              item.source.allows(item.url, owner: id, library: library, location: item.fileLocation, electron: item.owner.electronProfile),
+              item.source != .application || item.kind.allows(item.url, identifier: id, library: library, electron: item.owner.electronProfile),
               file.identity.device == (try CleanerFile.identity(at: library))?.device else { throw CleanerFile.Problem.unsafe }
         guard try CleanerFile.identity(at: item.url) != nil else { throw CleanerFile.Problem.missing }
         try file.checkRoot(item.url)
+        if item.source == .application {
+            try item.kind.validateStandardFile(file, url: item.url, identifier: id)
+        }
         var rule = SignedAppLocations.entryRule(for: item.url, library: library)
+        if let profile = item.owner.electronProfile {
+            guard item.source == .application, file.isDirectory,
+                  let store = profile.store(at: item.url, owner: id, library: library) else { throw CleanerFile.Problem.unsafe }
+            rule = store.entries
+        }
         if item.source == .project {
             guard let project = item.project, file.isDirectory != project.kind.isFile, project.manifest.device == file.identity.device,
                   project == ProjectCache.match(item.url, library: library) else { throw CleanerFile.Problem.changed }
@@ -437,16 +462,20 @@ private extension CleanerScan {
         // without suspension or a return to the main actor in between.
         try verifySnapshot(item, library: library)
         try Task.checkCancellation()
-        try checkAtMove(item, respectExclusions: respectExclusions)
+        try checkAtMove(item, library: library, respectExclusions: respectExclusions)
         var destination: NSURL?
         try FileManager.default.trashItem(at: item.url, resultingItemURL: &destination)
         return destination as URL?
     }
 
-    static func checkAtMove(_ item: Item, respectExclusions: Bool) throws {
+    static func checkAtMove(_ item: Item, library: URL, respectExclusions: Bool) throws {
         guard let file = item.file else { throw CleanerFile.Problem.unsafe }
         if respectExclusions && CleanerExclusions.saved.excludes(item) { throw CleanerFile.Problem.changed }
-        if item.source == .developer || item.source == .project { try CleanerFile.checkClosed(item.url) }
+        try item.owner.electronProfile?.validate(item.url, in: library, requireIdle: true)
+        if item.source == .developer || item.source == .project
+            || (item.source == .application && item.kind == .log && !file.isDirectory) {
+            try CleanerFile.checkClosed(item.url)
+        }
         if let keeper = item.keeper { try keeper.file.checkRoot(keeper.url) }
         try file.checkRoot(item.url)
         try item.project?.checkDevelopmentLock()
@@ -475,12 +504,14 @@ private extension CleanupRequest {
         var entries: [TrashedItem] = []
         if let uninstall {
             entries.append(TrashedItem(originalPath: uninstall.app.url.path, trashPath: "",
-                identity: uninstall.identity, parent: uninstall.parent, owner: uninstall.app.bundleIdentifier, outcome: .pending))
+                identity: uninstall.identity, parent: uninstall.parent, owner: uninstall.app.bundleIdentifier,
+                electronProfile: uninstall.data.items.compactMap(\.owner.electronProfile).first, outcome: .pending))
         }
         entries += items.map {
             TrashedItem(originalPath: $0.url.path, trashPath: "", identity: $0.file?.identity,
                         parent: $0.file?.parent, owner: $0.source.hasAppOwner ? $0.owner.identifier : nil,
-                        cleanupSource: $0.source, fileLocation: $0.fileLocation, outcome: .pending)
+                        cleanupSource: $0.source, fileLocation: $0.fileLocation,
+                        electronProfile: $0.owner.electronProfile, outcome: .pending)
         }
         let app = uninstall?.app
         let retained = uninstall?.data.items.reduce(into: [String: FileIdentity]()) { values, item in

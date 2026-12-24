@@ -19,12 +19,21 @@ enum MacActivity: String {
         switch self {
         case .cpu: "Share of time spent working across all logical processors. User includes low-priority work."
         case .memory: "Estimated RAM in use, excluding reusable file caches. Memory pressure is reported separately by macOS."
-        case .network: "Wi-Fi and Ethernet traffic, including local transfers. Loopback and VPN tunnels are excluded."
+        case .network: "Traffic on the selected connection, including local transfers. All Wi-Fi & Ethernet excludes loopback and VPN tunnels."
         case .disk: "Read and write traffic across all reporting block storage devices, including external disks."
         }
     }
 
     var isTransfer: Bool { self == .network || self == .disk }
+
+    func tint(in scheme: ColorScheme) -> Color {
+        switch self {
+        case .cpu: UpkeepPalette.accent(in: scheme)
+        case .memory: .purple
+        case .network: scheme == .dark ? .teal : Color(red: 0, green: 0.48, blue: 0.52)
+        case .disk: scheme == .dark ? .orange : Color(red: 0.78, green: 0.35, blue: 0.04)
+        }
+    }
 
     func primary(_ reading: MacReading) -> Double? {
         switch self {
@@ -45,9 +54,9 @@ enum MacActivity: String {
 }
 
 struct MacActivityCard: View {
-    let activity: MacActivity
-    let readings: [MacReading]
-    let duration: TimeInterval
+    let series: MacActivityChart
+    private var activity: MacActivity { series.activity }
+    private var readings: [MacReading] { series.readings }
     let sampling: Bool
     @Binding var inspection: Date?
     let showApps: () -> Void
@@ -56,20 +65,11 @@ struct MacActivityCard: View {
     @UpkeepState private var showingDetails = false
     @FocusState private var graphFocused: Bool
 
-    private var tint: Color {
-        switch activity {
-        case .cpu: UpkeepPalette.accent(in: scheme)
-        case .memory: .purple
-        case .network: scheme == .dark ? .teal : Color(red: 0, green: 0.48, blue: 0.52)
-        case .disk: scheme == .dark ? .orange : Color(red: 0.78, green: 0.35, blue: 0.04)
-        }
-    }
+    private var tint: Color { activity.tint(in: scheme) }
 
     private func nearest(to selection: Date?) -> MacReading? {
         guard let selection, let first = readings.first, selection >= first.date else { return nil }
-        let nearest = readings.min { abs($0.date.timeIntervalSince(selection)) < abs($1.date.timeIntervalSince(selection)) }
-        guard let nearest, abs(nearest.date.timeIntervalSince(selection)) <= 3 else { return nil }
-        return nearest
+        return MonitorHistory.nearest(to: selection, in: readings, duration: series.duration)
     }
 
     private func step(forward: Bool) {
@@ -85,10 +85,9 @@ struct MacActivityCard: View {
     var body: some View {
         let point = nearest(to: inspection ?? hover)
         let reading = point ?? readings.last
-        let peak = readings.reduce(0.0) {
-            max($0, activity.primary($1) ?? 0, activity.secondary($1) ?? 0)
-        }
-        VStack(alignment: .leading, spacing: 9) {
+        var chart = series
+        chart.selected = point
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
                 Image(systemName: activity.symbol)
                     .foregroundStyle(tint)
@@ -114,20 +113,20 @@ struct MacActivityCard: View {
                     .popover(isPresented: $showingDetails, arrowEdge: .leading) {
                         coreUsage(readings.last?.cpu?.cores ?? [])
                     }
-                } else if activity == .memory, let memory = reading?.memory {
+                } else if activity == .memory, let reading, reading.memory != nil {
                     Button {
                         showingDetails = true
                     } label: {
-                        Label(memory.pressure.map { "\($0) pressure" } ?? "Details", systemImage: "info.circle")
+                        Label(reading.pressure.map { "\($0) pressure" } ?? "Details", systemImage: "info.circle")
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .help("Show memory pressure, wired memory, compression and swap")
                     .popover(isPresented: $showingDetails, arrowEdge: .leading) {
-                        memoryDetails(memory)
+                        memoryDetails(reading)
                     }
-                } else if activity.isTransfer, peak > 0 {
-                    Text("Peak \(MacReading.rate(peak))")
+                } else if activity.isTransfer, chart.peak > 0 {
+                    Text("Peak \(MacReading.rate(chart.peak))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .help("Highest rate in either direction during the visible history")
@@ -141,7 +140,7 @@ struct MacActivityCard: View {
                 .minimumScaleFactor(0.8)
                 .frame(height: 34, alignment: .leading)
                 .accessibilityElement(children: .combine)
-            graph(selected: point, peak: peak)
+            graph(chart)
                 .frame(height: 48)
         }
         .padding(UpkeepLayout.cardPadding)
@@ -164,14 +163,11 @@ struct MacActivityCard: View {
                 mainValue(MacReading.ram(reading?.memory?.used))
                 Text("of \(MacReading.ram(reading?.memory?.total))").foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                detail("Swap", MacReading.ram(reading?.memory?.swap))
+                detail("Swap", MacReading.ram(reading?.swap))
             }
         case .network, .disk:
-            let network = activity == .network
-            HStack(spacing: 12) {
-                transfer(network ? "Download" : "Read", value: reading.flatMap(activity.primary), secondary: false)
-                transfer(network ? "Upload" : "Write", value: reading.flatMap(activity.secondary), secondary: true)
-            }
+            MacTransferRates(activity: activity, reading: reading)
+                .font(.system(size: 17, weight: .semibold))
         }
     }
 
@@ -191,103 +187,30 @@ struct MacActivityCard: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func transfer(_ label: String, value: Double?, secondary: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 5) {
-                Path { line in
-                    line.move(to: CGPoint(x: 0, y: 1))
-                    line.addLine(to: CGPoint(x: 15, y: 1))
-                }
-                .stroke(secondary ? Color.secondary : tint,
-                        style: StrokeStyle(lineWidth: 2, dash: secondary ? [3, 2] : []))
-                .frame(width: 15, height: 2)
-                Text(label).font(.caption).foregroundStyle(.secondary)
-            }
-            Text(MacReading.rate(value)).font(.system(size: 17, weight: .semibold))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func graph(selected: MacReading?, peak: Double) -> some View {
-        let end = readings.last?.date ?? Date()
-        let span = min(duration, max(10, end.timeIntervalSince(readings.first?.date ?? end)))
-        let start = end.addingTimeInterval(-span)
-        let maxValue = activity.isTransfer ? max(1, peak) : 1
+    private func graph(_ chart: MacActivityChart) -> some View {
+        let selected = chart.selected
         let available = (selected ?? readings.last).flatMap(activity.primary) != nil
         let missing: String
         if selected != nil { missing = "No reading at this time" }
         else if !sampling { missing = "Paused" }
-        else if readings.last?.startsInterval != false { missing = "Sampling…" }
+        else if readings.last?.sampling != false { missing = "Sampling…" }
         else { missing = "Reading unavailable" }
         return GeometryReader { geometry in
-            // Draw a bounded path per series instead of creating a view and
-            // accessibility node for every sample on every refresh.
-            Canvas { context, size in
-                func x(_ date: Date) -> CGFloat { size.width * date.timeIntervalSince(start) / span }
-                func y(_ value: Double) -> CGFloat { size.height * (1 - value / maxValue) }
-                var guides = Path()
-                for height in [0.0, size.height / 2, size.height] {
-                    guides.move(to: CGPoint(x: 0, y: height))
-                    guides.addLine(to: CGPoint(x: size.width, y: height))
-                }
-                context.stroke(guides, with: .color(.primary.opacity(0.09)), lineWidth: 0.7)
-                var line = Path(), fill = Path(), secondary = Path()
-                var lastX: CGFloat?
-                for reading in readings {
-                    let currentX = x(reading.date)
-                    let value = activity.primary(reading)
-                    // Missing readings and restarts leave a gap, never a
-                    // fabricated line through a paused period.
-                    if reading.startsInterval || value == nil {
-                        if let lastX { fill.addLine(to: CGPoint(x: lastX, y: size.height)) }
-                        lastX = nil
-                    }
-                    guard let value else { continue }
-                    let point = CGPoint(x: currentX, y: y(value))
-                    if lastX == nil {
-                        line.move(to: point)
-                        fill.move(to: CGPoint(x: currentX, y: size.height))
-                    } else {
-                        line.addLine(to: point)
-                    }
-                    fill.addLine(to: point)
-                    if let other = activity.secondary(reading) {
-                        let point = CGPoint(x: currentX, y: y(other))
-                        if lastX == nil { secondary.move(to: point) } else { secondary.addLine(to: point) }
-                    }
-                    lastX = currentX
-                }
-                if let lastX { fill.addLine(to: CGPoint(x: lastX, y: size.height)) }
-                let color = tint
-                let gradient = Gradient(colors: [color.opacity(0.24), color.opacity(0.03)])
-                context.fill(fill, with: .linearGradient(gradient, startPoint: .zero,
-                                                         endPoint: CGPoint(x: 0, y: size.height)))
-                context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.7, lineJoin: .round))
-                context.stroke(secondary, with: .color(.secondary),
-                               style: StrokeStyle(lineWidth: 1.5, lineJoin: .round, dash: [4, 3]))
-                if let selected {
-                    let position = x(selected.date)
-                    context.fill(Path(CGRect(x: position, y: 0, width: 1, height: size.height)),
-                                 with: .color(.secondary.opacity(0.65)))
-                    if let value = activity.primary(selected) {
-                        context.fill(Path(ellipseIn: CGRect(x: position - 3, y: y(value) - 3, width: 6, height: 6)),
-                                     with: .color(color))
-                    }
-                }
-            }
+            chart
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
                 case let .active(location):
                     if inspection == nil {
-                        hover = start.addingTimeInterval(span * location.x / max(1, geometry.size.width))
+                        let date = chart.start.addingTimeInterval(chart.span * location.x / max(1, geometry.size.width))
+                        let sample = nearest(to: date)?.date
+                        if hover != sample { hover = sample }
                     }
                 case .ended: hover = nil
                 }
             }
             .onTapGesture { location in
-                let date = start.addingTimeInterval(span * location.x / max(1, geometry.size.width))
+                let date = chart.start.addingTimeInterval(chart.span * location.x / max(1, geometry.size.width))
                 let point = nearest(to: date)?.date
                 graphFocused = true
                 hover = nil
@@ -307,7 +230,7 @@ struct MacActivityCard: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(activity.rawValue) history")
-        .accessibilityValue(available ? historyValue(selected: selected, peak: peak) : missing)
+        .accessibilityValue(available ? historyValue(selected: selected, peak: chart.peak) : missing)
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: step(forward: true)
@@ -339,36 +262,18 @@ struct MacActivityCard: View {
     private func coreUsage(_ cores: [Double?]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Logical processors").font(.headline)
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(cores.indices, id: \.self) { index in
-                        HStack(spacing: 6) {
-                            Text("\(index + 1)").foregroundStyle(.secondary).frame(width: 20, alignment: .trailing)
-                            ProgressView(value: cores[index] ?? 0)
-                            Text(MacReading.percent(cores[index])).frame(width: 40, alignment: .trailing)
-                        }
-                        .font(.callout.monospacedDigit())
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Processor \(index + 1)")
-                        .accessibilityValue(MacReading.percent(cores[index]))
-                    }
-                }
-            }
-            .frame(height: min(300, 25 * CGFloat((cores.count + 1) / 2)))
+            if let cpu = readings.last?.cpu { CoreGroupReadings(cpu: cpu) }
+            MacProcessorGrid(cores: cores)
             appButton
         }
         .padding(16)
         .frame(width: 360)
     }
 
-    private func memoryDetails(_ memory: MacReading.Memory) -> some View {
+    private func memoryDetails(_ reading: MacReading) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Memory").font(.headline)
-            memoryRow("Pressure", memory.pressure ?? "Unavailable")
-            memoryRow("Wired", MacReading.ram(memory.wired))
-            memoryRow("Compressed", MacReading.ram(memory.compressed))
-            memoryRow("Cached files", MacReading.ram(memory.cached))
-            memoryRow("Swap on disk", MacReading.ram(memory.swap))
+            MacMemoryBreakdown(reading: reading)
             Divider()
             Text("macOS uses spare RAM to cache files. Pressure shows how well it’s meeting demand. If pressure stays elevated, check which apps are using memory.")
                 .font(.callout)
@@ -388,6 +293,50 @@ struct MacActivityCard: View {
         }
         .buttonStyle(.link)
         .disabled(!sampling)
+    }
+}
+
+struct MacProcessorGrid: View {
+    let cores: [Double?]
+    var compact = false
+
+    var body: some View {
+        let count = compact ? 3 : 2
+        let rows = min(compact ? 5 : 12, (cores.count + count - 1) / count)
+        let rowHeight: CGFloat = 18
+        let spacing: CGFloat = compact ? 4 : 8
+        ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: count), spacing: spacing) {
+                ForEach(cores.indices, id: \.self) { index in
+                    HStack(spacing: compact ? 4 : 6) {
+                        Text("\(index + 1)").foregroundStyle(.secondary).frame(width: compact ? 16 : 20, alignment: .trailing)
+                        ProgressView(value: cores[index] ?? 0)
+                        Text(MacReading.percent(cores[index])).frame(width: compact ? 34 : 40, alignment: .trailing)
+                    }
+                    .font((compact ? Font.caption : .callout).monospacedDigit())
+                    .frame(height: rowHeight)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Processor \(index + 1)")
+                    .accessibilityValue(MacReading.percent(cores[index]))
+                }
+            }
+        }
+        .frame(height: CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * spacing)
+    }
+}
+
+struct MacMemoryBreakdown: View {
+    let reading: MacReading
+    var showsPressureAndSwap = true
+
+    var body: some View {
+        if let memory = reading.memory {
+            if showsPressureAndSwap { memoryRow("Pressure", reading.pressure ?? "Unavailable") }
+            memoryRow("Wired", MacReading.ram(memory.wired))
+            memoryRow("Compressed", MacReading.ram(memory.compressed))
+            memoryRow("Cached files", MacReading.ram(memory.cached))
+            if showsPressureAndSwap { memoryRow("Swap on disk", MacReading.ram(reading.swap)) }
+        }
     }
 
     private func memoryRow(_ name: String, _ value: String) -> some View {

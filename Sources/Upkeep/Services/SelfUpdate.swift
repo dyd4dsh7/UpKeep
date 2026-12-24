@@ -134,14 +134,13 @@ enum SelfUpdate {
             throw SelfUpdateError.versionMismatch(expected: version, found: found)
         }
         guard VersionComparator.isNewer(found, than: installedVersion) else { throw SelfUpdateError.notNewer }
-        #if arch(arm64)
-        let required = NSBundleExecutableArchitectureARM64
-        #else
-        let required = NSBundleExecutableArchitectureX86_64
-        #endif
-        guard bundle.executableArchitectures?.contains(NSNumber(value: required)) == true else {
+        // A translated copy must still install an update native to the Mac.
+        let compatibility = AppCompatibility.current
+        let architectures = AppArchitectureInspector.architectures(at: app, info: info)
+        guard architectures.contains(compatibility.isAppleSilicon ? "arm64" : "x86_64") else {
             throw SelfUpdateError.architectureUnsupported
         }
+        try compatibility.validateBundle(info: info, architectures: architectures)
     }
 
     /// Whether the running copy can be replaced in place.
@@ -186,7 +185,7 @@ enum SelfUpdate {
         guard fileManager.fileExists(atPath: app.path) else { throw SelfUpdateError.applicationNotFound }
         try validateStagedApp(app, release: release.version, installedVersion: currentVersion)
         let codesign = try await CommandRunner.run(URL(fileURLWithPath: "/usr/bin/codesign"),
-                                                   ["--verify", "--deep", "--strict", app.path], timeout: 60)
+                                                   ["--verify", "--all-architectures", "--deep", "--strict", app.path], timeout: 60)
         guard codesign.status == 0 else { throw SelfUpdateError.codeSignatureInvalid }
         return app
     }

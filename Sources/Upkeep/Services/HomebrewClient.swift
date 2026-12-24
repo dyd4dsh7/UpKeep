@@ -47,6 +47,10 @@ struct HomebrewClient: Sendable {
         return try await CaskCatalogCache.shared.load(from: catalogURL)
     }
 
+    static func releaseDecodedCatalog() async {
+        await CaskCatalogCache.shared.releaseDecodedCatalog()
+    }
+
     fileprivate static func downloadCatalog(from catalogURL: URL) async throws -> [CatalogCask] {
         do {
             var request = URLRequest(url: catalogURL)
@@ -55,7 +59,7 @@ struct HomebrewClient: Sendable {
             let (data, http) = try await PublisherHTTPClient.data(for: request)
             guard 200..<300 ~= http.statusCode else { throw UpdateSourceError.httpStatus(http.statusCode) }
             let catalog: [CatalogCask]
-            do { catalog = try JSONDecoder().decode([CatalogCask].self, from: data) }
+            do { catalog = try CatalogCask.decodeCatalog(data) }
             catch { throw UpdateSourceError.malformedData(error.localizedDescription) }
             return catalog
         } catch {
@@ -311,6 +315,10 @@ private actor CaskCatalogCache {
     private let maximumAge: TimeInterval = 6 * 60 * 60
     private var decoded: (url: URL, modified: Date, size: Int, catalog: [CatalogCask])?
     private var inFlight: Task<[CatalogCask], Error>?
+
+    // Scans retain their matches. Drop the thousands of unrelated entries
+    // without disturbing concurrent readers, downloads or the disk cache.
+    func releaseDecodedCatalog() { decoded = nil }
 
     func load(from endpoint: URL) async throws -> [CatalogCask] {
         if let inFlight { return try await inFlight.value }
@@ -719,12 +727,16 @@ enum CatalogOnlyKind: String, Codable, Sendable {
 
     // A Homebrew "stable" field can contain an upstream release candidate.
     // Only label explicit tracks. Letter suffixes also occur on stable builds.
-    static func hasPreviewLabel(_ version: String) -> Bool {
-        version.lowercased().contains(/(?:^|[0-9,._-])(?:alpha|beta|canary|nightly|preview|rc|snapshot)(?:[0-9,._-]|$)/)
+    static var previewLabel: Regex<Substring> {
+        /(?:^|[0-9,._-])(?:alpha|beta|canary|nightly|preview|rc|snapshot)(?:[0-9,._-]|$)/
+    }
+
+    static func hasPreviewLabel(_ version: String, matching pattern: Regex<Substring> = previewLabel) -> Bool {
+        version.lowercased().contains(pattern)
     }
 }
 
-struct CatalogCask: Decodable, Sendable {
+struct CatalogCask: Decodable, DecodableWithConfiguration, Sendable {
     let token: String
     let name: [String]
     let version: String
@@ -822,7 +834,73 @@ struct CatalogCask: Decodable, Sendable {
         }
     }
 
+    // Compile these once per feed. A single cask can have dozens of paths.
+    struct DecodingConfiguration {
+        let identity = CaskIdentityEvidence.Patterns()
+        let previewLabel = CatalogOnlyKind.previewLabel
+        let previewPath = /(?:^|[-\/._ ])(?:alpha|beta|canary|nightly|preview|snapshot|unstable|rc(?=[0-9]))(?:[0-9.\/_ -]|$)/
+    }
+
+    /// JSONDecoder indexes the entire document, including every other platform's
+    /// overrides. Bound that scratch space by decoding complete casks in batches.
+    /// Only a comma between top-level objects can become a batch boundary.
+    static func decodeCatalog(_ data: Data) throws -> [CatalogCask] {
+        let decoder = JSONDecoder()
+        let patterns = DecodingConfiguration()
+        func decode(_ batch: Data) throws -> [CatalogCask] {
+            try decoder.decode([CatalogCask].self, from: batch, configuration: patterns)
+        }
+
+        let batchSize = 512 * 1_024
+        guard data.count > batchSize, data.first == UInt8(ascii: "[") else { return try decode(data) }
+        return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            func isToken(_ byte: UInt8) -> Bool {
+                byte != 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D
+            }
+            var result: [CatalogCask] = []
+            var start = 0
+            var depth = 0
+            var quoted = false
+            var escaped = false
+            for i in bytes.indices {
+                let byte = bytes[i]
+                if quoted {
+                    if escaped { escaped = false }
+                    else if byte == UInt8(ascii: "\\") { escaped = true }
+                    else if byte == UInt8(ascii: "\"") { quoted = false }
+                    continue
+                }
+                switch byte {
+                case UInt8(ascii: "\""): quoted = true
+                case UInt8(ascii: "["), UInt8(ascii: "{"): depth += 1
+                case UInt8(ascii: "]"), UInt8(ascii: "}"): depth -= 1
+                case UInt8(ascii: ",") where depth == 1 && i - start >= batchSize:
+                    // Homebrew separates entries with a newline and indentation.
+                    guard bytes[..<i].last(where: isToken) == UInt8(ascii: "}"),
+                          bytes[(i + 1)...].first(where: isToken) == UInt8(ascii: "{") else { continue }
+                    var batch = Data(bytes[start...i])
+                    batch[0] = UInt8(ascii: "[")
+                    batch[batch.count - 1] = UInt8(ascii: "]")
+                    result.append(contentsOf: try decode(batch))
+                    start = i
+                default: break
+                }
+            }
+            // Leave the original closing bracket and trailing bytes intact so
+            // a truncated or invalid feed never publishes a partial catalogue.
+            guard start > 0 else { return try decode(data) }
+            var tail = Data(bytes[start...])
+            tail[0] = UInt8(ascii: "[")
+            result.append(contentsOf: try decode(tail))
+            return result
+        }
+    }
+
     init(from decoder: Decoder) throws {
+        try self.init(from: decoder, configuration: .init())
+    }
+
+    init(from decoder: Decoder, configuration: DecodingConfiguration) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let variations = try? container.nestedContainer(keyedBy: PlatformKey.self, forKey: .variations)
         let selected = try? variations?.nestedContainer(keyedBy: CodingKeys.self, forKey: PlatformKey(stringValue: Self.platform))
@@ -842,7 +920,7 @@ struct CatalogCask: Decodable, Sendable {
         let package = ReviewedCaskIdentities.packages[token]
         let hasPackage = package != nil && artifacts.count(where: \.isPackage) == 1
         let download = try? values(.url).decode(String.self, forKey: .url)
-        let preview = Self.isPreview(token: token, version: version, download: download)
+        let preview = Self.isPreview(token: token, version: version, download: download, patterns: configuration)
         // A package or command can be browsed without claiming that its
         // installer, helper or executable is an installed Mac app.
         let appTarget = !artifactAppNames.isEmpty || hasPackage
@@ -874,12 +952,12 @@ struct CatalogCask: Decodable, Sendable {
         }
         let reviewed = artifactAppNames.isEmpty ? package?.bundleID : ReviewedCaskIdentities.applications[token]
         bundleIdentifier = CaskIdentityEvidence.identifier(quit: artifacts.flatMap(\.quitIDs),
-                                                          paths: artifacts.flatMap(\.trashPaths), reviewed: reviewed)
+            paths: artifacts.flatMap(\.trashPaths), reviewed: reviewed, patterns: configuration.identity)
     }
 
     /// A version can be purely numeric even when the actual Mac download is
     /// a preview. Keep those casks out of standalone advice and adoption.
-    private static func isPreview(token: String, version: String, download: String?) -> Bool {
+    private static func isPreview(token: String, version: String, download: String?, patterns: DecodingConfiguration) -> Bool {
         if let track = token.split(separator: "@").dropFirst().first,
            ["daily", "developer", "developer-edition", "development", "early-adopter",
             "experimental", "next", "playtest", "ptb", "test", "tip", "twilight"].contains(track) { return true }
@@ -887,7 +965,7 @@ struct CatalogCask: Decodable, Sendable {
             ["alpha", "beta", "canary", "dev", "devel", "eap", "insider", "insiders", "nightly",
              "preview", "prerelease", "rc", "snapshot", "unstable"].contains($0)
         }) { return true }
-        if CatalogOnlyKind.hasPreviewLabel(version) { return true }
+        if CatalogOnlyKind.hasPreviewLabel(version, matching: patterns.previewLabel) { return true }
         // The publishers marked these tags as prereleases without naming them as such.
         switch (token, version) {
         case ("cuadriver", "0.82.1"), ("devtoys", "2.0.9.0"), ("storyboarder", "3.0.0"),
@@ -897,7 +975,7 @@ struct CatalogCask: Decodable, Sendable {
         }
         guard let download, let path = URL(string: download)?.path(percentEncoded: false).lowercased() else { return false }
         // A bare /rc/ also appears in RingCentral's ordinary download path.
-        return path.contains(/(?:^|[-\/._ ])(?:alpha|beta|canary|nightly|preview|snapshot|unstable|rc(?=[0-9]))(?:[0-9.\/_ -]|$)/)
+        return path.contains(patterns.previewPath)
     }
 }
 

@@ -49,8 +49,6 @@ struct ScanStatusNotice: View {
                     Text("\(appProgress.completed) of \(appProgress.total)")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .contentTransition(.numericText())
-                        .upkeepAnimated(for: appProgress.completed, animation: UpkeepMotion.quick)
                 }
                 ProgressView(
                     value: Double(appProgress.completed),
@@ -71,7 +69,7 @@ struct ScanStatusNotice: View {
         .font(.caption)
         .padding(.horizontal, UpkeepLayout.pageInset)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(.primary.opacity(0.04))
     }
 
     private var warningLabel: some View {

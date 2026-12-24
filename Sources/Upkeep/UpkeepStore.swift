@@ -102,7 +102,7 @@ final class UpkeepStore: ObservableObject {
         }
     }
     let cveScanState = CVEScanState()
-    let macMonitor = MacMonitor()
+    let macMonitor: MacMonitor
     let storageExplorer = StorageExplorerState()
     let postQuantumState: PostQuantumState
     private var automaticCVETask: Task<Void, Never>?
@@ -152,6 +152,7 @@ final class UpkeepStore: ObservableObject {
         dependencies: UpkeepDependencies = .live
     ) {
         self.settings = settings
+        self.macMonitor = MacMonitor(defaults: settings.userDefaults)
         self.dependencies = dependencies
         self.externalUpdateVerifier = ExternalUpdateVerifier(discovery: dependencies.applicationDiscovery,
             interval: dependencies.externalVerificationInterval)
@@ -497,7 +498,7 @@ final class UpkeepStore: ObservableObject {
         case .adoptable: adoptionSnapshot.updateCount
         case .homebrewPackages: outdatedPackageCount
         case .macOSUpdates: macOSUpdates.count { !$0.isFullInstaller }
-        case .dashboard, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum, .duplicates: 0
+        case .dashboard, .monitor, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum, .duplicates: 0
         case .developerPackages: outdatedDeveloperPackageCount
         case .localModels: outdatedLocalModelCount
         default: visibleUpdateSourceCounts()[destination]
@@ -531,7 +532,10 @@ final class UpkeepStore: ObservableObject {
         } runningChanged: { isScanning = $0 }
         if ownedRun { refreshCVEsAutomatically() }
         if ownedRun && didStart { scheduleNextRefresh() }
-        if ownedRun { MemoryRelief.scheduleRelease() }
+        if ownedRun {
+            await HomebrewClient.releaseDecodedCatalog()
+            MemoryRelief.scheduleRelease()
+        }
         if ownedRun && didStart { SelfUpdateController.shared.checkAutomatically() }
     }
 
@@ -2286,7 +2290,7 @@ final class UpkeepStore: ObservableObject {
 
     /// Limit uninstall to recognized application roots and exclude protected bundles such as Safari.
     func canUninstall(_ app: InstalledApp) -> Bool {
-        CleanerScan.allowsApp(app.url) && !AppUninstaller.isSystemProtected(app.url)
+        CleanerScan.canUninstall(app.url)
     }
 
     /// The Homebrew cask that owns this app, when both sides map to each other.

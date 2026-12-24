@@ -12,6 +12,9 @@ final class StorageExplorerState {
     private(set) var trail: [StorageListing] = []
     private(set) var volume: MacReading.Storage?
     private(set) var progress: (name: String, index: Int, total: Int, visited: Int)?
+    // These rows are transient. Only a completed scan can replace the
+    // explorer's navigation, breakdowns and optional storage history.
+    private(set) var measuredAreas = [StorageEntry]()
     var message: String?
     @ObservationIgnored private var operation: Task<Void, Never>?
     private var generation: UUID?
@@ -47,9 +50,12 @@ final class StorageExplorerState {
         progress = (request.title, 0, 0, 0)
         operation = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            defer { if generation == token { generation = nil; progress = nil; operation = nil } }
+            defer { if generation == token { endScan() } }
             do {
-                let result = try await StorageInventory.scan(request) { [weak self] name, current, total, visited in
+                let result = try await StorageInventory.scan(request, onArea: { [weak self] row in
+                    guard let self, self.generation == token else { return }
+                    self.measuredAreas.append(row)
+                }) { [weak self] name, current, total, visited in
                     guard let self, self.generation == token, current >= (self.progress?.index ?? 0),
                           visited >= (self.progress?.visited ?? 0) else { return }
                     self.progress = (name, current, total, visited)
@@ -82,10 +88,15 @@ final class StorageExplorerState {
     }
 
     func cancel() {
-        generation = nil
         operation?.cancel()
+        endScan()
+    }
+
+    private func endScan() {
+        generation = nil
         operation = nil
         progress = nil
+        measuredAreas.removeAll()
     }
 
     func back(to depth: Int) {

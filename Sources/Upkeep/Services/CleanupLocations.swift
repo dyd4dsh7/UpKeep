@@ -8,18 +8,19 @@ extension CleanerScan {
         guard kind == .cache || kind == .log, AppDataLocator.validIdentifier(id),
               id.split(separator: ".").count >= 3, url.path == kind.url(for: id, library: library).path else { return false }
         let name = id.lowercased()
-        return name != "org.swift.swiftpm" && ![".log", ".plist", ".shipit", ".backup", ".updater"].contains {
+        return name != "org.swift.swiftpm" && ![".log", ".noindex", ".plist", ".shipit", ".backup", ".updater"].contains {
             name.hasSuffix($0)
         }
     }
 
     func unverifiedProtection(_ id: String, current: RunningApplications? = nil) -> String? {
+        if incompleteInventory { return Self.inventoryWarning }
         let identifier = id.lowercased()
         func related(_ value: String) -> Bool {
             let other = value.lowercased()
             return other == identifier || other.hasPrefix(identifier + ".") || identifier.hasPrefix(other + ".")
         }
-        if apps.contains(where: { $0.bundleIdentifier.map(related) == true })
+        if namedApps[identifier] != nil || installed.keys.contains(where: related)
             || (current ?? running).identifiers.contains(where: related) || Self.otherCopy(of: id, except: nil) {
             return "May belong to an installed app or a running helper. Check this folder in Finder."
         }
@@ -34,7 +35,7 @@ extension CleanerScan {
                   CleanerFile.scanExists(url, warnings: &result.warnings) else { continue }
             let owner = Owner(name: cache.name, identifier: "", appPath: nil)
             do {
-                let file = try CleanerFile.read(url, regularFileOnly: cache.isArchive)
+                let file = try CleanerFile.preview(url, regularFileOnly: cache.isArchive)
                 guard cache.permits(file) else {
                     if cache.isArchive { continue }
                     throw CleanerFile.Problem.unsafe
@@ -141,12 +142,15 @@ extension CleanerFile {
 
 extension CleanupSource {
     /// The identical allowlist gates scanning, the final move and recovery.
-    func allows(_ url: URL, owner: String?, library: URL, location: FileScanLocation? = nil) -> Bool {
+    func allows(_ url: URL, owner: String?, library: URL, location: FileScanLocation? = nil,
+                electron: ElectronCacheProfile? = nil) -> Bool {
         guard url.isFileURL, url.path == url.standardizedFileURL.path, !url.path.utf8.contains(0) else { return false }
         switch self {
         case .application:
             guard let owner else { return false }
-            return AppDataLocator.Kind.allCases.contains { $0.allows(url, identifier: owner, library: library) }
+            return AppDataLocator.Kind.allCases.contains {
+                $0.allows(url, identifier: owner, library: library, electron: electron)
+            }
         case .unverified:
             guard let owner else { return false }
             return [AppDataLocator.Kind.cache, .log].contains {

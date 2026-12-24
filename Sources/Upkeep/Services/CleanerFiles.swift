@@ -10,10 +10,14 @@ struct FileIdentity: Codable, Hashable, Sendable {
     let nanoseconds: Int
 
     init(_ info: stat) {
-        device = info.st_dev
-        inode = info.st_ino
-        birth = info.st_birthtimespec.tv_sec
-        nanoseconds = info.st_birthtimespec.tv_nsec
+        self.init(device: info.st_dev, inode: info.st_ino, created: info.st_birthtimespec)
+    }
+
+    init(device: dev_t, inode: ino_t, created: timespec) {
+        self.device = device
+        self.inode = inode
+        birth = created.tv_sec
+        nanoseconds = created.tv_nsec
     }
 }
 
@@ -60,9 +64,12 @@ struct CleanerFile: Equatable, Sendable {
         return try body(fd, info)
     }
 
+    static func isComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0x2f) && !name.utf8.contains(0)
+    }
+
     static func attributes(in parent: Int32, name: String) throws -> stat? {
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0)
-        else { throw Problem.unsafe }
+        guard isComponent(name) else { throw Problem.unsafe }
         var info = stat()
         if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info }
         if errno == ENOENT { return nil }
@@ -110,19 +117,40 @@ struct CleanerFile: Equatable, Sendable {
 
     typealias EntryRule = @Sendable (_ name: String, _ depth: Int, _ directory: Bool, _ parent: String) -> Bool
 
+    /// Only discovery can batch regular-file metadata. The independent
+    /// checks before unlocking or moving an item re-stat every child.
+    static func preview(_ url: URL, regularFileOnly: Bool = false, entries: EntryRule? = nil) throws -> Self {
+        try withDirectory(url.deletingLastPathComponent()) { parent, info in
+            try snapshot(url.lastPathComponent, in: parent, parent: info, regularFileOnly: regularFileOnly,
+                         entries: entries, batchFiles: true)
+        }
+    }
+
     static func read(_ url: URL, regularFileOnly: Bool = false, entries: EntryRule? = nil) throws -> Self {
         try withDirectory(url.deletingLastPathComponent()) { parent, info in
-            guard info.st_uid == geteuid() else { throw Problem.unsafe }
-            var tree = Tree(device: info.st_dev, regularFileOnly: regularFileOnly, permits: entries)
-            let root = try tree.visit(url.lastPathComponent, in: parent, depth: 0)
-            return Self(identity: FileIdentity(root), parent: FileIdentity(info),
-                        bytes: tree.bytes, logicalSize: root.st_size, count: tree.files,
-                        modified: Date(timeIntervalSince1970: Double(root.st_mtimespec.tv_sec)),
-                        lastChange: Date(timeIntervalSince1970: Double(tree.lastChange)),
-                        isDirectory: root.st_mode & S_IFMT == S_IFDIR,
-                        changedAt: root.st_ctimespec.tv_sec, changedNS: root.st_ctimespec.tv_nsec,
-                        revision: tree.metadata.finalize())
+            try read(url.lastPathComponent, in: parent, parent: info, regularFileOnly: regularFileOnly, entries: entries)
         }
+    }
+
+    /// For scans already holding the pinned parent. Always re-stat the entry
+    /// through that descriptor, even if discovery has just seen its name.
+    static func read(_ name: String, in parent: Int32, parent info: stat,
+                     regularFileOnly: Bool, entries: EntryRule? = nil) throws -> Self {
+        try snapshot(name, in: parent, parent: info, regularFileOnly: regularFileOnly, entries: entries, batchFiles: false)
+    }
+
+    private static func snapshot(_ name: String, in parent: Int32, parent info: stat,
+                                 regularFileOnly: Bool, entries: EntryRule?, batchFiles: Bool) throws -> Self {
+        guard info.st_uid == geteuid() else { throw Problem.unsafe }
+        var tree = Tree(device: info.st_dev, regularFileOnly: regularFileOnly, permits: entries, batchFiles: batchFiles)
+        let root = try tree.visit(name, in: parent, depth: 0)
+        return Self(identity: FileIdentity(root), parent: FileIdentity(info),
+                    bytes: tree.bytes, logicalSize: root.st_size, count: tree.files,
+                    modified: Date(timeIntervalSince1970: Double(root.st_mtimespec.tv_sec)),
+                    lastChange: Date(timeIntervalSince1970: Double(tree.lastChange)),
+                    isDirectory: root.st_mode & S_IFMT == S_IFDIR,
+                    changedAt: root.st_ctimespec.tv_sec, changedNS: root.st_ctimespec.tv_nsec,
+                    revision: tree.metadata.finalize())
     }
 
     func checkRoot(_ url: URL) throws {
@@ -143,7 +171,12 @@ struct CleanerFile: Equatable, Sendable {
 
     /// Only an inventory of independent entries may use a partial listing.
     /// Every tree considered for a move still requires a complete traversal.
-    static func boundedNames(in parent: Int32, limit: Int) throws -> (names: [String], truncated: Bool, failure: Problem?) {
+    static func boundedNames(in parent: Int32, limit: Int, matching names: Set<String>? = nil,
+                             ignoringCase: Bool = false) throws
+        -> (names: [String], truncated: Bool, failure: Problem?) {
+        try Task.checkCancellation()
+        var wanted = ignoringCase ? names.map { Set($0.map { $0.lowercased() }) } : names
+        if wanted?.isEmpty == true { return ([], false, nil) }
         let fd = dup(parent)
         guard fd >= 0 else { throw Problem.unavailable }
         guard let directory = fdopendir(fd) else {
@@ -152,6 +185,7 @@ struct CleanerFile: Equatable, Sendable {
         }
         defer { closedir(directory) }
         var children: [String] = []
+        var visited = 0
         while true {
             errno = 0
             guard let entry = readdir(directory) else {
@@ -163,9 +197,13 @@ struct CleanerFile: Equatable, Sendable {
             }
             guard let child else { return (children, false, .unavailable) }
             if child == "." || child == ".." { continue }
-            if children.count == limit { return (children, true, nil) }
-            children.append(child)
-            if children.count.isMultiple(of: 256) { try Task.checkCancellation() }
+            if visited == limit { return (children, true, nil) }
+            visited += 1
+            if visited.isMultiple(of: 256) { try Task.checkCancellation() }
+            if wanted == nil || wanted?.remove(ignoringCase ? child.lowercased() : child) != nil {
+                children.append(child)
+                if wanted?.isEmpty == true { return (children, false, nil) }
+            }
         }
     }
 
@@ -175,7 +213,11 @@ struct CleanerFile: Equatable, Sendable {
         let device: dev_t
         let regularFileOnly: Bool
         let permits: EntryRule?
-        var entries = 0
+        let batchFiles: Bool
+        let owner = geteuid()
+        // Reserve siblings before descending so nested listings cannot each
+        // allocate the whole entry budget. The root counts as one entry.
+        var remaining = 149_999
         var files = 0
         var bytes: Int64 = 0
         var lastChange = 0
@@ -184,12 +226,12 @@ struct CleanerFile: Equatable, Sendable {
         var metadata = Hasher()
 
         @discardableResult
-        mutating func visit(_ name: String, in parent: Int32, depth: Int, parentName: String = "") throws -> stat {
+        mutating func visit(_ name: String, in parent: Int32, depth: Int, parentName: String = "",
+                            regular: stat? = nil) throws -> stat {
             try Task.checkCancellation()
-            entries += 1
-            guard depth < 64, entries <= 150_000 else { throw Problem.large }
-            guard let info = try CleanerFile.attributes(in: parent, name: name) else { throw Problem.changed }
-            guard info.st_dev == device, info.st_uid == geteuid(),
+            guard depth < 64 else { throw Problem.large }
+            guard let info = try regular ?? CleanerFile.attributes(in: parent, name: name) else { throw Problem.changed }
+            guard info.st_dev == device, info.st_uid == owner,
                   info.st_flags & UInt32(SF_RESTRICTED | SF_IMMUTABLE | UF_IMMUTABLE | SF_DATALESS | SF_FIRMLINK) == 0
             else { throw Problem.unsafe }
             if depth > 0, let permits, !permits(name, depth, info.st_mode & S_IFMT == S_IFDIR, parentName) {
@@ -223,8 +265,21 @@ struct CleanerFile: Equatable, Sendable {
                 defer { close(fd) }
                 var check = stat()
                 guard fstat(fd, &check) == 0, FileIdentity(check) == FileIdentity(info) else { throw Problem.changed }
-                for child in try CleanerFile.names(in: fd, limit: 150_000 - entries).sorted() {
-                    try visit(child, in: fd, depth: depth + 1, parentName: name)
+                // Link count is only a hint on APFS. Always enumerate to EOF.
+                if batchFiles, info.st_nlink >= 64 {
+                    let children = try CleanerDirectory.children(in: fd, limit: remaining)
+                    remaining -= children.names.count
+                    for child in children.names {
+                        try visit(child.name, in: fd, depth: depth + 1, parentName: name,
+                                  regular: child.index.map { children.files[$0] })
+                    }
+                } else {
+                    var names = try CleanerFile.names(in: fd, limit: remaining)
+                    remaining -= names.count
+                    names.sort()
+                    for child in names {
+                        try visit(child, in: fd, depth: depth + 1, parentName: name)
+                    }
                 }
                 guard fstat(fd, &check) == 0,
                       check.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,

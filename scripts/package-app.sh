@@ -38,8 +38,14 @@ LINKER_PLATFORM_FLAGS=(
     -Xlinker 14.0
     -Xlinker "${SDK_VERSION}"
 )
-swift build -c "${BUILD_CONFIGURATION}" --sdk "${SDK_PATH}" --scratch-path "${BUILD_DIR}" "${LINKER_PLATFORM_FLAGS[@]}"
-BIN_DIR=$(swift build -c "${BUILD_CONFIGURATION}" --sdk "${SDK_PATH}" --scratch-path "${BUILD_DIR}" --show-bin-path)
+# Use the same architecture list for the build and the product lookup. SwiftPM
+# puts universal products in a different directory from host-only products.
+BUILD_FLAGS=(
+    -c "${BUILD_CONFIGURATION}" --sdk "${SDK_PATH}" --scratch-path "${BUILD_DIR}"
+    --arch arm64 --arch x86_64
+)
+swift build "${BUILD_FLAGS[@]}" --product Upkeep "${LINKER_PLATFORM_FLAGS[@]}"
+BIN_DIR=$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)
 
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BIN_DIR}/Upkeep" "${APP_DIR}/Contents/MacOS/Upkeep"
@@ -65,6 +71,9 @@ if [[ -d "${BIN_DIR}/Upkeep_Upkeep.bundle" ]]; then
     mkdir "${STAGING_DIR}/compressed"
     xcrun pngcrush -q -d "${STAGING_DIR}/compressed" "${RESOURCES}/AppIconDark.png" "${LOGOS[@]}"
     mv "${STAGING_DIR}/compressed/"*.png "${RESOURCES}/"
+else
+    echo "Missing Upkeep resources in ${BIN_DIR}. Packaging stopped." >&2
+    exit 1
 fi
 chmod +x "${APP_DIR}/Contents/MacOS/Upkeep"
 
@@ -75,6 +84,12 @@ if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
     ditto -c -k --keepParent "${STAGING_DIR}/Upkeep.app.dSYM" "${STAGING_DIR}/Upkeep.app.dSYM.zip"
 fi
 
+for arch in arm64 x86_64; do
+    if ! xcrun lipo -verify_arch "${arch}" "${APP_DIR}/Contents/MacOS/Upkeep"; then
+        echo "Missing ${arch} executable. Packaging stopped." >&2
+        exit 1
+    fi
+done
 xattr -cr "${APP_DIR}"
 if [[ "${CONFIGURATION}" == "release" ]]; then
     : "${UPKEEP_SIGNING_IDENTITY:?Set UPKEEP_SIGNING_IDENTITY to a Developer ID Application certificate name.}"
@@ -92,7 +107,7 @@ if [[ "${CONFIGURATION}" == "release" ]]; then
 else
     codesign --force --sign - "${APP_DIR}"
 fi
-codesign --verify --deep --strict "${APP_DIR}"
+codesign --verify --all-architectures --deep --strict "${APP_DIR}"
 
 mkdir -p "${OUTPUT_DIR}"
 STAGED_ARCHIVE=${STAGING_DIR}/Upkeep.zip

@@ -11,7 +11,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/dyd4dsh7/UpKeep?label=release)](https://github.com/dyd4dsh7/UpKeep/releases/latest)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?logo=apple)
-![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-blue)
+![Universal build](https://img.shields.io/badge/Build-Apple%20silicon%20%2B%20Intel-blue)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
 [Download](https://github.com/dyd4dsh7/UpKeep/releases/latest) ·
@@ -49,8 +49,8 @@
 
 ## Install
 
-Requires **macOS 14 or newer** on **Apple Silicon**. Intel source builds are not
-currently tested.
+Requires **macOS 14 or newer**. Starting with **0.30.0**, the same download
+includes native code for both Apple silicon and Intel Macs.
 
 1. Download `Upkeep.zip` and `Upkeep.zip.sha256` from
    [GitHub Releases](https://github.com/dyd4dsh7/UpKeep/releases/latest). Only download builds from there.
@@ -230,8 +230,84 @@ doesn't scan installed software or install updates.
 
 ### Mac Dashboard
 
-Open **Dashboard** in the sidebar, choose **Show Dashboard** from the Upkeep
-menu bar item, or press **⇧⌘D**. This works without checking for updates.
+Click the Upkeep icon for an overview or a menu bar reading for details.
+**⌥⇧⌘D** opens the panel, even with the main window closed. If the menu
+item is off, choose **View › Enable Menu Bar Dashboard**.
+
+**Set up a compact monitor**
+
+1. Open **Monitor** in the sidebar or choose **View › Show Monitor Settings**.
+   Right-clicking the menu bar item and choosing **Customize Menu Bar** opens
+   a smaller editor. Click a reading in the live preview to inspect it.
+2. Choose **Essentials** for CPU, GPU, RAM, disk usage, network speeds and
+   battery. **Mini Columns** puts labels above values and uses tight spacing.
+   Both hide the Upkeep icon and keep your selected connection. The panel
+   still shows updates. Right-click the strip for commands and settings.
+3. Drag a handle to change the order, or right-click a row to move it.
+   Pick **Value**, **Mini**, **Bars**, **Line** or **Area** where supported.
+   The sliders beside each reading let you set the label, size and spacing.
+   For example, use **SSD** for the startup disk. An empty label restores
+   the default name.
+4. In **Layout**, choose spacing, width, symbols, stacking, coloured transfer
+   arrows and the compact or expanded panel. Save the current settings under
+   **Laptop**, **Desktop** or **External Display**. Apply these layouts
+   manually. **Restore Previous** swaps back after a layout or preset change.
+   Layouts leave your device choices, alerts and privacy settings alone.
+5. The strip can stack and temporarily use a smaller format when space is
+   tight. **Compact before hiding readings** controls the last step before
+   overflow. Find hidden items under **Reading details** or **View › Inspect
+   Reading**. macOS can still hide the entire item on a crowded menu bar.
+6. **Menu bar only** hides the Dock icon and starts Upkeep without opening
+   a window after setup. Right-click and choose **Show Dock Icon** to undo
+   it. Opening Upkeep again from Finder brings back the window.
+
+**Read the numbers**
+
+- Click a reading to see its history. Hover over a graph for a sample.
+  Miniature graphs in the strip cover the last minute.
+  The arrows mean download and upload. **R** and **W** mean disk reads
+  and writes. In rates, **K** means KB/s and **M** means MB/s. A transfer
+  widget’s miniature graph shows the faster direction at each point.
+- Expand **CPU** to see logical processors and the core groups macOS
+  identifies. If a complete mapping is unavailable, Upkeep shows individual
+  cores only. Expand **Memory** for wired, compressed and cached memory.
+  GPU activity and GPU memory follow the busiest reporting GPU.
+- **Sources** chooses the primary network connection, all Wi-Fi and
+  Ethernet, or one listed interface. Totals count transfers observed while
+  monitoring, including local traffic. Changing the connection starts a
+  new session. Network and disk panels list active devices. Expand the list
+  to include idle ones. Disk images can also generate activity on the host
+  drive. Upkeep does not inspect packets or run an online speed check.
+- Choose the startup disk or a mounted local drive that supplies a volume
+  ID. Pin free bytes or percentage used. A disconnected selection stays
+  unavailable until it returns. The separate reclaimable estimate comes
+  from macOS and can overlap Cleaner results. **Open Storage Explorer**
+  opens the storage view without starting a scan. Disk activity always
+  covers all reporting block devices.
+- On laptops, inspect battery charge, time remaining or time to full,
+  condition, maximum capacity, cycles and power where available. An
+  estimated capacity uses full-charge and design values. **Battery time**
+  shows **AC** while plugged in and holding charge. **Battery rate** shows
+  positive watts when charging and negative watts when discharging. Charger
+  input and system draw are separate. Desktops can show the power source.
+- **Monitor › Sources › Save daily battery health** stores up to 365 daily
+  capacity and cycle readings locally. Recording is optional and works
+  with the menu hidden. See the trend in Sources or the Dashboard.
+  **Clear History** removes these entries and turns off recording.
+- Turn on **Bluetooth accessory batteries** in Sources for devices that
+  publish a battery level to macOS. The pin shows the lowest charge.
+  The detail view lists each reporting accessory.
+- Enable **Read temperature and fan sensors** in Sources to request
+  read-only hardware values. Hardware support varies. The pins show the
+  hottest reported CPU or GPU zone and the fastest fan. Turning sensors
+  off also removes their pins and the temperature alert. Unsupported
+  readings do not count as zero.
+- **Alerts** lets you enable local notifications for sustained CPU usage,
+  memory use, temperature or low free space. Each rule requires 20 seconds
+  outside its limit, then recovery and a 15-minute cooldown before repeating.
+  Allow notifications first. Hiding the menu bar item pauses these alerts.
+
+Open the full **Dashboard** in the sidebar or press **⇧⌘D**.
 
 - See CPU use by logical processor, RAM and memory pressure, Wi-Fi and Ethernet
   transfer rates, disk activity, startup disk capacity, power and thermal state.
@@ -239,20 +315,34 @@ menu bar item, or press **⇧⌘D**. This works without checking for updates.
   to the apps using the most CPU or memory.
 - Hover over a chart to read a sample or click to compare all four charts
   at that time. Use **←** or **→** to step through samples and **Esc** to
-  return to the latest readings. Choose one or five minutes of history,
-  pause the dashboard, or use the sliders menu to refresh every 1, 2 or 5 seconds.
-  Gaps mark pauses or missing readings. A dash means a reading is unavailable
-  or still needs a second sample.
-- Expand **Running apps** to rank up to five main app processes by CPU or
-  resident memory. Helpers are excluded. Here 100% means one logical processor,
-  while the CPU chart above covers the whole Mac. **Activity Monitor** opens
-  Apple’s full process list.
-- Choose **Settings › General › Menu bar monitor** to keep a single metric
-  visible alongside the update count. The default is **Off**. When the dashboard
-  pauses or closes, only a pinned metric continues refreshing, every five seconds.
+  return to the latest readings. Choose one or five minutes of recent
+  readings, one hour of 10-second snapshots or 24 hours of two-minute
+  snapshots. The long views show the samples collected so far. Gaps mark
+  missing data. Turn off **Keep 24 hours of trends in memory** in Sources
+  to discard the longer history. Quitting also clears chart samples.
+- The activity summary highlights sustained CPU or GPU use, spikes, thermal
+  load, memory pressure, swap growth, low space and rapid drops in free
+  space. Follow a suggestion to inspect apps, graphics or storage.
+  **Review in Cleaner** opens Cleaner and waits for you to start a scan.
+- Expand **Running apps** to rank five apps by CPU, physical memory footprint
+  or estimated CPU power. Upkeep includes helpers it can match to the app
+  bundle. Here 100% CPU means one logical processor. The main CPU chart
+  covers the whole Mac. **Energy** estimates average CPU power from
+  [Apple’s CPU energy counters](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/recount.md#energy)
+  when available. It excludes graphics and display power. **Activity Monitor**
+  opens Apple’s full list.
+- Set the Dashboard refresh to 1, 2 or 5 seconds from its sliders menu.
+  The open panel shares that interval or refreshes every two seconds on
+  its own. **Pause** freezes the Dashboard while the panel stays live.
+  A covered Dashboard pauses automatically until it becomes visible.
+- With both dashboards closed, only pins and enabled alerts request ongoing
+  readings. Both are off by default. **Adaptive refresh** uses one second
+  on power and five seconds on battery or in Low Power Mode. Turn it off
+  to choose 1, 2, 5 or 10 seconds and optional battery saving. Upgrades use
+  adaptive refresh for the previous five-second battery-saving default.
+  Other existing intervals stay manual. Sampling pauses during sleep and
+  restarts with fresh counters on wake.
 
-Network rates include local traffic on Wi-Fi and Ethernet interfaces. Disk rates
-cover all reporting block devices. The storage bar shows the startup volume.
 RAM use is an estimate based on physical memory minus free and cached pages.
 macOS reports memory pressure independently. The dashboard never clears memory,
 changes fan speeds, stops processes or removes files.
@@ -262,10 +352,16 @@ changes fan speeds, stops processes or removes files.
 Open **Storage** in the sidebar or choose **Explore** on the Dashboard.
 **Scan Storage** measures common locations including Applications, caches,
 logs, Xcode data, simulator devices, package stores and Upkeep backups.
-Choose a row to see its largest entries. Upkeep reuses a completed breakdown
-from the scan when available. **Refresh Folder** measures it again. Use the
-folder button to reveal a location in Finder. **Stop** cancels the current
-scan and keeps the last result.
+Upkeep measures up to two areas at once, or one in Low Power Mode.
+**Measured so far** shows each size as it becomes available. A plus sign
+marks an incomplete estimate. **Stop** discards the work in progress and
+keeps the last completed view and history.
+
+When the scan finishes, choose a row to see its largest entries. Upkeep
+reuses the folder breakdown from the scan when available, including any
+warnings. **Refresh Folder** measures just that folder. **Scan Again**
+updates the overview and storage history if enabled. Use the folder button
+to reveal a location in Finder.
 
 - **Choose Folder** can explore a local folder in your home directory.
   **Measure Project Output** looks for installed dependencies, Next.js
@@ -293,6 +389,8 @@ Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
 
 1. Choose the locations to check or use **Scan Presets** to set up a scan.
    Review the settings, then choose **Scan My Mac**. A scan never moves files.
+   **Scan Again** rechecks ownership and activity. Only unchanged, eligible
+   items stay selected. Temporary unlocks expire.
 2. Open **Suggested**, **Review**, **Protected** or **Selected**. Filter by category,
    minimum size and time since the last change. Sort by size, last change
    or name. Expand a group to inspect individual paths. Use the folder
@@ -307,12 +405,30 @@ Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
 
 The six standard categories cover app and web caches, game caches, logs and
 reports, package caches, Xcode caches and leftovers. You can turn each off.
+Cleaner checks up to two independent app and developer locations at a time,
+or one in Low Power Mode. For large folders it can read metadata in batches.
+Before a move, Cleaner checks every entry again and keeps the folder if the
+contents have changed or cannot be verified.
 
 - **App & web caches** checks bundle IDs and verifies the publisher for
   specific profile folders, including Chrome, Brave, Firefox, Edge, Claude,
   T3 Code and Docker Desktop. It skips bookmarks, passwords, browsing history and
   Docker images. **Game caches** checks Steam artwork and web caches. It
   skips games and saves.
+- Open **App Coverage** after a cache or log scan to search the apps in
+  `/Applications` and `~/Applications` and their subfolders. Choose a count to
+  see that app’s matches. **No matches** means no eligible locations were found
+  in this scan. **Skipped** explains exclusions, unreadable apps, Apple apps
+  and missing or unsupported identifiers. Private containers stay out of scope.
+- Standard cache and log matching uses installed bundle IDs across publishers.
+  Additional matches such as `<bundle-id>.noindex` cache folders, standalone
+  `<bundle-id>.log` files and IDs with underscores require individual review.
+  A different capitalization must resolve to the same file on that disk.
+  A display name or an app filename alone only enables Finder review.
+- For other signed Electron apps, Upkeep checks the signed product name,
+  profile ownership and the layout of individual web, compiled code and graphics
+  caches. These items need individual review. The profile, settings, sessions
+  and databases stay in place. A shared or unverified profile stays protected.
 - **Logs & reports** includes app logs. Diagnostic reports and npm debug logs
   must be at least seven days old, and cached GitHub Actions logs must be at
   least 30 days old. Keep any copies you need. Online logs may expire.
@@ -377,6 +493,8 @@ Each match counts once, even if it fits several categories.
 
 **Protected** filters by activity, recent changes, ownership, access and incomplete
 checks. An incomplete tool check keeps the affected caches locked.
+If Upkeep cannot finish reading the app inventory, it protects app data and
+leaves other categories available. Check the warning before scanning again.
 **Quit & Rescan** asks one app to quit
 normally. Save your work first. Quit Steam, Docker Desktop and T3 Code
 yourself after finishing games, container work or active sessions.
@@ -491,9 +609,15 @@ Open **Uninstaller** in the sidebar or choose **Show Uninstaller** from the
 View menu. Find an app by name, path or bundle ID, filter running, App Store or
 protected apps, or sort by installation date. **Largest first** shows sizes
 as it measures apps, then sorts the list when it finishes. Choose **Stop**
-to pause and **Largest first** to resume while the list is open. Choose
-**Review** to see the app and optional files before confirming. No Cleaner
-scan or update check is required.
+to pause and **Largest first** to resume while the list is open.
+**Refresh Apps** clears the previous sizes. In Low Power Mode, Upkeep
+measures one app at a time.
+
+Choose **Review** to see the app and optional files before confirming.
+The review opens as soon as the checks finish, even if the size still
+says **Measuring…**. Upkeep reuses a completed estimate for the same
+installation while the list is open. No Cleaner scan or update check is
+required.
 
 You can also drop a single installed app onto **Uninstaller** or use Finder’s
 **Services › Review Uninstall in Upkeep**. Either route opens the same review.
@@ -803,6 +927,7 @@ Shortcuts' **Open URL** action. Links never install or remove anything.
 | --- | --- |
 | `upkeep://updates` | Updates (also `upkeep://`) |
 | `upkeep://dashboard` | Mac Dashboard |
+| `upkeep://monitor` | Menu bar layout, sources and monitor alerts |
 | `upkeep://storage` | Storage Explorer, without starting a scan |
 | `upkeep://cleaner` | Mac Cleaner, without starting a scan or moving files |
 | `upkeep://uninstaller` | Uninstaller, without starting a removal |
@@ -833,8 +958,9 @@ backups are limited and do not replace a system backup.
   downgrades and automatic system rollback are not supported.
 - Homebrew historical versions follow its versioned-formula model; old cask
   releases are only available when the cask exposes them.
-- macOS 14 is the deployment target, but tests and smoke checks run on macOS 27.
-  Not every supported macOS version is tested end to end.
+- macOS 14 is the deployment target. The current universal build has run on
+  Apple silicon with macOS 27, including the Intel executable under Rosetta.
+  Native Intel hardware and earlier macOS releases remain unverified.
 
 ## Build from source
 

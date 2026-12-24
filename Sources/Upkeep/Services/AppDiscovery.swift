@@ -2,10 +2,32 @@ import CoreServices
 import Foundation
 
 enum AppDiscovery {
+    struct Inventory: Sendable {
+        var apps: [InstalledApp] = []
+        var incomplete = false
+        var unreadableApps = Set<URL>()
+
+        mutating func recordFailure(_ url: URL) {
+            incomplete = true
+            if url.pathExtension.lowercased() == "app" { unreadableApps.insert(url) }
+        }
+    }
+
     static func discover() async -> [InstalledApp] {
         await Task.detached(priority: .userInitiated) {
-            discoverSynchronously()
+            discoverSynchronously().apps
         }.value
+    }
+
+    /// Scan-only inventory. Retain the same roots, bundle IDs and paths,
+    /// including wrapped apps and Safari. A cancelled scan must never see
+    /// a partial list as evidence that an owner is absent.
+    @concurrent
+    static func discoverForCleanup(ownersOnly: Bool) async throws -> Inventory {
+        try Task.checkCancellation()
+        let inventory = discoverSynchronously(ownersOnly: ownersOnly)
+        try Task.checkCancellation()
+        return inventory
     }
 
     /// Re-reads one application bundle without enumerating either Applications folder.
@@ -16,32 +38,51 @@ enum AppDiscovery {
         }.value
     }
 
-    private static func discoverSynchronously() -> [InstalledApp] {
+    private static func discoverSynchronously(ownersOnly: Bool = false) -> Inventory {
         let fileManager = FileManager.default
-        let microsoftRegistrations = microsoftAutoUpdateRegistrations()
+        let microsoftRegistrations = ownersOnly ? [:] : microsoftAutoUpdateRegistrations()
         let registeredPaths = Set(microsoftRegistrations.keys)
+        func discoverBundle(_ url: URL) -> InstalledApp? {
+            app(at: url, microsoftRegistrations: microsoftRegistrations, registeredPaths: registeredPaths,
+                ownersOnly: ownersOnly)
+        }
         let roots = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
         ]
 
-        var discovered: [InstalledApp] = []
+        var inventory = Inventory()
         var seenPaths = Set<String>()
 
-        for root in roots where fileManager.fileExists(atPath: root.path) {
+        for root in roots {
+            var info = stat()
+            if lstat(root.path, &info) != 0 {
+                // The per-user Applications folder is optional. Access denied
+                // cannot be interpreted as proof that a bundle is absent.
+                if errno != ENOENT || root == roots.first { inventory.incomplete = true }
+                continue
+            }
             guard let enumerator = fileManager.enumerator(
                 at: root,
                 includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { url, _ in
+                    inventory.recordFailure(url)
+                    return true
+                }
+            ) else { inventory.incomplete = true; continue }
 
             for case let url as URL in enumerator where url.pathExtension.lowercased() == "app" {
-                guard seenPaths.insert(url.standardizedFileURL.path).inserted,
-                      let app = autoreleasepool(invoking: {
-                          app(at: url, microsoftRegistrations: microsoftRegistrations, registeredPaths: registeredPaths)
-                      })
-                else { continue }
-                discovered.append(app)
+                if ownersOnly && Task.isCancelled { return Inventory(incomplete: true) }
+                guard seenPaths.insert(url.standardizedFileURL.path).inserted else { continue }
+                guard let app = autoreleasepool(invoking: { discoverBundle(url) }) else {
+                    // Ignore aliases and empty .app folders, but keep track of
+                    // actual bundles whose metadata we couldn't read.
+                    if lstat(url.appendingPathComponent("Contents/Info.plist").path, &info) == 0
+                        || (errno != ENOENT && errno != ENOTDIR) { inventory.recordFailure(url) }
+                    continue
+                }
+                inventory.apps.append(app)
             }
         }
 
@@ -49,20 +90,22 @@ enum AppDiscovery {
         // volume. Keep ignoring other hidden bundles, including update staging.
         let safari = URL(fileURLWithPath: "/Applications/Safari.app", isDirectory: true)
         if !seenPaths.contains(safari.path), AppUninstaller.isSystemProtected(safari),
-           let browser = app(at: safari, microsoftRegistrations: microsoftRegistrations, registeredPaths: registeredPaths),
+           let browser = discoverBundle(safari),
            browser.bundleIdentifier?.lowercased() == "com.apple.safari" {
-            discovered.append(browser)
+            inventory.apps.append(browser)
         }
 
-        return discovered.sorted {
+        inventory.apps.sort {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+        return inventory
     }
 
     private static func app(
         at url: URL,
         microsoftRegistrations: [String: MicrosoftAutoUpdateRegistration],
-        registeredPaths: Set<String>
+        registeredPaths: Set<String>,
+        ownersOnly: Bool = false
     ) -> InstalledApp? {
         let infoURL = url.appendingPathComponent("Contents/Info.plist")
         guard let infoData = try? Data(contentsOf: infoURL, options: .mappedIfSafe),
@@ -72,13 +115,20 @@ enum AppDiscovery {
                 format: nil
               ) as? [String: Any]
         else { return wrappedIOSApp(at: url) }
-        let dates = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         let bundleIdentifier = info["CFBundleIdentifier"] as? String
         let name = displayName(info: info, fallback: url.deletingPathExtension().lastPathComponent)
         let shortVersion = (info["CFBundleShortVersionString"] as? String)
             ?? (info["CFBundleVersion"] as? String)
             ?? "Unknown"
         let build = info["CFBundleVersion"] as? String
+        let receiptURL = url.appendingPathComponent("Contents/_MASReceipt/receipt")
+        let hasReceipt = FileManager.default.fileExists(atPath: receiptURL.path)
+        if ownersOnly {
+            return InstalledApp(name: name, bundleIdentifier: bundleIdentifier, installedVersion: shortVersion,
+                                buildVersion: build, url: url, sparkleFeedURL: nil, githubRepository: nil,
+                                hasAppStoreReceipt: hasReceipt)
+        }
+        let dates = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         let architectures = AppArchitectureInspector.architectures(at: url, info: info)
         let intel = AppArchitecture(architectures: architectures) == .intel || !AppArchitectureInspector.isAppleSilicon
         let feed = sparkleFeedURL(
@@ -95,8 +145,6 @@ enum AppDiscovery {
         let declaredRepository = electronUpdate.isConfigured
             ? electronUpdate.repository ?? customGitHubRepository(bundleIdentifier: identifier)
             : githubRepository(from: info, feedURL: feed) ?? trustedGitHubRepository(bundleIdentifier: identifier)
-        let receiptURL = url.appendingPathComponent("Contents/_MASReceipt/receipt")
-        let hasReceipt = FileManager.default.fileExists(atPath: receiptURL.path)
         let contentsURL = url.appendingPathComponent("Contents", isDirectory: true)
         let appPath = url.standardizedFileURL.path
         let mozillaUpdate = mozillaUpdateMetadata(

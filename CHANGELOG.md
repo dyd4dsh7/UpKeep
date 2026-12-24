@@ -4,6 +4,33 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.30.0 — 2026-12-25
+
+### Monitor and the menu bar
+
+- Open **Monitor** to customise up to 18 readings. Change labels, text size, spacing and graphs, colour the network arrows, or click a live value to see the details.
+- Choose **Mini Columns** to fit CPU, GPU, RAM, disk usage, network speeds and battery into one strip. Readings can stack or shrink before moving into overflow. Save separate Laptop, Desktop and External Display layouts and undo a layout switch.
+- Click the Upkeep icon for a compact dashboard. Expand CPU and memory together, check charging estimates or open Storage Explorer. Right-click for updates and settings, including an option to restore the Dock icon.
+- Pinned readings stay live when you open the menu or pause the full dashboard. Changing the refresh rate keeps the running-app list in place. Adaptive refresh slows from one second to five on battery or in Low Power Mode, and sampling starts fresh after wake.
+
+### Mac activity and performance
+
+- Explore one-hour and 24-hour trends, CPU core groups, GPU memory, individual disks and network interfaces, battery time and charging power. Temperature and fan sensors, Bluetooth battery readings, daily battery health history and local alerts are optional.
+- **Running Apps** groups matching helpers and ranks apps by CPU, memory or CPU power where available. Activity warnings link to the relevant apps, graphics, Storage Explorer or Cleaner.
+- Monitor refreshes changing values without rebuilding the editor. Upkeep also reuses network buffers and avoids saving a full-window image for restoration.
+
+### Cleaner, Uninstaller and Storage Explorer
+
+- **App Coverage** shows matches and skipped apps by name or bundle ID. Review alternate bundle-ID paths and verified Electron caches individually. Browser scans recognise more profiles and graphics caches. Incomplete app inventories keep app data protected.
+- Cleaner checks large caches in batches, rechecks individual files before moving them and skips incomplete duplicate comparisons. Cleaner and Storage Explorer can each measure two independent locations at once, or one in Low Power Mode.
+- Storage Explorer shows each area as it finishes and reuses its breakdown and warnings. Stop a rescan to restore the last completed view.
+- Uninstaller opens verified reviews while app sizes finish loading. It keeps completed sizes until you refresh the app list.
+
+### Mac compatibility
+
+- The universal app runs natively on Apple silicon and Intel Macs with macOS 14 or newer. The updater checks the processor and macOS requirements before replacing Upkeep.
+- Dashboard and menu bar memory readings use the kernel’s page size when running under Rosetta.
+
 ## 0.29.0 — 2026-12-22
 
 - Added a live Mac Dashboard with CPU, memory, storage, disk and network activity, running apps and optional menu bar monitoring.

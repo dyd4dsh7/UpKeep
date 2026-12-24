@@ -63,6 +63,11 @@ export UPKEEP_NOTARY_PROFILE="upkeep-notary"
 Release builds are signed with `Support/Upkeep.entitlements`, which lets the
 hardened-runtime app control Terminal when Homebrew needs a password.
 
+All three packaging modes build a universal macOS 14+ executable with native
+`arm64` and `x86_64` slices. Packaging checks both slices after stripping and
+verifies the signature across all architectures. Keep both architectures in
+the release symbols. A plain `swift build` uses the host architecture.
+
 `./scripts/package-app.sh debug` builds an unoptimized app into `outputs/debug/`.
 Set `UPKEEP_OUTPUT_DIR` to write any build's archive somewhere else, or
 `UPKEEP_SDK` to build with a different SDK.

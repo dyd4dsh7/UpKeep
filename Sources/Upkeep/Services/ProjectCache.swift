@@ -253,7 +253,7 @@ struct ProjectCache: Equatable, Sendable {
                       CleanerFile.scanExists(url, warnings: &result.warnings) else { continue }
                 let owner = AppDataLocator.Owner(name: root.lastPathComponent, identifier: "", appPath: nil)
                 do {
-                    let file = try CleanerFile.read(url, regularFileOnly: kind.isFile, entries: kind.entries)
+                    let file = try CleanerFile.preview(url, regularFileOnly: kind.isFile, entries: kind.entries)
                     guard file.isDirectory != kind.isFile, file.identity.device == marker.device,
                           file.identity.device == (try CleanerFile.identity(at: library))?.device else { throw CleanerFile.Problem.unsafe }
                     guard file.count > 0, file.bytes > 0 else { continue }

@@ -160,11 +160,19 @@ enum AppDataLocator {
                 .appendingPathComponent(identifier + suffix, isDirectory: false)
         }
 
-        func allows(_ entry: URL, identifier: String, library: URL) -> Bool {
-            guard !protected && AppDataLocator.validIdentifier(identifier) else { return false }
-            if entry.path == url(for: identifier, library: library).path { return true }
-            return (self == .cache || self == .log)
-                && SignedAppLocations(identifier)?.allows(entry, kind: self, library: library) == true
+        func allows(_ entry: URL, identifier: String, library: URL, electron: ElectronCacheProfile? = nil) -> Bool {
+            guard !protected, AppDataLocator.validIdentifier(identifier, allowUnderscore: !sensitive) else { return false }
+            if let electron { return self == .cache && electron.store(at: entry, owner: identifier, library: library) != nil }
+            if sensitive { return entry.path == url(for: identifier, library: library).path }
+            if let expected = standardName(for: entry.lastPathComponent, identifier: identifier),
+               entry.deletingLastPathComponent().path == library.appendingPathComponent(folder).path {
+                if expected == entry.lastPathComponent { return true }
+                // A case-only variant must resolve to the same slot even when
+                // Put Back checks an empty destination. Unknown disks fail closed.
+                let values = try? entry.deletingLastPathComponent().resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+                return values?.volumeSupportsCaseSensitiveNames == false
+            }
+            return SignedAppLocations(identifier)?.allows(entry, kind: self, library: library) == true
         }
     }
 
@@ -175,6 +183,7 @@ enum AppDataLocator {
         let appPath: String?
         var appIdentity: FileIdentity?
         var removalID: UUID?
+        var electronProfile: ElectronCacheProfile?
     }
 
     struct Item: Identifiable, Equatable, Sendable {
@@ -209,7 +218,13 @@ enum AppDataLocator {
         var isLeftover: Bool { source == .unverified || (source == .application && owner.appPath == nil) }
         var needsApproval: Bool {
             unlocked || source.isPersonalFile || source == .project || group == .games || report == .actions
-                || developer?.isArchive == true
+                || developer?.isArchive == true || additionalAppLocation
+        }
+        var additionalAppLocation: Bool {
+            if owner.electronProfile != nil { return true }
+            guard source == .application, !kind.sensitive,
+                  kind.standardName(for: url.lastPathComponent, identifier: owner.identifier) != nil else { return false }
+            return url.lastPathComponent != owner.identifier || owner.identifier.contains("_")
         }
         var bulkEligible: Bool { selectable && !needsApproval && !kind.sensitive && !isLeftover }
         var group: CleanupGroup {
@@ -242,7 +257,15 @@ enum AppDataLocator {
             case .unverified: return "Unverified \(kind == .cache ? "cache" : "log")"
             case .application: break
             }
-            if kind == .cache, SignedAppLocations(owner.identifier) != nil, url.lastPathComponent != owner.identifier {
+            if owner.electronProfile != nil,
+               let store = ElectronCacheProfile.Store.allCases.first(where: { url.path.hasSuffix("/" + $0.rawValue) }) {
+                return store.title
+            }
+            if additionalAppLocation, kind == .log, url.pathExtension.lowercased() == "log", file?.isDirectory == false {
+                return "App log"
+            }
+            if kind == .cache, SignedAppLocations(owner.identifier) != nil,
+               kind.standardName(for: url.lastPathComponent, identifier: owner.identifier) == nil {
                 let parent = url.deletingLastPathComponent().lastPathComponent
                 let description = switch url.lastPathComponent {
                 case "Cache", "cache2", "Cache_Data": "Web cache"
@@ -301,6 +324,10 @@ enum AppDataLocator {
             case .application: break
             }
             if isLeftover { return "Same item recorded when Upkeep removed \(owner.name)." }
+            if owner.electronProfile != nil {
+                return "Signed Electron app and recognized cache format. Only this generated cache is included."
+            }
+            if additionalAppLocation { return "Matches \(owner.identifier) in \(kind.folder). Review this item individually." }
             if !kind.sensitive, SignedAppLocations(owner.identifier) != nil, url.lastPathComponent != owner.identifier {
                 return "Verified app publisher and standard \(kind == .log ? "log" : "cache") location."
             }
@@ -308,7 +335,7 @@ enum AppDataLocator {
         }
     }
 
-    static func validIdentifier(_ value: String) -> Bool {
+    static func validIdentifier(_ value: String, allowUnderscore: Bool = false) -> Bool {
         let id = value.lowercased()
         guard value.utf8.count <= 232, id != "com.apple", !id.hasPrefix("com.apple."),
               id != InstalledApp.upkeepBundleIdentifier.lowercased(),
@@ -318,7 +345,9 @@ enum AppDataLocator {
         else { return false }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         return parts.count >= 2 && parts.allSatisfy { part in
-            !part.isEmpty && part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+            !part.isEmpty && part.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || (allowUnderscore && $0 == "_"))
+            }
         }
     }
 
@@ -334,6 +363,7 @@ enum AppDataLocator {
 struct CleanupScan: Sendable {
     var items: [AppDataLocator.Item] = []
     var warnings: [String] = []
+    var appCoverage: [CleanerAppCoverage] = []
     var fileSummary: FileScanSummary?
     var comparisons: [DuplicateComparison] = []
     var exclusions = CleanerExclusions()
@@ -341,6 +371,9 @@ struct CleanupScan: Sendable {
 
     mutating func applyExclusions(_ preferences: CleanerExclusions) {
         exclusions = preferences
+        if !preferences.rules.isEmpty {
+            for index in appCoverage.indices { appCoverage[index].applyExclusions(preferences) }
+        }
         items.removeAll(where: preferences.excludes)
         comparisons.removeAll { batch in batch.files.contains { preferences.excludes($0.url) } }
         if var summary = fileSummary {
@@ -358,13 +391,30 @@ struct CleanupScan: Sendable {
     }
 
     static func total(_ items: [AppDataLocator.Item]) -> Int64 {
-        RecoveryStorage.boundedSum(items.compactMap { $0.file?.bytes })
+        items.reduce(into: Totals()) { $0.add($1) }.bytes
     }
 
     static func sizeEstimate(_ items: [AppDataLocator.Item]) -> String {
-        let measured = items.count { $0.file != nil }
-        if measured == items.count { return size(total(items)) }
-        return measured == 0 ? "Unmeasured" : size(total(items)) + "+"
+        items.reduce(into: Totals()) { $0.add($1) }.estimate
+    }
+
+    struct Totals {
+        private(set) var count = 0
+        private(set) var bytes: Int64 = 0
+        private var measured = 0
+
+        mutating func add(_ item: AppDataLocator.Item) {
+            count += 1
+            guard let size = item.file?.bytes else { return }
+            measured += 1
+            let sum = bytes.addingReportingOverflow(size)
+            bytes = sum.overflow || size < 0 ? .max : sum.partialValue
+        }
+
+        var estimate: String {
+            if measured == count { return CleanupScan.size(bytes) }
+            return measured == 0 ? "Unmeasured" : CleanupScan.size(bytes) + "+"
+        }
     }
 }
 
@@ -401,7 +451,6 @@ struct UninstallReview: Sendable {
     let homebrew: CleanerCask?
     var cask: HomebrewPackage? { homebrew?.package }
     let vendorTool: URL?
-    let bytes: Int64?
     let wasRunning: Bool
     let data: CleanupScan
 

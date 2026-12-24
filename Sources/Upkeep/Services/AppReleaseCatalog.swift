@@ -377,12 +377,18 @@ struct CaskIdentityEvidence: Decodable {
         paths = strings(.trash)
     }
 
-    static func identifier(quit: [String], paths: [String], reviewed: String?) -> String? {
+    struct Patterns {
+        let bundleID = /[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+/
+        let recentDocuments = /~\/Library\/Application Support\/com\.apple\.sharedfilelist\/com\.apple\.LSSharedFileList\.ApplicationRecentDocuments\/([A-Za-z0-9.-]+)\.sfl(?:[0-9]+|\*)?/
+        let libraryFile = /~\/Library\/(Preferences|Saved Application State|HTTPStorages|WebKit|Caches|Containers|Application Scripts|Application Support|Cookies|Logs)\/([A-Za-z0-9.-]+)/
+    }
+
+    static func identifier(quit: [String], paths: [String], reviewed: String?, patterns: Patterns = .init()) -> String? {
         var fields: [String: Set<String>] = [:]
         // Process names, shell patterns and team-prefixed helpers do not
         // identify the main bundle. Never turn a partial name into an ID.
         let identifiers = quit.map { $0.lowercased() }.filter {
-            $0.wholeMatch(of: /[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+/) != nil
+            $0.wholeMatch(of: patterns.bundleID) != nil
         }
         for id in identifiers { fields[id, default: []].insert("quit") }
         for path in paths {
@@ -392,12 +398,11 @@ struct CaskIdentityEvidence: Decodable {
                 fields[reviewed, default: []].insert("LaunchAgents")
                 continue
             }
-            if let document = path.wholeMatch(of: /~\/Library\/Application Support\/com\.apple\.sharedfilelist\/com\.apple\.LSSharedFileList\.ApplicationRecentDocuments\/([A-Za-z0-9.-]+)\.sfl(?:[0-9]+|\*)?/) {
+            if let document = path.wholeMatch(of: patterns.recentDocuments) {
                 fields[document.1.lowercased(), default: []].insert("Recent Documents")
                 continue
             }
-            guard let match = path.wholeMatch(of: /~\/Library\/(Preferences|Saved Application State|HTTPStorages|WebKit|Caches|Containers|Application Scripts|Application Support|Cookies|Logs)\/([A-Za-z0-9.-]+)/)
-            else { continue }
+            guard let match = path.wholeMatch(of: patterns.libraryFile) else { continue }
             let field = String(match.1)
             var id = String(match.2)
             let suffix = switch field {
@@ -426,7 +431,7 @@ struct CaskIdentityEvidence: Decodable {
                 && !id.hasSuffix(".finder-ext") && !id.hasSuffix(".appex") && !id.hasSuffix(".updater")
                 && !id.hasSuffix(".quicklook") && !id.hasSuffix(".qlgenerator")
                 && !id.hasSuffix(".thumbnail") && !id.hasSuffix(".fileprovider")
-                && id.wholeMatch(of: /[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+/) != nil
+                && id.wholeMatch(of: patterns.bundleID) != nil
         }
         return matches.count == 1 ? matches.keys.first : nil
     }

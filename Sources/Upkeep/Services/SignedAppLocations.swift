@@ -10,11 +10,19 @@ struct SignedAppLocations: Sendable {
     private let team: String
 
     private var profileCaches: [String] {
-        identifier == "org.mozilla.firefox" ? ["cache2"] : ["Cache", "Code Cache"]
+        if identifier == "org.mozilla.firefox" { return ["cache2"] }
+        if identifier == "com.valvesoftware.steam" { return ["Cache", "Code Cache"] }
+        return Self.electronCaches
     }
     private static let graphicsCaches = ["GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache",
                                          "GrShaderCache", "ShaderCache"]
     private static let electronCaches = ["Cache", "Code Cache"] + graphicsCaches
+
+    /// Generic app discovery cannot claim a publisher-specific profile.
+    static func reservesProfile(_ name: String) -> Bool {
+        ["steam", "codex", "claude", "github desktop", "code", "discord", "docker desktop", "t3code", "t3code-v2"]
+            .contains(name.lowercased())
+    }
 
     init?(_ identifier: String) {
         self.identifier = identifier
@@ -46,7 +54,7 @@ struct SignedAppLocations: Sendable {
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(policy as CFString, [], &requirement) == errSecSuccess, let requirement
         else { return false }
-        let flags: SecCSFlags = [.noNetworkAccess, SecCSFlags(rawValue: kSecCSDoNotValidateResources)]
+        let flags: SecCSFlags = [.noNetworkAccess, SecCSFlags(rawValue: kSecCSDoNotValidateResources | kSecCSCheckAllArchitectures)]
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 
@@ -115,26 +123,41 @@ struct SignedAppLocations: Sendable {
             let parts = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
             return parts.count == 2 && parts[0].count == 8
                 && parts[0].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
-                && ["default", "default-release", "default-esr"].contains(parts[1])
+                && parts[1].wholeMatch(of: /default(?:-release|-esr)?(?:-[0-9]{1,16})?/) != nil
         }
-        if name == "Default" { return true }
+        if name == "Default" || name == "Guest Profile" { return true }
         if identifier == "com.openai.codex", name == "codex-browser-app" { return true }
         let suffix = name.dropFirst("Profile ".count)
         return name.hasPrefix("Profile ") && !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
+    // These two cache formats can contain tens of thousands of files.
+    // Match their fixed ASCII keys directly, with no Unicode hex lookalikes.
+    private static func hasHexKey(_ name: String, length: Int, suffixes: [String]) -> Bool {
+        let bytes = name.utf8
+        guard suffixes.contains(where: { bytes.count == length + $0.utf8.count && name.hasSuffix($0) })
+        else { return false }
+        return bytes.prefix(length).allSatisfy {
+            (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0)
+                || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains($0)
+        }
+    }
+
+    static let chromiumEntries: CleanerFile.EntryRule = { name, depth, directory, parent in
+        if directory { return depth == 1 && name == "index-dir" }
+        if depth == 2 { return parent == "index-dir" && name == "the-real-index" }
+        return depth == 1 && (name == "index" || hasHexKey(name, length: 16, suffixes: ["_0", "_1", "_s"]))
+    }
+
     static func entryRule(for url: URL, library: URL) -> CleanerFile.EntryRule? {
         if url.path == library.appendingPathComponent("Application Support/Claude/Cache.noindex/Cache_Data").path {
-            return { name, depth, directory, parent in
-                if directory { return depth == 1 && name == "index-dir" }
-                if depth == 2 { return parent == "index-dir" && name == "the-real-index" }
-                return depth == 1 && (name == "index" || name.wholeMatch(of: /[a-f0-9]{16}_[01s]/) != nil)
-            }
+            return chromiumEntries
         }
         if url.path == library.appendingPathComponent("Application Support/Steam/appcache/avatarcache").path {
             return { name, depth, directory, parent in
                 if directory { return depth == 1 && name.count == 2 && name.allSatisfy(\.isHexDigit) }
-                return depth == 2 && name.hasPrefix(parent) && name.wholeMatch(of: /[a-f0-9]{40}(?:_medium|_full)?\.jpg/) != nil
+                return depth == 2 && name.hasPrefix(parent)
+                    && hasHexKey(name, length: 40, suffixes: [".jpg", "_medium.jpg", "_full.jpg"])
             }
         }
         guard url.path == library.appendingPathComponent("Application Support/Steam/appcache/librarycache").path

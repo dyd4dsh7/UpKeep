@@ -225,6 +225,9 @@ final class UpkeepLibraryState: ObservableObject {
 final class UpkeepNavigationState: ObservableObject {
     // Stable legacy publisher; all sends remain inside this MainActor model.
     @ObservationIgnored nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
+    /// Keep a menu-only launch light until AppKit confirms the status item is available.
+    enum Workspace { case awaitingMenu, menuOnly, open, closed }
+    var workspace: Workspace = .open
     var selection: SidebarDestination = .updates {
         willSet { objectWillChange.send() }
         didSet { selectionClearedByUninstall = false }

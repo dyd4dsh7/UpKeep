@@ -10,8 +10,24 @@ struct SettingsView: View {
     @UpkeepState private var notificationsDenied = false
     @UpkeepState private var confirmingRestoreAll = false
     @UpkeepState private var showingAppCatalog = false
+    @UpkeepState private var showingMenuOptions = false
+    @UpkeepState private var closed = false
 
     var body: some View {
+        // macOS reuses the Settings window. Keep its size and selected section
+        // while allowing the controls to go away between visits.
+        ZStack {
+            if !closed { contents }
+        }
+        .frame(width: 860, height: 640)
+        .onAppear { closed = false }
+        .onDisappear {
+            closed = true
+            MemoryRelief.scheduleRelease()
+        }
+    }
+
+    private var contents: some View {
         HStack(spacing: 0) {
             settingsNavigation
                 .frame(width: 186)
@@ -27,7 +43,6 @@ struct SettingsView: View {
                     .id(settings.selectedSection)
             }
         }
-        .frame(width: 860, height: 640)
         .upkeepWorkspaceAppearance()
         .task {
             MainWindow.openAction = openWindow
@@ -245,6 +260,7 @@ struct SettingsView: View {
             Section {
                 SettingsOptionRow(
                     title: "Show Upkeep in the menu bar",
+                    detail: "Click a reading to inspect it. Right-click for updates and settings.",
                     systemImage: "menubar.rectangle"
                 ) {
                     Toggle("Menu bar item", isOn: $settings.showMenuBarItem)
@@ -257,17 +273,26 @@ struct SettingsView: View {
                     Toggle("Menu bar count", isOn: $settings.showMenuBarCount)
                         .labelsHidden()
                 }
-                    .disabled(!settings.showMenuBarItem)
+                    .disabled(!settings.showMenuBarItem || settings.monitorPreferences.hideUpdateIcon)
                 SettingsOptionRow(
                     title: "Menu bar monitor",
-                    detail: "Keep one reading live when the dashboard is closed. Choose Off to stop background monitoring.",
+                    detail: settings.menuBarMetrics.isEmpty
+                        ? "Icon only. Pin readings or change the dashboard layout."
+                        : "\(settings.menuBarMetrics.count) pinned. Customize the readings and dashboard layout.",
                     systemImage: "waveform.path.ecg"
                 ) {
-                    Picker("Menu bar monitor", selection: $settings.menuBarMetric) {
-                        ForEach(MenuBarMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden()
-                    .frame(width: 126)
+                    Button("Customize…") { showingMenuOptions = true }
+                        .popover(isPresented: $showingMenuOptions) {
+                            MenuBarOptions(settings: settings) { showingMenuOptions = false }
+                        }
+                }
+                SettingsOptionRow(
+                    title: "Menu bar only",
+                    detail: "Hide the Dock icon and start without opening a window. Right-click Upkeep to restore the icon.",
+                    systemImage: "menubar.arrow.up.rectangle"
+                ) {
+                    Toggle("Menu bar only", isOn: $settings.monitorPreferences.menuOnly)
+                        .labelsHidden()
                 }
                 .disabled(!settings.showMenuBarItem)
                 SettingsOptionRow(
@@ -900,7 +925,7 @@ private struct DeveloperManagerSettingsRow: View {
     }
 }
 
-private enum NotificationAuthorization {
+enum NotificationAuthorization {
     static func status() async -> UNAuthorizationStatus {
         await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
     }

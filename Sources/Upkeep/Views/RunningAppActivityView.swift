@@ -1,121 +1,107 @@
 import AppKit
 import SwiftUI
 
-/// Only created while the user has expanded Running apps. Read the main
-/// process of regular apps, never arguments, open files or window titles.
+/// Only while Running Apps is visible. Names and process counters are
+/// discarded on close. A collapsed list never starts the process sampler.
 struct RunningAppActivityView: View {
     let interval: Int?
-    @Binding var sortByMemory: Bool
+    @Binding var order: AppActivity.Order
+    var compact = false
     @UpkeepState private var apps: [AppActivity]?
+    @UpkeepState private var measuring = true
     @UpkeepState private var openFailed = false
+
+    private var hasEnergy: Bool { apps?.contains { $0.watts != nil } ?? false }
+    private var rows: [AppActivity] {
+        (apps ?? []).filter { app in
+            switch order {
+            case .memory: true
+            case .cpu: app.cpu != nil
+            case .energy: app.watts != nil
+            }
+        }.sorted { lhs, rhs in
+            switch order {
+            case .memory where lhs.memory != rhs.memory: return lhs.memory > rhs.memory
+            case .energy where lhs.watts != rhs.watts: return (lhs.watts ?? 0) > (rhs.watts ?? 0)
+            case .cpu where lhs.cpu != rhs.cpu: return (lhs.cpu ?? 0) > (rhs.cpu ?? 0)
+            default: return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Picker("Sort apps by", selection: $sortByMemory) {
-                    Text("CPU").tag(false)
-                    Text("Memory").tag(true)
+                Picker("Sort apps by", selection: $order) {
+                    ForEach(AppActivity.Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 150)
+                .pickerStyle(.segmented).labelsHidden()
+                .frame(width: compact ? 194 : 234)
                 Spacer()
                 Button("Activity Monitor", systemImage: "arrow.up.forward.app") {
                     let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
                     openFailed = !NSWorkspace.shared.open(url)
-                }
+                }.controlSize(.small).labelStyle(.iconOnly)
+                    .help("Open Activity Monitor")
             }
             if openFailed { Text("Couldn’t open Activity Monitor.").foregroundStyle(.secondary) }
-            if let apps, !sortByMemory, !apps.isEmpty, apps.allSatisfy({ $0.cpu == nil }) {
-                Text(interval == nil ? "Sampling paused" : "Measuring CPU use…").foregroundStyle(.secondary)
-            } else if let apps, !apps.isEmpty {
-                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
+            if let apps, !apps.isEmpty, !rows.isEmpty {
+                let showPower = order == .energy || (!compact && hasEnergy)
+                Grid(alignment: .leading, horizontalSpacing: compact ? 10 : 18, verticalSpacing: compact ? 6 : 9) {
                     GridRow {
                         Text("App").frame(maxWidth: .infinity, alignment: .leading)
+                        if !compact { Text("Processes").gridColumnAlignment(.trailing) }
                         Text("CPU").gridColumnAlignment(.trailing)
-                        Text("Resident memory").gridColumnAlignment(.trailing)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    ForEach(topApps(apps)) { app in
+                        if !compact || order != .energy { Text("Memory").gridColumnAlignment(.trailing) }
+                        if showPower { Text("CPU power").gridColumnAlignment(.trailing) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                    ForEach(rows.prefix(5)) { app in
                         GridRow {
-                            Text(app.name).lineLimit(1).truncationMode(.middle).help(app.name)
+                            Text(app.name).lineLimit(1).truncationMode(.middle)
+                                .help("\(app.name) · \(app.processes) processes")
+                            if !compact { Text(app.processes.formatted()) }
                             Text(app.cpu?.formatted(.percent.precision(.fractionLength(1))) ?? "—")
-                            Text(MacReading.ram(app.memory))
-                        }
-                        .accessibilityElement(children: .combine)
+                            if !compact || order != .energy { Text(MacReading.ram(app.memory)) }
+                            if showPower {
+                                Text(app.watts.map { $0 < 1 ? "\(Int(($0 * 1000).rounded())) mW" :
+                                    MenuBarMetric.power.formatted($0) } ?? "—")
+                            }
+                        }.accessibilityElement(children: .combine)
                     }
                 }
                 .monospacedDigit()
-                Text("Up to five apps, using each app’s main process only. 100% CPU means one full core.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.8)
+                Text(showPower ? "Includes matching app helpers. CPU power is an interval average, excluding graphics and display. 100% CPU is one core." :
+                       "Includes matching app helpers. Memory is the combined physical footprint. 100% CPU is one core.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(interval == nil ? "Sampling paused" : apps == nil ? "Reading apps…" : "No app readings available")
-                    .foregroundStyle(.secondary)
+                Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        // Keep the disclosure in place while waiting for the second CPU sample.
-        .frame(minHeight: interval == nil && apps == nil ? 0 : 190, alignment: .top)
+        .frame(minHeight: interval == nil && apps == nil ? 0 : (compact ? 190 : 216), alignment: .top)
         .task(id: interval) {
             guard let interval else { return }
-            var previous: [pid_t: AppActivity] = [:]
+            let sampler = AppActivitySampler()
+            measuring = true
+            var first = true
             while !Task.isCancelled {
-                let running = NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String)? in
-                    guard app.activationPolicy == .regular, !app.isTerminated,
-                          app.processIdentifier > 0, let name = app.localizedName else { return nil }
-                    return (app.processIdentifier, name)
-                }
-                let next = await AppActivity.read(running, previous: previous)
+                let start = ContinuousClock.now
+                let next = await sampler.read(AppActivitySampler.Root.running())
                 guard !Task.isCancelled else { return }
-                let delay = previous.isEmpty ? 1 : interval
-                previous = next
-                apps = Array(next.values)
-                do { try await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(100)) }
+                apps = next
+                measuring = first
+                let delay = first ? 1 : interval
+                first = false
+                do { try await Task.sleep(until: start + .seconds(delay), tolerance: .milliseconds(80), clock: .continuous) }
                 catch { return }
             }
         }
     }
 
-    private func topApps(_ apps: [AppActivity]) -> ArraySlice<AppActivity> {
-        apps.filter { sortByMemory || $0.cpu != nil }.sorted { lhs, rhs in
-            if sortByMemory, lhs.memory != rhs.memory { return lhs.memory > rhs.memory }
-            if !sortByMemory, lhs.cpu != rhs.cpu { return (lhs.cpu ?? -1) > (rhs.cpu ?? -1) }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }.prefix(5)
-    }
-}
-
-private struct AppActivity: Identifiable, Sendable {
-    let id: pid_t
-    let name: String
-    let memory: UInt64
-    let cpu: Double?
-    let started: UInt64
-    let ticks: UInt64
-    let time: UInt64
-    let date: Date
-
-    @concurrent
-    static func read(_ running: [(pid_t, String)], previous: [pid_t: Self]) async -> [pid_t: Self] {
-        var result: [pid_t: Self] = [:]
-        let date = Date()
-        let size = Int32(MemoryLayout<proc_taskallinfo>.size)
-        for (pid, name) in running {
-            var info = proc_taskallinfo()
-            guard proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size else { continue }
-            let started = info.pbsd.pbi_start_tvsec * 1_000_000 + info.pbsd.pbi_start_tvusec
-            // Both task counters and mach_absolute_time use Mach time units.
-            let ticks = info.ptinfo.pti_total_user + info.ptinfo.pti_total_system
-            let time = mach_absolute_time()
-            var cpu: Double?
-            if let old = previous[pid], old.started == started, old.ticks <= ticks, old.time < time,
-               date.timeIntervalSince(old.date) < 12 {
-                cpu = Double(ticks - old.ticks) / Double(time - old.time)
-            }
-            result[pid] = Self(id: pid, name: name, memory: info.ptinfo.pti_resident_size, cpu: cpu,
-                               started: started, ticks: ticks, time: time, date: date)
-        }
-        return result
+    private var status: String {
+        if interval == nil { return "Sampling paused" }
+        if apps == nil || measuring { return "Measuring apps…" }
+        if order == .energy { return "This Mac isn’t reporting CPU energy for these apps. Use CPU to compare processor activity." }
+        return "No app readings available"
     }
 }

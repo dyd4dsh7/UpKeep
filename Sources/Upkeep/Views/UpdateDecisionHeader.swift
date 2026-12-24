@@ -43,7 +43,6 @@ struct UpdateDecisionHeader: View {
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
-        .upkeepAnimated(for: store.totalUpdateCount)
     }
 
     private func briefing(_ summary: String) -> some View {
@@ -54,7 +53,10 @@ struct UpdateDecisionHeader: View {
                     .font(.system(size: titleSize, weight: .semibold))
                     .tracking(-0.8)
                     .foregroundStyle(scheme == .dark ? Color.white : UpkeepPalette.navy)
-                    .contentTransition(.numericText())
+                    // A scan replaces an entire sentence, not just a number.
+                    // Crossfade it without rasterizing each intermediate glyph.
+                    .contentTransition(.opacity)
+                    .upkeepAnimated(for: store.totalUpdateCount, animation: UpkeepMotion.quick)
                     .accessibilityAddTraits(.isHeader)
                 Text(summary)
                     .font(.callout)
