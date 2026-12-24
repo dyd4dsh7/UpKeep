@@ -78,115 +78,6 @@ private let token = "gho_" + String(repeating: "a", count: 36)
     #expect(githubReleaseTag(fromPath: "/nvm-sh/nvm/releases") == nil)
 }
 
-// MARK: - App data
-
-private func makeLibrary(_ paths: [String]) throws -> URL {
-    let library = FileManager.default.temporaryDirectory.appendingPathComponent("UpkeepLibrary-\(UUID().uuidString)")
-    for path in paths {
-        let url = library.appendingPathComponent(path)
-        if path.hasSuffix(".plist") || path.hasSuffix(".binarycookies") {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("x".utf8).write(to: url)
-        } else {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        }
-    }
-    return library
-}
-
-private func testApp(_ name: String, _ bundleID: String?, path: String? = nil) -> InstalledApp {
-    InstalledApp(name: name, bundleIdentifier: bundleID, installedVersion: "1.0", buildVersion: nil,
-                 url: URL(fileURLWithPath: path ?? "/Applications/\(name).app"), sparkleFeedURL: nil,
-                 githubRepository: nil, hasAppStoreReceipt: false)
-}
-
-@Test func appDataIsFoundByBundleIdentifierAndUnsharedName() throws {
-    let library = try makeLibrary([
-        "Application Support/com.example.editor", "Caches/com.example.editor",
-        "Preferences/com.example.editor.plist", "Preferences/ByHost/com.example.editor.ABC123.plist",
-        "Saved Application State/com.example.editor.savedState", "Application Support/Editor",
-        "Application Support/com.example.editorhelper", "Caches/com.other.app", "Preferences/com.example.editor.other.plist"
-    ])
-    defer { try? FileManager.default.removeItem(at: library) }
-    let editor = testApp("Editor", "com.example.editor")
-    let items = AppDataLocator.items(for: editor, otherApps: [editor], library: library)
-    let paths = Set(items.map { $0.url.path.replacingOccurrences(of: library.path + "/", with: "") })
-    #expect(paths == [
-        "Application Support/com.example.editor", "Caches/com.example.editor",
-        "Preferences/com.example.editor.plist", "Preferences/ByHost/com.example.editor.ABC123.plist",
-        "Saved Application State/com.example.editor.savedState", "Application Support/Editor"
-    ])
-    #expect(AppDataLocator.locationSummary(items) == "Application Support, Caches, Preferences, and Saved Application State"
-            || AppDataLocator.locationSummary(items) == "Application Support, Caches, Preferences and Saved Application State")
-
-    // A second app named Editor keeps the shared name folder.
-    let otherEditor = testApp("Editor", "com.example.other-editor", path: "/Applications/Other/Editor.app")
-    let named = AppDataLocator.items(for: editor, otherApps: [editor, otherEditor], library: library)
-    #expect(!named.contains { $0.url.lastPathComponent == "Editor" })
-}
-
-@Test func appDataIsKeptForCopiesAppleAppsAndAppsWithoutIdentifiers() throws {
-    let library = try makeLibrary(["Caches/com.example.editor", "Caches/com.apple.Pages", "Caches/NoID"])
-    defer { try? FileManager.default.removeItem(at: library) }
-    let editor = testApp("Editor", "com.example.editor")
-    let copy = testApp("Editor", "com.example.editor", path: "/Users/test/Applications/Editor.app")
-    #expect(AppDataLocator.items(for: editor, otherApps: [editor, copy], library: library).isEmpty)
-    #expect(AppDataLocator.items(for: testApp("Pages", "com.apple.Pages"), otherApps: [], library: library).isEmpty)
-    #expect(AppDataLocator.items(for: testApp("NoID", nil), otherApps: [], library: library).isEmpty)
-}
-
-private actor RecordingAppUninstaller: AppUninstalling {
-    var trashedApps: [URL] = []
-    var trashedData: [URL] = []
-    let protected: Set<String>
-    init(protected: Set<String> = []) { self.protected = protected }
-    func moveToTrash(_ url: URL) async throws -> URL? { trashedApps.append(url); return nil }
-    func moveDataToTrash(_ urls: [URL]) async -> AppDataTrashResult {
-        // Protected by the Library folder they are in, such as Containers.
-        let isProtected = { (url: URL) in self.protected.contains(url.deletingLastPathComponent().lastPathComponent) }
-        let moved = urls.filter { !isProtected($0) }
-        trashedData += moved
-        return AppDataTrashResult(moved: moved.map { TrashedItem(originalPath: $0.path, trashPath: "/fixture/.Trash/" + $0.lastPathComponent) },
-                                  failed: urls.filter(isProtected))
-    }
-}
-
-@MainActor
-@Test func uninstallingWithDataMovesTheAppsLibraryFoldersToTheTrash() async throws {
-    let bundleID = CVEStoreFixture.app.bundleIdentifier!
-    let library = try makeLibrary(["Caches/\(bundleID)", "Containers/\(bundleID)", "Caches/com.other.app"])
-    defer { try? FileManager.default.removeItem(at: library) }
-    let suite = "Upkeep.AppDataTests.\(UUID().uuidString)"
-    defer { UserDefaults.standard.removeTestDomain(forName: suite) }
-    let uninstaller = RecordingAppUninstaller(protected: ["Containers"])
-    let store = CVEStoreFixture.makeStore(settings: AppSettings(defaults: UserDefaults(testSuiteName: suite)!),
-                                          appUninstaller: uninstaller, appDataLibrary: library)
-    let app = CVEStoreFixture.app
-    #expect(store.appData(for: app).count == 2)
-
-    await store.uninstallApp(app, removingData: true)
-    #expect(await uninstaller.trashedApps == [app.url])
-    #expect(await uninstaller.trashedData.map(\.path) == [library.appendingPathComponent("Caches/\(bundleID)").path])
-    // The protected container is reported, and the app is still gone from the list.
-    #expect(store.errorMessage?.contains("Containers") == true)
-    #expect(!store.apps.contains { $0.id == app.id })
-}
-
-@MainActor
-@Test func uninstallingWithoutDataLeavesTheLibraryAlone() async throws {
-    let bundleID = CVEStoreFixture.app.bundleIdentifier!
-    let library = try makeLibrary(["Caches/\(bundleID)"])
-    defer { try? FileManager.default.removeItem(at: library) }
-    let suite = "Upkeep.AppDataTests.\(UUID().uuidString)"
-    defer { UserDefaults.standard.removeTestDomain(forName: suite) }
-    let uninstaller = RecordingAppUninstaller()
-    let store = CVEStoreFixture.makeStore(settings: AppSettings(defaults: UserDefaults(testSuiteName: suite)!),
-                                          appUninstaller: uninstaller, appDataLibrary: library)
-    await store.uninstallApp(CVEStoreFixture.app)
-    #expect(await uninstaller.trashedApps.count == 1)
-    #expect(await uninstaller.trashedData.isEmpty)
-}
-
 // MARK: - Automatic updates
 
 @MainActor
@@ -280,35 +171,8 @@ private actor RecordingAppUninstaller: AppUninstalling {
     #expect(LiveUnattendedConditions.reasonToWait(status: .unsatisfied, isExpensive: false, isConstrained: false) != nil)
 }
 
-@MainActor
-@Test func putBackMovesUninstalledItemsBackFromTheTrash() async throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("UpkeepPutBack-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: root) }
-    let original = root.appendingPathComponent("Models/model.gguf")
-    let trash = root.appendingPathComponent("Trash/model.gguf")
-    let dataOriginal = root.appendingPathComponent("Library/Caches/model")
-    let dataTrash = root.appendingPathComponent("Trash/model-cache")
-    try FileManager.default.createDirectory(at: trash.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try Data("weights".utf8).write(to: trash)
-    try FileManager.default.createDirectory(at: dataTrash, withIntermediateDirectories: true)
-    let record = UpdateRecord(id: UUID(), date: Date(), name: "Model", fromVersion: "abc", toVersion: "",
-        kind: .model, originalAppPath: nil, backupPath: nil, recoveryNote: nil, action: .uninstall,
-        trashedItems: [TrashedItem(originalPath: original.path, trashPath: trash.path),
-                       TrashedItem(originalPath: dataOriginal.path, trashPath: dataTrash.path)])
-    #expect(record.canPutBack && !record.isBackInPlace)
-
-    let suite = "Upkeep.PutBackTests.\(UUID().uuidString)"
-    defer { UserDefaults.standard.removeTestDomain(forName: suite) }
-    let store = CVEStoreFixture.makeStore(settings: AppSettings(defaults: UserDefaults(testSuiteName: suite)!))
-    await store.putBack(record)
-    #expect(FileManager.default.fileExists(atPath: original.path))
-    #expect(FileManager.default.fileExists(atPath: dataOriginal.path))
-    #expect(!FileManager.default.fileExists(atPath: trash.path))
-    #expect(!record.canPutBack && record.isBackInPlace)
-}
-
 @Test func olderHistoryRecordsReadAsUpdates() throws {
     let json = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","date":0,"name":"Editor","fromVersion":"1","toVersion":"2","kind":"App"}"#
     let record = try JSONDecoder().decode(UpdateRecord.self, from: Data(json.utf8))
-    #expect(!record.isUninstall && record.trashedItems == nil && !record.canPutBack)
+    #expect(!record.isUninstall && record.trashedItems == nil && TrashRecovery.inspect(record).isEmpty)
 }

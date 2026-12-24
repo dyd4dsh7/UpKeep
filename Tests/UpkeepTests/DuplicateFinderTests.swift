@@ -85,7 +85,7 @@ private func groups(apps: [InstalledApp] = [], packages: [DeveloperPackage] = []
 }
 
 @MainActor
-@Test func keepOnlyRemovesTheOtherCopiesAndHiddenGroupsStayHidden() async {
+@Test func keepOnlyLeavesCopiesOutsideApplicationsAndHiddenGroupsStayHidden() async {
     let suite = "Upkeep.DuplicateTests.\(UUID().uuidString)"
     defer { UserDefaults.standard.removeTestDomain(forName: suite) }
     let settings = AppSettings(defaults: UserDefaults(testSuiteName: suite)!)
@@ -99,11 +99,10 @@ private func groups(apps: [InstalledApp] = [], packages: [DeveloperPackage] = []
     let kept = try! #require(group.members.first { $0.version == original.installedVersion })
 
     await store.keepOnly(kept, in: group)
-    #expect(await uninstaller.trashed == [copy.url])
-    #expect(store.apps == [original])
-    #expect(store.duplicateGroups.isEmpty)
+    // Only copies in an Applications folder can be removed.
+    #expect(await uninstaller.trashed.isEmpty)
+    #expect(store.apps == [original, copy])
 
-    store.apps = [original, copy]
     settings.setDuplicateGroupIgnored(true, id: group.id)
     #expect(store.duplicateGroups.isEmpty)
     settings.restoreIgnoredDuplicateGroups()
@@ -113,7 +112,6 @@ private func groups(apps: [InstalledApp] = [], packages: [DeveloperPackage] = []
 private actor TrashRecorder: AppUninstalling {
     var trashed: [URL] = []
     func moveToTrash(_ url: URL) async throws -> URL? { trashed.append(url); return nil }
-    func moveDataToTrash(_ urls: [URL]) async -> AppDataTrashResult { AppDataTrashResult() }
 }
 
 // MARK: - The copy in use

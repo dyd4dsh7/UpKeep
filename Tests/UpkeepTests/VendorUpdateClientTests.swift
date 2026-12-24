@@ -46,10 +46,12 @@ private func vendorApp(
 }
 
 @Test func jetBrainsReleaseKeepsTheInstalledBuildPrefix() throws {
-    let data = Data(#"{"IIU":[{"date":"2026-11-05","type":"release","version":"2026.3","build":"263.7307.200"}]}"#.utf8)
-    let release = try VendorUpdateClient.jetBrainsRelease(from: data, code: "IIU", installedBuild: "IU-263.6000.10")
+    let data = Data(#"{"IIU":[{"date":"2026-11-05","type":"release","version":"2026.3","build":"263.7307.200","downloads":{"macM1":{"link":"https://download.jetbrains.com/idea/idea-2026.3-aarch64.dmg"}}}]}"#.utf8)
+    let release = try VendorUpdateClient.jetBrainsRelease(from: data, code: "IIU", installedBuild: "IU-263.6000.10",
+                                                          intel: false, type: "release")
     #expect(release == VendorRelease(version: "2026.3", build: "IU-263.7307.200"))
-    #expect(try VendorUpdateClient.jetBrainsRelease(from: data, code: "WS", installedBuild: nil) == nil)
+    #expect(try VendorUpdateClient.jetBrainsRelease(from: data, code: "WS", installedBuild: nil,
+                                                    intel: false, type: "release") == nil)
 }
 
 @Test func jetBrainsComparesBuildsAndConfirmsInstalledPatches() {

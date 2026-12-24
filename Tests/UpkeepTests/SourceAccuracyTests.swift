@@ -2,12 +2,6 @@ import Foundation
 import Testing
 @testable import Upkeep
 
-@Test func appStoreLooksUpMacListingBeforeUniversalListing() {
-    // macSoftware returned TestFlight's iPhone version (4.4.1) while the Mac
-    // App Store offered 4.4.0; desktopSoftware matches the Mac App Store.
-    #expect(AppStoreClient.lookupEntities == ["desktopSoftware", "macSoftware"])
-}
-
 @Test func nodeSkipsPrereleasesForStableInstalls() {
     let releases = ["27.0.0-alpha.0.1.1", "26.3.0", "26.2.0", "24.22.2", "24.22.1"]
     #expect(latestNodeRelease(in: releases, installed: "24.22.1", preferLatestMajor: true) == "26.3.0")

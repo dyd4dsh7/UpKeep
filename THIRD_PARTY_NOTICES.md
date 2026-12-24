@@ -10,7 +10,7 @@ Tests use the Swift Testing framework, macro plugin and runtime supplied by the
 selected Swift toolchain. Upkeep has no external Swift package dependencies and
 no independently pinned Swift Testing or SwiftSyntax build. Swift Testing is
 licensed under Apache 2.0 with Runtime Library Exception; see its
-[distribution guidance](https://github.com/swiftlang/swift-testing/blob/swift-6.4.2-RELEASE/Documentation/Distributions.md).
+[distribution guidance](https://github.com/swiftlang/swift-testing/blob/swift-6.4.4-RELEASE/Documentation/Distributions.md).
 Swift Testing is used only to run tests and is not bundled in the app.
 
 ## System images and installed application icons

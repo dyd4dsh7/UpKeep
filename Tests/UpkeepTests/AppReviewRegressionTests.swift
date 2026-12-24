@@ -201,7 +201,7 @@ func appRefreshTracksFailedSourcesWithoutChangingOtherApps(fails: Bool) async {
     f.lifecycle.running = [app]
     f.store.runningBundleIdentifiers = [app.bundleIdentifier!]
     let items: [BatchUpdateItem] = [.application(reviewUpdate(app))]
-    #expect(f.store.runningAppsForBatch(items) == [app])
+    #expect(f.store.runningAppsForBatch(items, matching: f.store.isRunningForDisplay) == [app])
     #expect(await f.store.performBatchUpdates(items).updatedCount == 1)
     #expect(f.lifecycle.quitCalls == [[app]])
     #expect(f.opener.urls == [app.url])
