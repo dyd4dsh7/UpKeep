@@ -27,32 +27,30 @@ extension CleanerScan {
         return nil
     }
 
-    func developerItems(groups: Set<CleanupGroup>, result: inout CleanupScan) throws {
-        for cache in try DeveloperCache.locations(in: library, groups: groups, warnings: &result.warnings) {
-            try Task.checkCancellation()
-            let url = cache.url(in: library)
-            guard !result.exclusions.excludes(url, protectContents: true),
-                  CleanerFile.scanExists(url, warnings: &result.warnings) else { continue }
-            let owner = Owner(name: cache.name, identifier: "", appPath: nil)
-            do {
-                let file = try CleanerFile.preview(url, regularFileOnly: cache.isArchive)
-                guard cache.permits(file) else {
-                    if cache.isArchive { continue }
-                    throw CleanerFile.Problem.unsafe
-                }
-                guard file.identity.device == (try CleanerFile.identity(at: library))?.device
-                else { throw CleanerFile.Problem.unsafe }
-                guard file.count > 0, file.bytes > 0 else { continue }
-                let reason = cache.protection(running: running, file: file)
-                let recentOnly = reason != nil && cache.protection(running: running) == nil
-                result.items.append(Item(url: url, kind: .cache, owner: owner, file: file,
-                    protection: reason, source: .developer, resolution: recentOnly ? .review : nil, developer: cache,
-                    lock: recentOnly ? .recent : running.uncheckedTools.contains(cache.manager) ? .unknownActivity : .active))
-            } catch is CancellationError { throw CancellationError() }
-            catch {
-                result.items.append(Item(url: url, kind: .cache, owner: owner, file: nil,
-                    protection: error.localizedDescription, source: .developer, developer: cache, lock: .inspectionFailure(error)))
+    func developerItem(_ cache: DeveloperCache, result: inout CleanupScan) throws {
+        let url = cache.url(in: library)
+        guard !result.exclusions.excludes(url, protectContents: true),
+              CleanerFile.scanExists(url, warnings: &result.warnings) else { return }
+        let owner = Owner(name: cache.name, identifier: "", appPath: nil)
+        do {
+            let file = try CleanerFile.preview(url, regularFileOnly: cache.isArchive, entries: cache.entries,
+                                               buildOutput: !cache.isArchive)
+            guard cache.permits(file) else {
+                if cache.isArchive { return }
+                throw CleanerFile.Problem.unsafe
             }
+            guard file.identity.device == (try CleanerFile.identity(at: library))?.device
+            else { throw CleanerFile.Problem.unsafe }
+            guard file.count > 0, file.bytes > 0 else { return }
+            let reason = cache.protection(running: running, library: library, file: file)
+            let recentOnly = reason != nil && cache.protection(running: running, library: library) == nil
+            result.items.append(Item(url: url, kind: .cache, owner: owner, file: file,
+                protection: reason, source: .developer, resolution: recentOnly ? .review : nil, developer: cache,
+                lock: recentOnly ? .recent : running.uncheckedTools.contains(cache.manager) ? .unknownActivity : .active))
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            result.items.append(Item(url: url, kind: .cache, owner: owner, file: nil,
+                protection: error.localizedDescription, source: .developer, developer: cache, lock: .inspectionFailure(error)))
         }
     }
 

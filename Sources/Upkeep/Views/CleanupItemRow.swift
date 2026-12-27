@@ -103,8 +103,8 @@ struct CleanupItemRow: View {
                     }
                     Spacer(minLength: 0)
                     if let file = item.file {
-                        Text(CleanupScan.size(file.bytes)).monospacedDigit().fontWeight(.semibold).fixedSize()
-                            .help("\(file.bytes.formatted()) allocated bytes")
+                        Text(CleanupScan.size(file.freedBytes)).monospacedDigit().fontWeight(.semibold).fixedSize()
+                            .help("\(file.freedBytes.formatted()) of \(file.bytes.formatted()) allocated bytes belong only to this item")
                     } else {
                         Text("Protected").font(.callout).foregroundStyle(.secondary)
                     }
@@ -118,6 +118,11 @@ struct CleanupItemRow: View {
                     // The locked folder sheet already has a full Show in Finder button.
                     if !confirming || item.selectable { RevealFileButton(url: item.url) }
                     if !confirming, let exclude { ExcludeResultMenu(item: item, exclude: exclude) }
+                }
+                if let file = item.file, file.sharedBytes >= 1_000_000 {
+                    Label("Shares another \(CleanupScan.size(file.sharedBytes)) with other copies on this Mac. That space comes back when the last copy goes.",
+                          systemImage: "square.on.square")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if let reason = item.protection, !item.unlocked {
                     Text(reason).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

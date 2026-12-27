@@ -145,6 +145,16 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.31.0", date: "27 December 2026", changes: [
+            "Cleaner finds far more space. Simulators is a new category for system logs, caches, downloaded system assets and wallpaper snapshots in shut-down simulators. It also lists the Quick Boot state of closed Android emulators. Installed apps, accounts, photos and snapshots you named stay in place.",
+            "Project caches is on by default when Upkeep finds your projects folder. It looks up to five folders down and now covers Swift, Android, Rust and Turborepo builds. Turn on Include installed packages to review node_modules in projects with a lockfile.",
+            "Package caches adds Bun, Gradle, CocoaPods, Go, Cargo, Electron, Playwright and downloaded app updates. Homebrew downloads qualify after 30 days instead of 120. App & web caches covers T3 Code’s preview browser.",
+            "Xcode caches adds built apps, Swift package checkouts, device support files and build folders in ~/.cache. Build caches containing links or app bundles no longer stay locked.",
+            "Sizes for developer and project caches count only the space you get back. Bun and other tools share disk space between copies of node_modules, so a 1 GB folder can free almost nothing. Each row shows how much it shares.",
+            "Choose Scan Presets › Find the most space to turn on every rebuildable category. Select a whole project or simulator with one checkbox. Results link to Upkeep’s own backups when they use 100 MB or more.",
+            "Scans check up to four locations at once instead of two, and several projects at a time. Low Power Mode still uses one.",
+            "Cleanups show which item is being checked. When they finish, you see how much moved. Choose Open Trash, then empty it to get the space back."
+        ]),
         UpkeepRelease(version: "0.30.4", date: "27 December 2026", changes: [
             "Keep using Upkeep while updates run. The progress bar follows you between pages. Open Details to see what’s running and what’s waiting, or choose Stop After Current to skip the rest.",
             "Review Updates now preselects only recommended updates, including when you start from CVE Checker or Post-Quantum. Updates that may close an app, ask for a password or roll back a Homebrew package start unchecked.",

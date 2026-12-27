@@ -63,11 +63,11 @@ enum StorageArea: String, CaseIterable, Sendable {
         case .applications, .userApplications: "Review individual apps in Uninstaller. Some apps use vendor tools or Homebrew."
         case .caches: "Cleaner checks supported cache locations and protects active apps and unknown data."
         case .logs: "Review supported logs in Cleaner. You may need recent reports for troubleshooting."
-        case .xcode: "Use Cleaner to find specific build intermediates, module caches and indexes."
-        case .simulators: "Manage device data in Xcode’s Devices and Simulators window. Even a shut-down device can hold work. Shared runtimes are separate."
+        case .xcode: "Use Cleaner to find build files, module caches, package checkouts and indexes."
+        case .simulators: "Cleaner can remove logs, caches and system downloads from shut-down devices. Delete whole devices in Xcode’s Devices and Simulators window."
         case .archives: "These builds can include signing and crash symbol data. Review them in Xcode’s Organizer."
         case .pnpm: "The store is shared by projects. Only pnpm can determine which packages it no longer needs."
-        case .bun: "Packages may share disk blocks with installed copies. Clearing this cache can require new downloads."
+        case .bun: "Cleaner can remove this cache. Packages may share disk blocks with installed copies, so you may get back less than shown."
         case .npm: "Cleaner checks the npm download cache. Package installs may download files again."
         case .npx: "Command environments can contain tools you still use. Review with npm."
         case .corepack: "Package manager versions are installed here. Projects can depend on specific versions."
@@ -80,7 +80,8 @@ enum StorageArea: String, CaseIterable, Sendable {
         case .caches: [.caches, .games]
         case .logs: [.logs]
         case .xcode: [.xcode]
-        case .npm: [.developer]
+        case .simulators: [.simulators]
+        case .npm, .bun: [.developer]
         default: nil
         }
     }

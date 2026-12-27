@@ -262,34 +262,14 @@ struct StorageInventory {
                      detail: "Check folder access or review in the owning app.")
     }
 
-    /// Read only the simulator's device description, never its apps or settings.
     /// Recorded state is informational. Nothing depends on a device being idle.
-    private struct Device: Decodable {
-        let name: String
-        let runtime: String?
-        let state: Int?
-        let UDID: String?
-    }
-
     private static func deviceEntry(_ entry: StorageEntry) -> StorageEntry {
-        let plist = entry.url.appendingPathComponent("device.plist")
-        guard let data = try? CleanerFile.readReceipt(plist, limit: 256 * 1_024),
-              let device = try? PropertyListDecoder().decode(Device.self, from: data),
-              device.UDID?.lowercased() == entry.url.lastPathComponent.lowercased(), !device.name.isEmpty else { return entry }
-        let state: StorageEntry.DeviceState = switch device.state {
-        case 3: .booted
-        case 1: .shutDown
-        default: .unknown
-        }
-        let runtime = device.runtime?.split(separator: ".").last.map { value in
-            let parts = value.split(separator: "-")
-            let version = parts.dropFirst().prefix { $0.allSatisfy(\.isNumber) }.joined(separator: ".")
-            return [parts.first.map(String.init), version.isEmpty ? nil : version].compactMap { $0 }.joined(separator: " ")
-        }
+        guard let device = SimulatorDevice.read(entry.url) else { return entry }
+        let state: StorageEntry.DeviceState = device.isBooted ? .booted : device.isShutDown ? .shutDown : .unknown
         let status = state == .unknown ? "Check state in Xcode" : "Recorded as \(state.rawValue.lowercased())"
         return StorageEntry(url: entry.url, title: device.name, area: .simulators, identity: entry.identity,
                             bytes: entry.bytes, incomplete: entry.incomplete, folder: entry.folder,
-                            detail: [runtime, status, String(entry.url.lastPathComponent.prefix(8))].compactMap { $0 }.joined(separator: " · "),
+                            detail: [device.runtimeName, status, String(entry.url.lastPathComponent.prefix(8))].compactMap { $0 }.joined(separator: " · "),
                             deviceState: state)
     }
 }

@@ -66,7 +66,8 @@ struct TrashRecovery: Identifiable, Sendable {
     private static func validOriginal(_ item: TrashedItem) -> URL? {
         let url = URL(fileURLWithPath: item.originalPath)
         guard item.originalPath.hasPrefix("/"), item.originalPath == url.standardizedFileURL.path,
-              !item.originalPath.utf8.contains(0), !url.lastPathComponent.hasPrefix(".") else { return nil }
+              !item.originalPath.utf8.contains(0),
+              !url.lastPathComponent.hasPrefix(".") || item.cleanupSource == .project else { return nil }
         if let source = item.cleanupSource {
             guard item.identity != nil, item.parent != nil, item.outcome != nil,
                   source.allows(url, owner: item.owner, library: AppDataLocator.defaultLibrary,
@@ -101,7 +102,8 @@ struct TrashRecovery: Identifiable, Sendable {
                 let source = item.trashPath.isEmpty ? found : URL(fileURLWithPath: item.trashPath)
                 guard let source else { return Self(item: item, status: .manual) }
                 guard source.deletingLastPathComponent().path == trash.path,
-                      source.path == source.standardizedFileURL.path, !source.lastPathComponent.hasPrefix("."),
+                      source.path == source.standardizedFileURL.path,
+                      !source.lastPathComponent.hasPrefix(".") || original.lastPathComponent.hasPrefix("."),
                       item.identity != nil || (item.outcome == nil && source.lastPathComponent == original.lastPathComponent)
                 else { return Self(item: item, status: .blocked) }
                 return try CleanerFile.withDirectory(trash) { fd, trashInfo in
@@ -188,7 +190,8 @@ extension UpkeepStore {
                         }
                         if tools {
                             guard let cache = DeveloperCache.match(url, library: dependencies.appDataLibrary),
-                                  cache.protection(running: running) == nil else { throw CleanerError.inUse }
+                                  cache.protection(running: running, library: dependencies.appDataLibrary) == nil
+                            else { throw CleanerError.inUse }
                         }
                         // A reinstalled copy may have a different path. Its
                         // helpers can still be using these settings or caches.

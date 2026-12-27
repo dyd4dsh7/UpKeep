@@ -21,6 +21,7 @@ struct AppRemovalReviewView: View {
     @UpkeepState private var acknowledgedHomebrew = false
     @UpkeepState private var acknowledgedReview = false
     @UpkeepState private var working = false
+    @UpkeepState private var checked = 0
     @UpkeepState private var outcome: CleanupOutcome?
 
     private var choices: [AppDataLocator.Item] {
@@ -32,7 +33,8 @@ struct AppRemovalReviewView: View {
             if let outcome {
                 resultView(outcome)
             } else if working {
-                WorkspaceScanningState(title: "Checking your selection…",
+                let total = request?.uninstall == nil ? request?.items.count ?? 0 : 0
+                WorkspaceScanningState(title: total > 1 ? "Checking item \(checked + 1) of \(total)…" : "Checking your selection…",
                     detail: "Saving progress to History and keeping any items that changed.")
             } else if let request {
                 confirmation(request)
@@ -265,10 +267,12 @@ struct AppRemovalReviewView: View {
                        role: .destructive) {
                     guard !working else { return }
                     working = true
+                    checked = 0
                     Task {
                         let result = await store.performCleanup(request, acknowledgedData: acknowledged,
                                                                 acknowledgedHomebrew: acknowledgedHomebrew,
-                                                                acknowledgedReview: acknowledgedReview)
+                                                                acknowledgedReview: acknowledgedReview,
+                                                                progress: { checked = $0 })
                         outcome = result
                         working = false
                         if result.record != nil { onChanged() }
@@ -283,12 +287,19 @@ struct AppRemovalReviewView: View {
     private func resultView(_ result: CleanupOutcome) -> some View {
         let entries = result.record?.trashedItems ?? []
         let title = result.message != nil ? "Review Results" : result.removedApp ? "App Removed" : "Cleanup Complete"
+        let moved = Set(result.moved.map(\.originalPath))
+        let bytes = CleanupScan.total(request?.items.filter { moved.contains($0.url.path) } ?? [])
         return VStack(spacing: 0) {
-            WorkspaceSummary(title: title, detail: "\(result.moved.count) moved to Trash",
+            WorkspaceSummary(title: title, detail: "\(result.moved.count) moved to Trash" + (bytes > 0 ? " · About \(CleanupScan.size(bytes))" : ""),
                              systemImage: result.message == nil ? "checkmark.circle" : "exclamationmark.triangle")
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let message = result.message { Text(message).textSelection(.enabled) }
+                    if bytes > 0 {
+                        Label("Your Mac gets this space back when you empty Trash. Until then you can put items back from History.",
+                              systemImage: "trash")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ForEach(entries) { item in
                         HStack {
                             VStack(alignment: .leading, spacing: 5) {
@@ -315,6 +326,9 @@ struct AppRemovalReviewView: View {
                     }
                 }
                 Spacer()
+                if !moved.isEmpty {
+                    Button("Open Trash") { NSWorkspace.shared.open(TrashRecovery.trash) }
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }

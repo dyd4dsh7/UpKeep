@@ -5,7 +5,7 @@ extension UpkeepStore {
     private func cleanerInventory(for groups: Set<CleanupGroup>? = nil, includeHistory: Bool = true) async throws -> CleanerScan {
         let needsApps = groups?.isDisjoint(with: [.caches, .games, .logs, .leftovers]) != true
         let needsHistory = includeHistory && groups?.contains(.leftovers) != false
-        let checkTools = groups?.isDisjoint(with: [.developer, .xcode]) == false
+        let checkTools = groups?.isDisjoint(with: [.developer, .xcode, .simulators]) == false
         let checkProjects = groups?.contains(.projects) == true
         // Personal file scans skip app discovery and process enumeration.
         if !needsApps && !checkTools && !checkProjects {
@@ -109,7 +109,8 @@ extension UpkeepStore {
     }
 
     func performCleanup(_ request: CleanupRequest, acknowledgedData: Bool = false,
-                        acknowledgedHomebrew: Bool = false, acknowledgedReview: Bool = false) async -> CleanupOutcome {
+                        acknowledgedHomebrew: Bool = false, acknowledgedReview: Bool = false,
+                        progress: (Int) -> Void = { _ in }) async -> CleanupOutcome {
         let items = request.items
         let paths = Set(items.map(\.id))
         let identities = Set(items.compactMap { $0.file?.identity })
@@ -151,7 +152,7 @@ extension UpkeepStore {
         return await mutationCoordinator.withAccess(to: targets, otherwise: busy) {
             updateExecutionState.activeOperations.formUnion(operations)
             defer { updateExecutionState.activeOperations.subtract(operations) }
-            let result = await applyCleanup(request)
+            let result = await applyCleanup(request, progress: progress)
             updateHistory = await dependencies.history.records()
             if let review = request.uninstall, result.removedApp {
                 finishUninstall(review.app, cask: review.cask)
@@ -161,7 +162,7 @@ extension UpkeepStore {
         }
     }
 
-    private func applyCleanup(_ request: CleanupRequest) async -> CleanupOutcome {
+    private func applyCleanup(_ request: CleanupRequest, progress: (Int) -> Void) async -> CleanupOutcome {
         let review = request.uninstall
         var record = request.receipt
         do { try await dependencies.history.add(record) }
@@ -192,6 +193,7 @@ extension UpkeepStore {
             let inventory = try? await cleanerInventory()
             for (offset, item) in request.items.enumerated() {
                 let index = offset + (review == nil ? 0 : 1)
+                progress(offset)
                 do {
                     try Task.checkCancellation()
                     guard let inventory else { throw CleanerError.processes }
@@ -351,7 +353,7 @@ extension UpkeepStore {
                 guard let cache = item.developer, cache == DeveloperCache.match(item.url, library: inventory.library),
                       let file = item.file, cache.permits(file) else { throw CleanerFile.Problem.changed }
                 guard !active.uncheckedTools.contains(cache.manager) else { throw CleanerError.processes }
-                guard cache.protection(running: active, file: item.unlocked ? nil : file) == nil else { throw CleanerError.inUse }
+                guard cache.protection(running: active, library: inventory.library, file: item.unlocked ? nil : file) == nil else { throw CleanerError.inUse }
                 try CleanerFile.checkClosed(item.url)
             case .project:
                 let active = try await dependencies.applicationLifecycle.runningApplications().includingHelpers(checkProjects: true)
@@ -443,7 +445,11 @@ private extension CleanerScan {
                   project == ProjectCache.match(item.url, library: library) else { throw CleanerFile.Problem.changed }
             rule = project.kind.entries
         }
-        guard try CleanerFile.read(item.url, regularFileOnly: !file.isDirectory, entries: rule) == file
+        // Recognized tool output can hold links and app bundles. The same
+        // allowlist applied during the scan decides which items those are.
+        let buildOutput = file.isDirectory && (item.source == .developer || item.project?.kind.buildOutput == true)
+        if item.source == .developer { rule = item.developer?.entries }
+        guard try CleanerFile.read(item.url, regularFileOnly: !file.isDirectory, entries: rule, buildOutput: buildOutput) == file
         else { throw CleanerFile.Problem.changed }
         if item.source.isPersonalFile {
             guard let rules = item.downloadRules else { throw CleanerFile.Problem.unsafe }

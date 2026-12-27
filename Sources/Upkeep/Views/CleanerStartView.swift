@@ -8,6 +8,7 @@ extension CleanupGroup {
         case .games: "gamecontroller"
         case .developer: "chevron.left.forwardslash.chevron.right"
         case .xcode: "hammer"
+        case .simulators: "iphone"
         case .projects: "folder.badge.gearshape"
         case .logs: "doc.text"
         case .leftovers: "archivebox"
@@ -26,6 +27,7 @@ extension CleanupGroup {
         case .games: .indigo
         case .developer: .purple
         case .xcode: .blue
+        case .simulators: .teal
         case .projects: .purple
         case .logs: .teal
         case .leftovers: .orange
@@ -42,11 +44,12 @@ extension CleanupGroup {
         switch self {
         case .caches: "Apps, browsers and graphics"
         case .games: "Steam artwork and web files"
-        case .developer: "npm, pip, SwiftPM and more"
-        case .xcode: "Build files and indexes"
+        case .developer: "npm, Bun, Gradle, Homebrew and more"
+        case .xcode: "Build files and device support"
+        case .simulators: "iOS logs, caches and Android boot files"
         case .logs: "App, developer and crash logs"
         case .leftovers: "Files from removed apps"
-        case .projects: "Next.js, Webpack, Vite, Rspack and TypeScript"
+        case .projects: "Next.js, Vite, Swift, Android, Rust and more"
         case .installers: "DMG, PKG and XIP files"
         case .downloads: "Media, documents and archives"
         case .duplicates: "Compare file contents"
@@ -96,7 +99,7 @@ struct CleanerStartView: View {
                     .onChange(of: fileError, initial: true) { _, error in
                         if error != nil { proxy.scrollTo("fileOptions", anchor: .top) }
                     }
-                    .onChange(of: options.groups.contains(.projects), initial: true) { _, enabled in
+                    .onChange(of: options.groups.contains(.projects)) { _, enabled in
                         if enabled && !hasFiles && columns < 3 { proxy.scrollTo("projectOptions", anchor: .center) }
                     }
                 }.id(presetID)
@@ -123,7 +126,7 @@ struct CleanerStartView: View {
         panel.resolvesAliases = false
         panel.directoryURL = (projects ? options.projectFolder : options.downloads.folder)
             ?? FileManager.default.homeDirectoryForCurrentUser
-        panel.message = projects ? "Choose a JavaScript project or a folder containing projects."
+        panel.message = projects ? "Choose a project or a folder containing projects."
             : "Choose a local folder in your home directory. Upkeep only checks the file types you select."
         panel.prompt = "Use Folder"
         panel.beginSheetModal(for: window) { response in
@@ -190,10 +193,11 @@ struct CleanerStartView: View {
             .help(canScan ? "Scan selected locations without moving anything" : disabledReason)
     }
 
-    private func preset(_ groups: Set<CleanupGroup>, downloads: DownloadRules = DownloadRules()) {
+    private func preset(_ groups: Set<CleanupGroup>, downloads: DownloadRules = DownloadRules(), deep: Bool = false) {
         let folder = groups.contains(.projects)
             ? options.projectFolder ?? ProjectCache.suggestedFolder(in: AppDataLocator.defaultLibrary) : nil
-        options = CleanerOptions(groups: groups, projectFolder: folder, downloads: downloads)
+        options = CleanerOptions(groups: folder == nil && deep ? groups.subtracting([.projects]) : groups, projectFolder: folder,
+                                 includeDevelopmentChunks: deep, includeInstalledPackages: deep, downloads: downloads)
         folderError = nil
         fileError = nil
         if let chosen = downloads.folder { setFileFolder(chosen) }
@@ -204,9 +208,14 @@ struct CleanerStartView: View {
 
     private var presets: some View {
         Menu("Scan Presets", systemImage: "slider.horizontal.3") {
-            Button("Standard scan", systemImage: "checklist") { preset(CleanupGroup.standard) }
+            Button("Standard scan", systemImage: "checklist") {
+                preset(CleanerOptions.suggested(in: AppDataLocator.defaultLibrary).groups)
+            }
+            Button("Find the most space", systemImage: "arrow.up.left.and.arrow.down.right") {
+                preset(CleanupGroup.standard.union([.projects]), deep: true)
+            }
             Button("App caches and logs", systemImage: "macwindow") { preset([.caches, .logs]) }
-            Button("Package, Xcode and project caches", systemImage: "hammer") { preset([.developer, .xcode, .projects]) }
+            Button("Developer files", systemImage: "hammer") { preset([.developer, .xcode, .simulators, .projects]) }
             Divider()
             Section("Downloads") {
                 Button("Installers, archives and partials · 30+ days", systemImage: "shippingbox") {
@@ -317,9 +326,16 @@ struct CleanerStartView: View {
                     Button("Choose Folder…") { chooseFolder(projects: true) }.fixedSize()
                         .accessibilityLabel("Choose project folder")
                 }
-                Text(folderError ?? "Checks a project or its direct subfolders. Skips source files, installed packages and active builds.")
+                Text(folderError ?? "Checks projects up to five folders down. Skips source files and active builds.")
                     .foregroundStyle(folderError == nil ? Color.secondary : UpkeepColors.warning(in: scheme))
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
+                Toggle("Include installed packages (node_modules)", isOn: $options.includeInstalledPackages)
+                    .toggleStyle(.checkbox)
+                    .help("Only projects with a lockfile, so the same versions can be installed again")
+                if options.includeInstalledPackages {
+                    Text("Often the largest folder in a project. You’ll need to install packages again before the project runs.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("Include Next.js development chunks", isOn: $options.includeDevelopmentChunks)
                     .toggleStyle(.checkbox)
                     .help("Review generated server and browser chunks under .next/dev individually")
@@ -418,7 +434,10 @@ struct CleanerStartView: View {
                 options.groups.insert(group)
             } else {
                 options.groups.remove(group)
-                if group == .projects { options.includeDevelopmentChunks = false }
+                if group == .projects {
+                    options.includeDevelopmentChunks = false
+                    options.includeInstalledPackages = false
+                }
             }
         })
         return Toggle(isOn: enabled) {

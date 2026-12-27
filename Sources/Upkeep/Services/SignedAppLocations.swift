@@ -118,6 +118,15 @@ struct SignedAppLocations: Sendable {
         return roots.flatMap { directory in names.map { directory.appendingPathComponent($0, isDirectory: true) } }
     }
 
+    /// T3 Code keeps one browser profile for each project it previews.
+    private var partitions: String? {
+        identifier == "com.t3tools.t3code" ? "Application Support/t3code-v2/Partitions" : nil
+    }
+
+    private static func isPreview(_ name: String) -> Bool {
+        name.wholeMatch(of: /t3code-preview-[0-9a-f]{20}/) != nil
+    }
+
     private func isProfile(_ name: String) -> Bool {
         if identifier == "org.mozilla.firefox" {
             let parts = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
@@ -181,16 +190,32 @@ struct SignedAppLocations: Sendable {
 
     func allows(_ url: URL, kind: AppDataLocator.Kind, library: URL) -> Bool {
         if directPaths(kind, in: library).contains(where: { $0.path == url.path }) { return true }
-        guard kind == .cache, let profiles else { return false }
+        guard kind == .cache else { return false }
         let profile = url.deletingLastPathComponent()
+        if let partitions, Self.electronCaches.contains(url.lastPathComponent), Self.isPreview(profile.lastPathComponent),
+           profile.deletingLastPathComponent().path == library.appendingPathComponent(partitions).path { return true }
+        guard let profiles else { return false }
         return profileCaches.contains(url.lastPathComponent) && isProfile(profile.lastPathComponent)
             && profile.deletingLastPathComponent().path == library.appendingPathComponent("Caches/" + profiles).path
     }
 
     func candidates(_ kind: AppDataLocator.Kind, in library: URL, warnings: inout [String]) throws -> [URL] {
         var urls = directPaths(kind, in: library).filter { CleanerFile.scanExists($0, warnings: &warnings) }
-        guard kind == .cache, let profiles else { return urls }
-        let root = library.appendingPathComponent("Caches/" + profiles, isDirectory: true)
+        guard kind == .cache else { return urls }
+        if let partitions {
+            urls += try nested(in: library.appendingPathComponent(partitions, isDirectory: true), named: Self.isPreview,
+                               caches: Self.electronCaches, title: "T3 Code previews", warnings: &warnings)
+        }
+        if let profiles {
+            urls += try nested(in: library.appendingPathComponent("Caches/" + profiles, isDirectory: true), named: isProfile,
+                               caches: profileCaches, title: profiles, warnings: &warnings)
+        }
+        return urls
+    }
+
+    private func nested(in root: URL, named matches: (String) -> Bool, caches: [String], title: String,
+                        warnings: inout [String]) throws -> [URL] {
+        var urls = [URL]()
         guard CleanerFile.scanExists(root, warnings: &warnings) else { return urls }
         do {
             let listing = try CleanerFile.withDirectory(root, listing: true) { fd, info in
@@ -198,18 +223,18 @@ struct SignedAppLocations: Sendable {
                 return try CleanerFile.boundedNames(in: fd, limit: 10_000)
             }
             if listing.truncated || listing.failure != nil {
-                warnings.append("Partial profile listing in \(profiles). Only fully checked locations are shown.")
+                warnings.append("Partial profile listing in \(title). Only fully checked locations are shown.")
             }
-            for profile in listing.names.filter(isProfile).sorted() {
+            for profile in listing.names.filter(matches).sorted() {
                 try Task.checkCancellation()
                 let directory = root.appendingPathComponent(profile, isDirectory: true)
-                for name in profileCaches {
+                for name in caches {
                     let url = directory.appendingPathComponent(name, isDirectory: true)
                     if CleanerFile.scanExists(url, warnings: &warnings) { urls.append(url) }
                 }
             }
         } catch is CancellationError { throw CancellationError() }
-        catch { warnings.append("Couldn’t inspect every profile in \(profiles). Other checked locations are shown.") }
+        catch { warnings.append("Couldn’t inspect every profile in \(title). Other checked locations are shown.") }
         return urls
     }
 }

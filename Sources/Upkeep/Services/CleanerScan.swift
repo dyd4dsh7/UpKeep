@@ -342,8 +342,7 @@ struct CleanerScan: Sendable {
         }
         if groups.contains(.projects), let folder = options.projectFolder {
             await progress("Looking for project caches…")
-            try await ProjectCache.append(folder: folder, includeDevelopmentChunks: options.includeDevelopmentChunks,
-                                          library: library, running: running, to: &result, progress: progress)
+            try await ProjectCache.append(folder: folder, options: options, library: library, running: running, to: &result, progress: progress)
         }
         if !groups.isDisjoint(with: CleanupGroup.personalFiles) {
             await progress("Checking the selected folder…")
@@ -353,7 +352,7 @@ struct CleanerScan: Sendable {
         result.applyExclusions(exclusions)
         result.items.sort { lhs, rhs in
             if lhs.selectable != rhs.selectable { return lhs.selectable }
-            let left = lhs.file?.bytes ?? -1, right = rhs.file?.bytes ?? -1
+            let left = lhs.file?.freedBytes ?? -1, right = rhs.file?.freedBytes ?? -1
             if left != right { return left > right }
             let order = lhs.owner.name.localizedStandardCompare(rhs.owner.name)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
@@ -363,34 +362,43 @@ struct CleanerScan: Sendable {
         return result
     }
 
-    /// App publishers and developer tools have separate location rules. Give
-    /// the next one to whichever worker finishes first. Only the parent task
-    /// merges results, and no removal or unlock uses this queue.
+    /// App publishers and developer tools have separate location rules.
     private func measureLocations(_ groups: Set<CleanupGroup>, result: inout CleanupScan, progress: Progress) async throws {
         enum Location: Sendable {
-            case developer
+            case developer(DeveloperCache)
             case publisher(InstalledApp)
         }
-        let exclusions = result.exclusions
-        var locations = [Location]()
-        if !groups.isDisjoint(with: [.developer, .xcode]) { locations.append(.developer) }
+        var locations = try DeveloperCache.locations(in: library, groups: groups, warnings: &result.warnings).map(Location.developer)
+        let tools = locations.count
         if !groups.isDisjoint(with: [.caches, .games, .logs]) {
             for group in installed.values {
                 try Task.checkCancellation()
-                guard let app = group.first, let id = app.bundleIdentifier, !exclusions.excludes(app: id),
+                guard let app = group.first, let id = app.bundleIdentifier, !result.exclusions.excludes(app: id),
                       SignedAppLocations(id) != nil || (groups.contains(.caches) && ElectronCacheProfile.mayHaveProfile(app))
                 else { continue }
                 locations.append(.publisher(app))
             }
         }
-        guard !locations.isEmpty else { return }
-        let label: String
-        if case .developer = locations.first {
-            label = locations.count == 1 ? "Measuring developer caches…" : "Checking app and developer locations…"
-        } else {
-            label = "Checking verified app locations…"
+        let label = tools == 0 ? "Checking verified app locations…"
+            : tools == locations.count ? "Measuring developer caches…" : "Checking app and developer locations…"
+        try await Self.measure(locations, label: label, result: &result, progress: progress) { location, scan in
+            switch location {
+            case .developer(let cache): try developerItem(cache, result: &scan)
+            case .publisher(let app): try publishedItems(app, groups: groups, duringUninstall: false, result: &scan)
+            }
         }
-        let workers = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 2
+    }
+
+    /// Give the next location to whichever worker finishes first. Only the
+    /// parent task merges results, and no removal or unlock uses this queue.
+    static func measure<Location: Sendable>(_ locations: [Location], label: String, result: inout CleanupScan, progress: Progress,
+                                            work: @escaping @Sendable (Location, inout CleanupScan) throws -> Void) async throws {
+        guard !locations.isEmpty else { return }
+        let exclusions = result.exclusions
+        let process = ProcessInfo.processInfo
+        // Most of the time goes on file metadata. More than four workers
+        // wait on the same disk and slow down everything else.
+        let workers = process.isLowPowerModeEnabled ? 1 : min(4, max(2, process.activeProcessorCount / 2))
         var pending = locations.makeIterator()
         var completed = 0
         var active = 0
@@ -407,11 +415,7 @@ struct CleanerScan: Sendable {
                     tasks.addTask {
                         try Task.checkCancellation()
                         var scan = CleanupScan(exclusions: exclusions)
-                        switch location {
-                        case .developer: try developerItems(groups: groups, result: &scan)
-                        case .publisher(let app):
-                            try publishedItems(app, groups: groups, duringUninstall: false, result: &scan)
-                        }
+                        try work(location, &scan)
                         return scan
                     }
                 }

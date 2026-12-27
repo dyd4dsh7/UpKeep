@@ -405,13 +405,20 @@ Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
    caches, workflow logs, leftovers and unlocked folders individually.
    The selected total includes items hidden by a filter.
 4. Choose **Review Selection** to see every path. **Move to Trash** is a
-   separate confirmation. Sizes estimate allocated bytes, which can include
-   shared disk blocks. Space remains in use while files are in Trash.
+   separate confirmation. Space remains in use while files are in Trash.
+   Choose **Open Trash** after a cleanup to empty it in Finder.
 
-The six standard categories cover app and web caches, game caches, logs and
-reports, package caches, Xcode caches and leftovers. You can turn each off.
-Cleaner checks up to two independent app and developer locations at a time,
-or one in Low Power Mode. For large folders it can read metadata in batches.
+Developer tools often clone files, so several folders can share the same disk
+space. For developer and project caches, Cleaner counts only the space that
+belongs to one item. The row also says how much it shares with other copies.
+Other sizes are estimates from allocated disk blocks.
+
+The seven standard categories cover app and web caches, game caches, logs and
+reports, package caches, Xcode caches, simulators and leftovers. You can turn
+each off. **Project caches** is also on when Upkeep finds a folder such as
+`~/Github` or `~/Developer`.
+Cleaner checks up to four independent locations at a time, or one in Low Power
+Mode. For large folders it can read metadata in batches.
 Before a move, Cleaner checks every entry again and keeps the folder if the
 contents have changed or cannot be verified.
 
@@ -437,26 +444,42 @@ contents have changed or cannot be verified.
 - **Logs & reports** includes app logs. Diagnostic reports and npm debug logs
   must be at least seven days old, and cached GitHub Actions logs must be at
   least 30 days old. Keep any copies you need. Online logs may expire.
-- **Package caches** includes npm, pnpm registry metadata, Bun’s transpiler
-  cache, pip, Yarn, SwiftPM, Homebrew’s catalog and completed Homebrew
-  downloads at least 120 days old. **Xcode caches** covers compiler caches,
-  build intermediates and indexes. Upkeep skips archives and installed tools.
+- **Package caches** includes npm, pnpm registry metadata, Bun, pip, Yarn,
+  SwiftPM, CocoaPods, Go, Cargo, Gradle, Electron, Playwright browsers,
+  downloaded app updates, Homebrew’s catalog and completed Homebrew downloads
+  at least 30 days old. The pnpm store and npx environments stay in place
+  because installed commands can depend on them.
+- **Xcode caches** covers compiler caches, build intermediates, indexes, Swift
+  package checkouts, built apps, device support files and `dd` or `DerivedData`
+  folders one level inside `~/.cache`. Upkeep skips archives and installed tools.
+- **Simulators** covers system logs, caches, downloaded system assets and
+  wallpaper snapshots inside shut-down simulators. iOS makes or downloads
+  what it needs after the next boot. Installed apps, their data, accounts and
+  photos stay in place. Removing wallpaper snapshots can reset the wallpaper.
+  It also lists the Quick Boot state of closed Android emulators. The emulator
+  does a full start next time and keeps its apps and files. Snapshots you named
+  stay in place.
 
-**Scan Presets** can focus on app caches and logs, developer caches, old
-downloads, large videos in Downloads or screen captures on the Desktop.
-Presets replace the scan settings. They never start a scan or select files.
+**Scan Presets** can find the most space or focus on app caches and logs,
+developer files, old downloads, large videos in Downloads or screen captures on
+the Desktop. Presets replace the scan settings. They never start a scan or select files.
 
-The other seven categories are off by default.
-
-- **Project caches** checks the chosen folder or its direct children for
-  a local package.json and known Next.js, Webpack, Vite, Rspack, Brotli,
-  ArkType and TypeScript build caches. Upkeep skips source files and installed
-  packages. It protects unfamiliar cache contents, active projects and caches
-  changed in the last hour. **Include Next.js development chunks** adds
+- **Project caches** looks up to five folders inside the chosen folder for
+  JavaScript, Swift, Android and Rust projects. It covers Next.js, Webpack,
+  Vite, Rspack, Turborepo, Brotli, ArkType and TypeScript caches, Swift
+  `.build` folders, Android intermediates and Rust build files. Finished
+  APK, AAB and Rust release programs stay in place. Upkeep skips source files.
+  It protects unfamiliar cache contents, active projects and caches changed in
+  the last hour. **Include installed packages** adds `node_modules` in projects
+  with a lockfile. This is off by default. Install the packages again before you
+  next run the project. **Include Next.js development chunks** adds
   recognised Turbopack scripts, styles and source maps in the server and
   browser chunk folders under `.next/dev`. This is off by default. Stop the
-  server first. A development lock keeps these folders protected. Choose
-  each folder individually and expect a rebuild on the next run.
+  server first. A development lock keeps these folders protected. Select a
+  whole project or expand it to choose folders. Expect a rebuild on the next run.
+
+The six personal file categories are off by default.
+
 - **Installers** finds DMG, PKG and XIP files. **Archives** finds ZIP, 7z,
   RAR, tar and other supported compressed files.
 - **Partial downloads** finds .part and .crdownload files with a supported
@@ -511,7 +534,8 @@ confirmation. Deselecting or rescanning locks it again. Other app data needs
 a matching Upkeep uninstall record and file identity. Files that change after
 review, shared copies, active apps and helpers, links and inaccessible folders
 stay protected. Cleaner skips system locations, shared containers and Upkeep
-backups. It never runs automatically or empties Trash.
+backups, but links to them when they use 100 MB or more. It never runs
+automatically or empties Trash.
 
 ### Update review
 

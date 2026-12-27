@@ -46,7 +46,10 @@ final class DirectoryBatch {
 
     /// False is an incomplete listing, never an empty folder. Cleaner requires
     /// a complete listing. Storage Explorer can show an explicitly partial size.
-    func read<Entry>(_ fd: Int32, limit: Int, addingCommon: UInt32, addingFile: UInt32 = 0,
+    ///
+    /// `addingExtended` fields follow the file fields. A volume without them
+    /// still returns the record, so check `returned.forkattr` in the record.
+    func read<Entry>(_ fd: Int32, limit: Int, addingCommon: UInt32, addingFile: UInt32 = 0, addingExtended: UInt32 = 0,
                      fallback: (String) -> Entry,
                      decode: (UnsafeRawBufferPointer, Range<Int>, fsobj_type_t?) -> Entry?,
                      visit: (Entry) throws -> Bool) throws -> Bool {
@@ -55,10 +58,12 @@ final class DirectoryBatch {
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attributes.commonattr = requested | UInt32(ATTR_CMN_ERROR)
         attributes.fileattr = Self.file | addingFile
+        attributes.forkattr = addingExtended
+        let options = FSOPT_PACK_INVAL_ATTRS | (addingExtended == 0 ? 0 : FSOPT_ATTR_CMN_EXTENDED)
         var visited = 0
         while true {
             try Task.checkCancellation()
-            let count = getattrlistbulk(fd, &attributes, buffer.baseAddress!, buffer.count, UInt64(FSOPT_PACK_INVAL_ATTRS))
+            let count = getattrlistbulk(fd, &attributes, buffer.baseAddress!, buffer.count, UInt64(options))
             if count == 0 { return true }
             if count < 0 {
                 if errno == EINTR { continue }

@@ -56,6 +56,8 @@ struct CleanerResultsView: View {
     let compare: (DuplicateComparison) -> Void
     let exclude: (CleanerExclusions.Rule) -> Void
     let manageExclusions: () -> Void
+    let backupBytes: Int64
+    let reviewBackups: () -> Void
     let review: ([Item]) -> Void
     @UpkeepState private var category: CleanupGroup?
     @UpkeepState private var search = ""
@@ -104,7 +106,7 @@ struct CleanerResultsView: View {
         let visible = !filtering ? results.scoped : results.scoped.filter { item in
             (category == nil || item.group == category)
             && (lock == nil || item.lock == lock)
-            && (item.file?.bytes ?? 0) >= minimum.rawValue
+            && (item.file?.freedBytes ?? 0) >= minimum.rawValue
             && (age?.includes(item.file, at: scan.finished) ?? true)
             && (appFilter == nil || item.owner.appPath == appFilter?.id)
             && (search.isEmpty || item.owner.name.localizedCaseInsensitiveContains(search)
@@ -163,6 +165,14 @@ struct CleanerResultsView: View {
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                     }
+                    if backupBytes >= 100_000_000, scope != .selected {
+                        HStack(spacing: 8) {
+                            Button("Review Upkeep Backups…", systemImage: "clock.arrow.circlepath", action: reviewBackups)
+                                .buttonStyle(.link)
+                            Text("\(CleanupScan.size(backupBytes)) kept to undo app updates")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     if scope != .selected { ScanWarnings(messages: scan.warnings) }
                     if !scan.exclusions.rules.isEmpty, scope != .selected {
                         Button("\(WorkspaceSummary.count(scan.exclusions.rules.count, "exclusion", "exclusions")) · Manage…",
@@ -196,12 +206,12 @@ struct CleanerResultsView: View {
                                 .fixedSize(horizontal: false, vertical: true).padding(.bottom, 3)
                         }
                         if scope == .individual, !visible.isEmpty {
-                            Label(cacheGuidance(visible) ?? "Check each item and choose what to move. These files are never selected in bulk.",
+                            Label(cacheGuidance(visible) ?? "Check each item and choose what to move. Upkeep never selects these for you.",
                                   systemImage: "eye")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         if scope == .suggested, !visible.isEmpty {
-                            Label("Standard caches and logs. Apps may rebuild caches after cleanup.", systemImage: "info.circle")
+                            Label("Caches, logs and downloads that apps and simulators can rebuild when they need them.", systemImage: "info.circle")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         ForEach(CleanerResultsGroup.rows(visible, grouped: scope != .selected && search.isEmpty,
@@ -282,8 +292,8 @@ struct CleanerResultsView: View {
     private func cacheGuidance(_ items: [Item]) -> String? {
         let games = items.contains { $0.group == .games }
         let projects = items.contains { $0.source == .project }
-        if games && projects { return "Choose game and project caches individually. The next launch or build may take longer." }
-        if projects { return "Choose project caches individually. The next build may take longer." }
+        if games && projects { return "Check each game and project before choosing. The next launch or build may take longer." }
+        if items.allSatisfy({ $0.source == .project }) { return "Expand a project to choose individual folders. The next build may take longer." }
         if games { return "Choose game caches individually. Steam may download artwork again." }
         return nil
     }
@@ -414,7 +424,7 @@ struct CleanerResultsView: View {
                 Button(all ? "Deselect \(eligible.count)" : "Select \(eligible.count) · \(CleanupScan.sizeEstimate(visible))") {
                     if all { selection.subtract(eligible) } else { selection.formUnion(eligible) }
                 }
-                .help("Select visible standard caches and logs. Excludes project and game caches, personal files, workflow logs and leftovers.")
+                .help("Select visible standard caches and logs. Excludes projects, game caches, larger downloads, personal files, workflow logs and leftovers.")
             }
             SettingsSearchField(prompt: "Find files", text: $search).frame(minWidth: 105, maxWidth: 225)
         }
@@ -493,6 +503,7 @@ private struct CleanerResultsGroup: Identifiable {
                 if let project = item.project { return "project|" + project.root.path }
                 if let report = item.report { return "report|" + report.title }
                 if item.developer?.isArchive == true { return "brew-downloads" }
+                if let device = item.developer?.device { return "simulator|" + device }
             }
             return "item|" + item.id
         }
@@ -531,7 +542,9 @@ private struct CleanerGroupRow: View {
 
     var body: some View {
         if let first = items.first {
-            let selectable = items.allSatisfy(\.bulkEligible)
+            // One checkbox per project or simulator is still a deliberate choice.
+            // Its warnings and paths come up again before anything moves.
+            let selectable = items.allSatisfy { $0.bulkEligible || ($0.selectable && ($0.project != nil || $0.developer != nil)) }
             let title = first.developer?.isArchive == true ? "Homebrew downloads" : first.report?.title ?? first.owner.name
             let selected = items.filter { selection.contains($0.id) }.count
             let quit = items.first { $0.resolution == .quit }
@@ -607,7 +620,7 @@ private struct CleanerGroupRow: View {
             return "\(items.count) files · \(detail)" + (report == .actions ? " · Logs can expire online" : "")
         }
         if items.first?.developer?.isArchive == true {
-            return "\(items.count) files · At least 120 days old · " + (selected > 0 ? "\(selected) selected" : "Select individually")
+            return "\(items.count) files · At least \(DeveloperCache.archiveDays) days old · " + (selected > 0 ? "\(selected) selected" : "Select individually")
         }
         let logs = items.filter { $0.kind == .log }.count
         let caches = items.count - logs
@@ -615,7 +628,9 @@ private struct CleanerGroupRow: View {
         if caches > 0 { details.append(WorkspaceSummary.count(caches, "cache", "caches")) }
         if logs > 0 { details.append(WorkspaceSummary.count(logs, "log", "logs")) }
         if selected > 0 { details.append("\(selected) selected") }
-        else if items.contains(where: { $0.needsApproval && $0.selectable }) { details.append("Select individually") }
+        else if items.contains(where: { $0.needsApproval && $0.selectable && $0.project == nil && $0.developer == nil }) {
+            details.append("Select individually")
+        }
         if canQuit { details.append("Running") }
         else if items.allSatisfy({ !$0.selectable }) { details.append("Protected") }
         return details.joined(separator: " · ")

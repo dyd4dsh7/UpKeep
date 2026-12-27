@@ -6,6 +6,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case logs = "Logs & reports"
     case developer = "Package caches"
     case xcode = "Xcode caches"
+    case simulators = "Simulators"
     case leftovers = "Leftovers"
     case projects = "Project caches"
     case installers = "Installers"
@@ -15,7 +16,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case partials = "Partial downloads"
     case captures = "Screen captures"
 
-    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .logs, .leftovers]
+    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .simulators, .logs, .leftovers]
     static let personalFiles: Set<Self> = [.installers, .downloads, .duplicates, .archives, .partials, .captures]
 
     static func caches(for id: String) -> Self {
@@ -44,7 +45,14 @@ struct CleanerOptions: Equatable, Sendable {
     var groups = CleanupGroup.standard
     var projectFolder: URL?
     var includeDevelopmentChunks = false
+    var includeInstalledPackages = false
     var downloads = DownloadRules()
+
+    /// Include project caches when there is an obvious folder to check.
+    static func suggested(in library: URL) -> Self {
+        guard let folder = ProjectCache.suggestedFolder(in: library) else { return Self() }
+        return Self(groups: CleanupGroup.standard.union([.projects]), projectFolder: folder)
+    }
 
     var canScan: Bool { !groups.isEmpty && (!groups.contains(.projects) || projectFolder != nil) }
 }
@@ -218,7 +226,7 @@ enum AppDataLocator {
         var isLeftover: Bool { source == .unverified || (source == .application && owner.appPath == nil) }
         var needsApproval: Bool {
             unlocked || source.isPersonalFile || source == .project || group == .games || report == .actions
-                || developer?.isArchive == true || additionalAppLocation
+                || developer?.isArchive == true || developer?.individual == true || additionalAppLocation
         }
         var additionalAppLocation: Bool {
             if owner.electronProfile != nil { return true }
@@ -279,6 +287,7 @@ enum AppDataLocator {
                 case "httpcache": "Web downloads"
                 default: url.lastPathComponent
                 }
+                if parent.hasPrefix("t3code-preview-") { return "Preview browser · \(description)" }
                 return parent == "Default" || parent.hasPrefix("Profile ") || parent == "t3code-v2" || url.lastPathComponent == "cache2"
                     ? "\(parent) · \(description)" : description
             }
@@ -288,11 +297,9 @@ enum AppDataLocator {
             if group == .games { return "Steam may download artwork and other cached files again. Games and saves stay in place." }
             if developer?.isArchive == true { return "Keep this installer if you need to reinstall offline." }
             return switch source {
-            case .project: project?.kind.isDevelopmentChunk == true
-                ? "Next.js will need to rebuild these development chunks. Stop the development server before moving them."
-                : "The next build may be slower. Stop any development servers and builds first."
+            case .project: project?.kind.warning ?? ""
             case .developer: unlocked ? "Recently changed cache. Finish any builds or installs before moving it."
-                                      : "The tool may download or rebuild these files next time."
+                                      : developer?.note ?? "The tool may download or rebuild these files next time."
             case .unverified: "Upkeep couldn’t verify the owner. Only move this if you recognize it."
             case .report: report == .actions ? "Workflow logs can expire online. Keep this copy if you need it."
                                              : "You may need this report for troubleshooting."
@@ -308,12 +315,10 @@ enum AppDataLocator {
             if unlocked, source == .developer { return "Manually unlocked for this scan. The tool may download or rebuild these files." }
             switch source {
             case .project:
-                if project?.kind.isDevelopmentChunk == true {
-                    return "Generated scripts, styles and source maps under .next/dev. Production builds, source files and installed packages stay in place."
-                }
-                return "Generated files in a recognized project cache. Source files and installed packages stay in place."
+                return project?.kind.evidence ?? ""
             case .developer:
-                if developer?.isArchive == true { return "Homebrew download at least 120 days old. Homebrew may download it again." }
+                if developer?.isArchive == true { return "Homebrew download at least \(DeveloperCache.archiveDays) days old. Homebrew may download it again." }
+                if developer?.device != nil { return "System files inside a shut-down simulator. Its apps, accounts and photos stay in place." }
                 return "Known cache location. Finish any builds and package installs first."
             case .report: return "Local log or report at least \(report?.days ?? 7) days old."
             case .installer, .largeFile, .archive: return "Unchanged for \(downloadRules?.age.label ?? "7+ days")."
@@ -390,6 +395,8 @@ struct CleanupScan: Sendable {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    /// Counts only what these items free on their own. Shared blocks come
+    /// back once every copy is gone, so a total is never an overestimate.
     static func total(_ items: [AppDataLocator.Item]) -> Int64 {
         items.reduce(into: Totals()) { $0.add($1) }.bytes
     }
@@ -405,7 +412,7 @@ struct CleanupScan: Sendable {
 
         mutating func add(_ item: AppDataLocator.Item) {
             count += 1
-            guard let size = item.file?.bytes else { return }
+            guard let size = item.file?.freedBytes else { return }
             measured += 1
             let sum = bytes.addingReportingOverflow(size)
             bytes = sum.overflow || size < 0 ? .max : sum.partialValue

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct CleanerView: View {
     @UpkeepStoreReference private var store
-    @UpkeepState private var options = CleanerOptions()
+    @UpkeepState private var options = CleanerOptions.suggested(in: AppDataLocator.defaultLibrary)
     @UpkeepState private var scannedOptions = CleanerOptions()
     @UpkeepState private var result: CleanupScan?
     @UpkeepState private var configuring = true
@@ -18,6 +18,8 @@ struct CleanerView: View {
     @UpkeepState private var notice: String?
     @UpkeepState private var error: String?
     @UpkeepState private var compactHeader = false
+    @UpkeepState private var backupBytes: Int64 = 0
+    @UpkeepState private var showingBackups = false
 
     private var subtitle: String {
         guard let result, !configuring, scanID == nil else { return "Choose where to scan. Review before moving files." }
@@ -74,6 +76,8 @@ struct CleanerView: View {
                                        if !exclusions.rules.contains(rule) { exclusions.rules.append(rule) }
                                    },
                                    manageExclusions: { showingExclusions = true },
+                                   backupBytes: backupBytes,
+                                   reviewBackups: { showingBackups = true },
                                    review: { review = CleanupRequest(uninstall: nil, items: $0) })
                     .id(result.finished)
             } else {
@@ -115,6 +119,13 @@ struct CleanerView: View {
                 self.error = error.localizedDescription
             }
         }
+        // Upkeep's own backups have separate recovery rules. Point to them
+        // here because they can be larger than everything else in a scan.
+        .task(id: result?.finished) {
+            guard result != nil else { return }
+            backupBytes = await store.recoveryStorage()?.measuredBytes ?? 0
+        }
+        .sheet(isPresented: $showingBackups) { RecoveryStorageSheet() }
         .sheet(isPresented: $showingExclusions) {
             CleanerExclusionsView(exclusions: $exclusions)
         }

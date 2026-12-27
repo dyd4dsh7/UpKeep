@@ -184,7 +184,8 @@ struct StorageExplorerView: View {
                 Button("Review in Cleaner…", systemImage: "sparkles") { configureCleaner(.init(groups: groups)) }
             } else if area.isApplications {
                 Button("Review in Uninstaller…", systemImage: "trash") { store.selection = .uninstaller }
-            } else if area == .simulators || area == .archives {
+            }
+            if area == .simulators || area == .archives {
                 Button("Open Xcode", systemImage: "arrow.up.forward.app") { model.openApplication("com.apple.dt.Xcode", name: "Xcode") }
             }
         }
