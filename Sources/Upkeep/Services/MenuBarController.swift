@@ -22,7 +22,6 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         let preferences: MonitorPreferences
         let widthBudget: CGFloat
         let singleDisplay: Bool
-        let menuOnly: Bool
         let state: UpdateCheckState
         let lastChecked: Date?
     }
@@ -34,6 +33,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
     private weak var store: UpkeepStore?
     private var observers = Set<AnyCancellable>()
     private var isRefreshScheduled = false
+    private var windowsClosed = false
     private var appliedPresentation: Presentation?
     private var statusVisibility: AnyCancellable?
     private var widthBudget: CGFloat = 300
@@ -58,6 +58,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         dashboard.close()
         appliedPresentation = nil
         self.store = store
+        windowsClosed = false
         observers.removeAll()
         // The store publishes once after each change phase; settings publish
         // before each assignment. Coalesce both into one refresh per run loop.
@@ -72,7 +73,26 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             .store(in: &observers)
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshDock(force: true) }
+            .sink { [weak self] _ in
+                self?.updateDockVisibility()
+                self?.refreshDock(force: true)
+            }
+            .store(in: &observers)
+        // Wait until AppKit has ordered out the closing window. A popover
+        // isn't a workspace window, but Settings and minimized windows count.
+        NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)
+            .filter { ($0.object as? NSWindow)?.canBecomeMain == true }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, !NSApp.windows.contains(where: {
+                    $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized)
+                }) else { return }
+                windowsClosed = true
+                updateDockVisibility()
+            }
+            .store(in: &observers)
+        NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)
+            .sink { [weak self] _ in self?.restoreDockForWindow() }
             .store(in: &observers)
         widthBudget = Self.screenBudget
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
@@ -103,7 +123,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             // explicit open during launch always wins over the menu setting.
             DispatchQueue.main.async { [weak self] in
                 guard store.navigation.workspace == .awaitingMenu else { return }
-                guard self?.appliedPresentation?.menuOnly == true, self?.statusItem?.isVisible == true,
+                guard settings.startsInMenuBar, self?.statusItem?.isVisible == true,
                       self?.statusItem?.button != nil, let window = MainWindow.window, window.attachedSheet == nil else {
                     store.navigation.workspace = .open
                     return
@@ -112,6 +132,11 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
                 store.navigation.workspace = .menuOnly
             }
         }
+    }
+
+    func restoreDockForWindow() {
+        windowsClosed = false
+        updateDockVisibility()
     }
 
     private func scheduleRefresh() {
@@ -142,7 +167,6 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             preferences: preferences,
             widthBudget: widthBudget,
             singleDisplay: NSScreen.screens.count == 1,
-            menuOnly: settings.startsInMenuBar,
             state: store.updateCheckState,
             lastChecked: store.lastChecked
         )
@@ -150,8 +174,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             appliedPresentation = presentation
             apply(presentation)
         }
-        // Apply the activation policy first. A menu-only launch should not
-        // decode and draw the Dock artwork just before hiding it.
+        updateDockVisibility()
         refreshDock(force: false)
     }
 
@@ -170,7 +193,6 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             statusVisibility = nil
             placement = nil
             widthBudget = Self.screenBudget
-            setMenuOnly(false)
             pendingPresentation = nil
             dashboard.close()
             if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
@@ -180,12 +202,16 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         }
 
         if statusItem == nil { createStatusItem() }
-        setMenuOnly(presentation.menuOnly)
         updateLabel(store?.macMonitor.menuValues ?? [])
     }
 
-    private func setMenuOnly(_ enabled: Bool) {
-        let canHideDock = enabled && statusItem?.button != nil && statusItem?.isVisible == true
+    // Finder can change the activation policy without changing the status item.
+    // Never remove the Dock entry unless the menu bar offers a way back.
+    private func updateDockVisibility() {
+        guard let settings = store?.settings else { return }
+        let menuOnly = settings.monitorPreferences.menuOnly || (windowsClosed && settings.hideDockIconOnClose)
+        let canHideDock = menuOnly && settings.hasCompletedSetup && settings.showMenuBarItem
+            && statusItem?.button != nil && statusItem?.isVisible == true
         let policy: NSApplication.ActivationPolicy = canHideDock ? .accessory : .regular
         guard NSApp.activationPolicy() != policy, NSApp.setActivationPolicy(policy) else { return }
         if !canHideDock { refreshDock(force: true) }
@@ -293,7 +319,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
             .sink { [weak self] visible in
                 guard let self else { return }
                 if !visible { dashboard.close() }
-                setMenuOnly(appliedPresentation?.menuOnly == true)
+                updateDockVisibility()
             }
     }
 
@@ -434,7 +460,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         let checking = store.updateCheckState == .checking
         add(checking ? "Checking for Updates…" : "Check for Updates", .check).isEnabled = !checking
         menu.addItem(.separator())
-        if store.settings.monitorPreferences.menuOnly { add("Show Dock Icon", .showDock) }
+        if NSApp.activationPolicy() == .accessory { add("Show Dock Icon", .showDock) }
         add("Settings…", .settings, key: ",")
         menu.addItem(.separator())
         add("Quit Upkeep", .quit, key: "q")
@@ -459,8 +485,11 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         case .check: Task { await store.scan() }
         case .customize:
             DispatchQueue.main.async { [weak self] in self?.toggleDashboard(customize: true) }
-        case .showDock: store.settings.monitorPreferences.menuOnly = false
+        case .showDock:
+            if store.settings.monitorPreferences.menuOnly { store.settings.monitorPreferences.menuOnly = false }
+            restoreDockForWindow()
         case .settings:
+            restoreDockForWindow()
             NSApp.activate()
             MainWindow.settingsAction?()
         case .quit: NSApp.terminate(nil)

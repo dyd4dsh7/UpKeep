@@ -50,6 +50,7 @@ enum MainWindow {
 
     static func open() {
         UpkeepAppDelegate.store?.navigation.workspace = .open
+        MenuBarController.shared.restoreDockForWindow()
         NSApplication.shared.activate(ignoringOtherApps: true)
         if let openAction {
             openAction(id: id)

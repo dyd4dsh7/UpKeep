@@ -287,6 +287,15 @@ struct SettingsView: View {
                         }
                 }
                 SettingsOptionRow(
+                    title: "Close to menu bar",
+                    detail: "Hide the Dock icon when the last window closes. Reopen Upkeep from the menu bar.",
+                    systemImage: "macwindow"
+                ) {
+                    Toggle("Close to menu bar", isOn: $settings.hideDockIconOnClose)
+                        .labelsHidden()
+                }
+                .disabled(!settings.showMenuBarItem || settings.monitorPreferences.menuOnly)
+                SettingsOptionRow(
                     title: "Menu bar only",
                     detail: "Hide the Dock icon and start without opening a window. Right-click Upkeep to restore the icon.",
                     systemImage: "menubar.arrow.up.rectangle"

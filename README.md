@@ -257,7 +257,11 @@ item is off, choose **View › Enable Menu Bar Dashboard**.
    tight. **Compact before hiding readings** controls the last step before
    overflow. Find hidden items under **Reading details** or **View › Inspect
    Reading**. macOS can still hide the entire item on a crowded menu bar.
-6. **Menu bar only** hides the Dock icon and starts Upkeep without opening
+6. Close the last window with the red button or **⌘W** to keep Upkeep in
+   the menu bar and hide its Dock icon. Right-click the menu bar item and
+   choose **Open Upkeep** to bring both back. Turn off **Close to menu bar**
+   in **Settings › General** to keep the Dock icon visible. **⌘Q** quits Upkeep.
+7. **Menu bar only** hides the Dock icon and starts Upkeep without opening
    a window after setup. Right-click and choose **Show Dock Icon** to undo
    it. Opening Upkeep again from Finder brings back the window.
 

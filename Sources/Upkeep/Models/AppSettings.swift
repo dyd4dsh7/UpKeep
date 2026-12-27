@@ -270,6 +270,7 @@ final class AppSettings: ObservableObject {
         }
     }
     @Published var showMenuBarCount: Bool { didSet { save(showMenuBarCount, "showMenuBarCount") } }
+    @Published var hideDockIconOnClose: Bool { didSet { save(hideDockIconOnClose, "hideDockIconOnClose") } }
     @Published var menuBarMetrics: Set<MenuBarMetric> {
         didSet { save(MenuBarMetric.allCases.filter(menuBarMetrics.contains).map(\.rawValue), "menuBarMetrics") }
     }
@@ -345,6 +346,7 @@ final class AppSettings: ObservableObject {
             "dailyRefreshTimeMinutes": 9 * 60,
             "showMenuBarItem": true,
             "showMenuBarCount": true,
+            "hideDockIconOnClose": true,
             "stackMenuReadings": true,
             "compactMenuDashboard": true,
             "showDockBadge": true,
@@ -373,6 +375,7 @@ final class AppSettings: ObservableObject {
         dailyRefreshTimeMinutes = defaults.integer(forKey: "dailyRefreshTimeMinutes")
         showMenuBarItem = defaults.bool(forKey: "showMenuBarItem")
         showMenuBarCount = defaults.bool(forKey: "showMenuBarCount")
+        hideDockIconOnClose = defaults.bool(forKey: "hideDockIconOnClose")
         menuBarMetrics = MenuBarMetric.saved(in: defaults)
         monitorPreferences = MonitorPreferences.saved(in: defaults)
         if let data = defaults.data(forKey: "monitorLayouts.v1"),

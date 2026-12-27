@@ -4,6 +4,12 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.30.2 — 2026-12-27
+
+- Close the last window with the red button or **⌘W** to hide the Dock icon and keep Upkeep running in the menu bar. Right-click the menu bar item and choose **Open Upkeep** to return. **⌘Q** still quits Upkeep.
+- **Close to menu bar** is on by default. Turn it off in **Settings › General** to keep the Dock icon visible. If the menu bar item is off, the Dock icon stays visible.
+- Fixed **Menu bar only** so opening Upkeep from Finder keeps the Dock icon hidden.
+
 ## 0.30.1 — 2026-12-25
 
 - Fixed a false Rustup scan warning when a Rust toolchain update is available. Upkeep now shows the update in Developer Packages.
