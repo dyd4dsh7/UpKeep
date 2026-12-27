@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.34.0", date: "27 December 2026", changes: [
+            "Cleaner now deletes files permanently instead of moving them to Trash, so you get the space back right away. The confirmation says so before you delete, and History lists what went. You can’t put these files back. Uninstalling an app still moves it to Trash. Items cleaned by earlier versions can still be put back while they’re in Trash."
+        ]),
         UpkeepRelease(version: "0.33.0", date: "27 December 2026", changes: [
             "Cleaner points out the large items it leaves alone. See Large Items lists video libraries, virtual machines, Docker’s disk image, simulator systems, the Android SDK and emulators, the pnpm store, Xcode archives and iPhone backups of 1 GB or more. Each one says how to free the space. Simulator systems also show which simulators use them and when they were last used.",
             "Claude scratch files now covers the saved output of commands from closed chats when it reaches 10 MB. A stuck command can leave gigabytes behind.",

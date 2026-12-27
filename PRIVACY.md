@@ -254,7 +254,7 @@ direct children. It checks for a package.json file and compares build tools’
 working directories and open cache paths with the projects. It does not read
 command arguments, source code, log contents or package manifests.
 Uninstaller lists local apps and measures bundle sizes when requested.
-Scanning and cancelling move nothing.
+Scanning and cancelling delete nothing.
 
 After a scan, Cleaner looks for large iMovie and Final Cut Pro libraries,
 virtual machines, Docker’s disk image, simulator systems, the Android SDK and
@@ -291,7 +291,8 @@ groups you marked **Not a Duplicate** use macOS UserDefaults. History records of
 uninstalls include where the item was and where it went in the Trash, so it can be
 put back. Each confirmed Cleaner or app removal saves a local receipt under
 `~/Library/Application Support/Upkeep/TrashReceipts/`. Receipts include paths,
-app identifiers, file identities and the outcome of each move. For an Electron
+app identifiers, file identities and the outcome for each item. Cleaner deletes
+files permanently, so its receipts are a record only. For an Electron
 cache, the receipt also records the verified product, signing team and profile
 folder identity so recovery can check the destination. Receipts also
 identify matching data left behind during an uninstall. An interrupted move

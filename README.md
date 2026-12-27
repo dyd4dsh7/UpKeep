@@ -393,7 +393,7 @@ Cleaner opens scan options for a fresh review.
 Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
 
 1. Choose the locations to check or use **Scan Presets** to set up a scan.
-   Review the settings, then choose **Scan My Mac**. A scan never moves files.
+   Review the settings, then choose **Scan My Mac**. A scan never deletes files.
    **Scan Again** rechecks ownership and activity. Only unchanged, eligible
    items stay selected. Temporary unlocks expire.
 2. Open **Suggested**, **Review**, **Protected** or **Selected**. Filter by category,
@@ -404,9 +404,9 @@ Open **Cleaner** in the sidebar or from **Startup disk** on the Dashboard.
    caches and logs. In **Review**, choose personal files, project and game
    caches, workflow logs, leftovers and unlocked folders individually.
    The selected total includes items hidden by a filter.
-4. Choose **Review Selection** to see every path. **Move to Trash** is a
-   separate confirmation. Space remains in use while files are in Trash.
-   Choose **Open Trash** after a cleanup to empty it in Finder.
+4. Choose **Review Selection** to see every path. **Delete Permanently** is a
+   separate confirmation. The files don’t go to Trash, so the space comes back
+   right away and you can’t put them back. History lists what was deleted.
 
 Developer tools often clone files, so several folders can share the same disk
 space. For developer and project caches, Cleaner counts only the space that
@@ -419,7 +419,7 @@ temporary folders and leftovers. You can turn each off. **Project caches** is al
 `~/Github` or `~/Developer`.
 Cleaner checks up to four independent locations at a time, or one in Low Power
 Mode. For large folders it can read metadata in batches.
-Before a move, Cleaner checks every entry again and keeps the folder if the
+Before deleting an item, Cleaner checks every entry again and keeps the folder if the
 contents have changed or cannot be verified.
 
 - **App & web caches** checks bundle IDs and verifies the publisher for
@@ -508,7 +508,7 @@ The six personal file categories are off by default.
   it protected. Upkeep reserves the oldest matching copy across all categories.
   **Compare Copies** shows the two local previews. **Keep This File Instead**
   changes the reserved copy for this scan and clears selections for that set.
-  Both files are checked again before any move. Dates and tags can differ.
+  Both files are checked again before one is deleted. Dates and tags can differ.
 
 The six personal file categories start in Downloads. **Choose Folder** lets
 you check another local folder in your home directory. **Include one level
@@ -547,14 +547,14 @@ a matching Upkeep uninstall record and file identity. Files that change after
 review, shared copies, active apps and helpers, links and inaccessible folders
 stay protected. Cleaner skips system locations, shared containers and Upkeep
 backups, but links to them when they use 100 MB or more. It never runs
-automatically or empties Trash.
+automatically.
 
 **See Large Items** appears above the results when Upkeep finds iMovie or Final
 Cut Pro libraries, virtual machines, Docker’s disk image, simulator systems, the
 Android SDK, Android emulators, the pnpm store, Xcode archives or iPhone backups
 of 1 GB or more. It shows each size and how to free the space in the app or tool
 that owns it. Simulator systems also show which simulators use them. Upkeep
-never moves these. If macOS hides a video library’s size, choose **Measure**.
+never deletes these. If macOS hides a video library’s size, choose **Measure**.
 macOS may then ask you to allow access.
 
 ### Update review
@@ -657,7 +657,8 @@ Choose **History** in Cleaner or Uninstaller to see **Cleanups and uninstalls**.
 Select only the items you want back. A reinstalled app or a file already
 restored won’t block the others. Existing files are never overwritten.
 If Upkeep can’t verify an item or its original folder, check Finder’s Trash.
-Package-manager removals require reinstalling the package.
+Package-manager removals require reinstalling the package. Files that Cleaner
+deleted can’t be put back. **Details** lists them.
 
 ### Uninstall
 

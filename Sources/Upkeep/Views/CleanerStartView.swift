@@ -196,7 +196,7 @@ struct CleanerStartView: View {
         Button("Scan My Mac", systemImage: "magnifyingglass", action: start)
             .buttonStyle(.borderedProminent).controlSize(.large).fixedSize()
             .disabled(!canScan)
-            .help(canScan ? "Scan selected locations without moving anything" : disabledReason)
+            .help(canScan ? "Scan selected locations without deleting anything" : disabledReason)
     }
 
     private func preset(_ groups: Set<CleanupGroup>, downloads: DownloadRules = DownloadRules(), deep: Bool = false) {

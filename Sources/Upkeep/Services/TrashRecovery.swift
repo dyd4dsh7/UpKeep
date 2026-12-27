@@ -16,6 +16,8 @@ struct TrashRecovery: Identifiable, Sendable {
         case manual = "Check Finder’s Trash"
         case kept = "Kept"
         case homebrew = "Reinstall with Homebrew"
+        case deleted = "Deleted"
+        case unconfirmed = "Deletion wasn’t confirmed"
     }
 
     let item: TrashedItem
@@ -92,6 +94,11 @@ struct TrashRecovery: Identifiable, Sendable {
         if item.outcome == .homebrew { return Self(item: item, status: .homebrew) }
         if item.outcome == .unavailable { return Self(item: item, status: .unavailable) }
         if item.outcome == .kept { return Self(item: item, status: .kept) }
+        if item.outcome == .deleted { return Self(item: item, status: .deleted) }
+        if item.outcome == .deleting {
+            let present = item.identity != nil && (try? CleanerFile.identity(at: URL(fileURLWithPath: item.originalPath))) == item.identity
+            return Self(item: item, status: present ? .kept : .unconfirmed)
+        }
         guard let original = validOriginal(item) else { return Self(item: item, status: .blocked) }
         do {
             return try CleanerFile.withDirectory(original.deletingLastPathComponent()) { target, directory in

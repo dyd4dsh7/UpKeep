@@ -1102,6 +1102,8 @@ enum UpdateRecordAction: String, Codable, Sendable {
 struct TrashedItem: Codable, Hashable, Sendable, Identifiable {
     enum Outcome: String, Codable, Sendable {
         case pending, moved, kept, unavailable, finder, homebrew
+        /// Cleaner deletes for good. `deleting` was never confirmed.
+        case deleting, deleted
     }
     var id: String { originalPath }
     let originalPath: String
@@ -1138,6 +1140,12 @@ struct UpdateRecord: Identifiable, Codable, Hashable, Sendable {
 
     var isUninstall: Bool { action == .uninstall }
     var isCleanup: Bool { kind == .cleanup }
+    /// A cleanup with nothing in Trash to put back.
+    var isPermanent: Bool {
+        isCleanup && trashedItems?.allSatisfy { item in
+            item.outcome.map { [.deleted, .deleting, .kept, .unavailable].contains($0) } ?? false
+        } == true
+    }
     var usesTrashReceipt: Bool { trashedItems?.contains { $0.outcome != nil } == true }
     var removalLabel: String? {
         if isCleanup { return "Cleanup" }

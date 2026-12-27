@@ -302,15 +302,15 @@ enum AppDataLocator {
             if developer?.isArchive == true { return "Keep this installer if you need to reinstall offline." }
             return switch source {
             case .project: project?.kind.warning ?? ""
-            case .developer: unlocked ? "Recently changed cache. Finish any builds or installs before moving it."
+            case .developer: unlocked ? "Recently changed cache. Finish any builds or installs before removing it."
                                       : scratchRepository ? "Contains a Git repository. Check for commits you haven’t pushed."
                                       : developer?.note ?? "The tool may download or rebuild these files next time."
-            case .unverified: "Upkeep couldn’t verify the owner. Only move this if you recognize it."
+            case .unverified: "Upkeep couldn’t verify the owner. Only remove this if you recognize it."
             case .report: report == .actions ? "Workflow logs can expire online. Keep this copy if you need it."
                                              : "You may need this report for troubleshooting."
             case .installer: "You’ll need another copy to reinstall offline."
             case .largeFile, .archive, .screenCapture: "This may be your only copy. Check it in Finder first."
-            case .partialDownload: "Moving this file may prevent the download from resuming."
+            case .partialDownload: "Removing this file may prevent the download from resuming."
             case .duplicate: "The matching copy stays in its folder. File dates and tags may differ."
             case .application: kind.warning
             }
@@ -487,7 +487,7 @@ struct CleanupOutcome: Sendable {
     var record: UpdateRecord?
     var message: String?
     var removedApp = false
-    var moved: [TrashedItem] {
-        record?.trashedItems?.filter { $0.outcome == .moved || $0.outcome == .finder } ?? []
+    var removed: [TrashedItem] {
+        record?.trashedItems?.filter { [.moved, .finder, .deleted].contains($0.outcome) } ?? []
     }
 }

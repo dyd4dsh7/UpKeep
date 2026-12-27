@@ -4,6 +4,10 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.34.0 — 2026-12-27
+
+- Cleaner now deletes files permanently instead of moving them to Trash, so you get the space back right away. The confirmation says so before you delete, and History lists what went. You can’t put these files back. Uninstalling an app still moves it to Trash. Items cleaned by earlier versions can still be put back while they’re in Trash.
+
 ## 0.33.0 — 2026-12-27
 
 - Cleaner points out the large items it leaves alone. **See Large Items** lists video libraries, virtual machines, Docker’s disk image, simulator systems, the Android SDK and emulators, the pnpm store, Xcode archives and iPhone backups of 1 GB or more. Each one says how to free the space. Simulator systems also show which simulators use them and when they were last used.

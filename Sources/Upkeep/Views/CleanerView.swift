@@ -24,7 +24,7 @@ struct CleanerView: View {
     @UpkeepState private var showingBackups = false
 
     private var subtitle: String {
-        guard let result, !configuring, scanID == nil else { return "Choose where to scan. Review before moving files." }
+        guard let result, !configuring, scanID == nil else { return "Choose where to scan. Review before deleting files." }
         let title = result.warnings.isEmpty ? "Estimated sizes" : "Partial scan"
         return "\(title) at \(result.finished.formatted(date: .omitted, time: .shortened))"
     }
@@ -56,7 +56,7 @@ struct CleanerView: View {
                     .padding(.horizontal, UpkeepLayout.pageInset).padding(.top, 12)
             }
             if scanID != nil {
-                WorkspaceScanningState(title: scanStage, detail: "Nothing moves until you review and confirm.")
+                WorkspaceScanningState(title: scanStage, detail: "Nothing is deleted until you review and confirm.")
                 Button("Cancel Scan") { scanID = nil }.padding(.bottom, 24)
             } else if let result, !configuring {
                 if let notice {
@@ -230,7 +230,7 @@ private struct CleanerProtectionView: View {
                     CleanupItemRow(item: item, selection: .constant([]), confirming: true)
                     Text(explanation)
                         .fixedSize(horizontal: false, vertical: true)
-                    Label("Nothing moves until you confirm a cleanup.", systemImage: "checkmark.shield")
+                    Label("Nothing is deleted until you confirm a cleanup.", systemImage: "checkmark.shield")
                         .font(.callout).foregroundStyle(.secondary)
                     if let error { Label(error, systemImage: "exclamationmark.triangle").textSelection(.enabled) }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(UpkeepLayout.pageInset)

@@ -2,7 +2,7 @@ import CoreServices
 import Foundation
 
 /// Data that can outweigh every cache on the Mac. Upkeep measures these and
-/// never offers to move them. The app or tool that made them has to.
+/// never offers to delete them. The app or tool that made them has to.
 struct LargeItem: Identifiable, Sendable {
     enum Kind: CaseIterable, Sendable {
         case iMovie, finalCut, parallels, vmware, virtualBox, docker, android, androidSDK, simulatorRuntime, pnpm, archives, deviceBackups

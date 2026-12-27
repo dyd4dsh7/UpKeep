@@ -168,7 +168,7 @@ extension UpkeepStore {
         var record = request.receipt
         do { try await dependencies.history.add(record) }
         catch {
-            return CleanupOutcome(message: "Nothing was moved. Upkeep couldn’t save a recovery record. \(error.localizedDescription)")
+            return CleanupOutcome(message: "Nothing was \(review == nil ? "deleted" : "moved"). Upkeep couldn’t save a record in History. \(error.localizedDescription)")
         }
 
         var result = CleanupOutcome()
@@ -198,15 +198,15 @@ extension UpkeepStore {
                 do {
                     try Task.checkCancellation()
                     guard let inventory else { throw CleanerError.processes }
-                    let destination = try await moveReviewedData(item, uninstall: review, inventory: inventory)
-                    // Only count a move after confirming the original object
+                    let destination = try await removeReviewedData(item, uninstall: review, inventory: inventory)
+                    // Only count a removal after confirming the original object
                     // has left its location. A permission prompt can be cancelled.
                     guard try CleanerFile.identity(at: item.url) != item.file?.identity else {
                         throw CleanerError.unconfirmed
                     }
                     let confirmed = try Self.confirmedDestination(destination, expected: item.file?.identity)
                     record.trashedItems?[index].trashPath = confirmed?.path ?? ""
-                    record.trashedItems?[index].outcome = confirmed == nil ? .finder : .moved
+                    record.trashedItems?[index].outcome = review == nil ? .deleted : confirmed == nil ? .finder : .moved
                     record.retainedData?[item.id] = nil
                 } catch CleanerFile.Problem.missing {
                     record.trashedItems?[index].outcome = .unavailable
@@ -214,7 +214,7 @@ extension UpkeepStore {
                     record.retainedData?[item.id] = nil
                 } catch {
                     let stillPresent = (try? CleanerFile.identity(at: item.url)) == item.file?.identity
-                    record.trashedItems?[index].outcome = stillPresent ? .kept : .pending
+                    record.trashedItems?[index].outcome = stillPresent ? .kept : review == nil ? .deleting : .pending
                     if !stillPresent { record.retainedData?[item.id] = nil }
                     record.trashedItems?[index].note = error.localizedDescription
                 }
@@ -227,16 +227,16 @@ extension UpkeepStore {
         }
         result.record = record
         if stopped {
-            result.message = "History couldn’t save the latest result. Upkeep stopped here. Check the paths below and use Finder’s Trash for recovery."
+            result.message = "History couldn’t save the latest result. Upkeep stopped here. \(review == nil ? "Check the paths below in Finder." : "Check the paths below and use Finder’s Trash for recovery.")"
         } else if result.message == nil, let skipped = record.trashedItems?.filter({
-            $0.outcome == .kept || $0.outcome == .unavailable || $0.outcome == .pending
+            [.kept, .unavailable, .pending, .deleting].contains($0.outcome)
         }), !skipped.isEmpty {
-            // Leaving a changed file alone is a decision, not a failed move.
-            let unclear = skipped.count { $0.outcome == .pending }
+            // Leaving a changed file alone is a decision, not a failure.
+            let unclear = skipped.count { $0.outcome == .pending || $0.outcome == .deleting }
             let left = skipped.count - unclear
             result.message = [
-                left == 0 ? nil : "Upkeep didn’t move \(WorkspaceSummary.count(left, "item", "items")).",
-                unclear == 0 ? nil : "Upkeep couldn’t confirm \(WorkspaceSummary.count(unclear, "move", "moves")).",
+                left == 0 ? nil : "Upkeep didn’t \(review == nil ? "delete" : "move") \(WorkspaceSummary.count(left, "item", "items")).",
+                unclear == 0 ? nil : "Upkeep couldn’t confirm \(review == nil ? WorkspaceSummary.count(unclear, "deletion", "deletions") : WorkspaceSummary.count(unclear, "move", "moves")).",
                 "The details below say why."
             ].compactMap { $0 }.joined(separator: " ")
         }
@@ -305,7 +305,8 @@ extension UpkeepStore {
         try Task.checkCancellation()
     }
 
-    private func moveReviewedData(_ item: AppDataLocator.Item, uninstall: UninstallReview?,
+    /// Cleaner deletes for good. Data removed along with an app goes to Trash.
+    private func removeReviewedData(_ item: AppDataLocator.Item, uninstall: UninstallReview?,
                                   inventory: CleanerScan) async throws -> URL? {
         func revalidate() async throws {
             if uninstall == nil, CleanerExclusions.saved.excludes(item) { throw CleanerFile.Problem.changed }
@@ -318,7 +319,11 @@ extension UpkeepStore {
             try Task.checkCancellation()
         }
         try await revalidate()
-        do { return try await CleanerScan.trash(item, library: inventory.library, respectExclusions: uninstall == nil) }
+        guard uninstall != nil else {
+            try await CleanerScan.delete(item, library: inventory.library)
+            return nil
+        }
+        do { return try await CleanerScan.trash(item, library: inventory.library) }
         catch {
             switch error {
             case CocoaError.fileWriteNoPermission, CocoaError.fileReadNoPermission, POSIXError.EACCES, POSIXError.EPERM:
@@ -327,7 +332,7 @@ extension UpkeepStore {
                 try await revalidate()
                 try await CleanerScan.verifyFile(item, library: inventory.library)
                 try Task.checkCancellation()
-                try CleanerScan.checkAtMove(item, library: inventory.library, respectExclusions: uninstall == nil)
+                try CleanerScan.checkAtRemoval(item, library: inventory.library, respectExclusions: false)
                 return try await withCheckedThrowingContinuation { continuation in
                     NSWorkspace.shared.recycle([item.url]) { destinations, failure in
                         if let destination = destinations.first(where: { $0.key.path == item.id })?.value {
@@ -473,18 +478,29 @@ private extension CleanerScan {
     }
 
     @concurrent
-    static func trash(_ item: Item, library: URL, respectExclusions: Bool) async throws -> URL? {
+    static func trash(_ item: Item, library: URL) async throws -> URL? {
         // Keep the final comparison and the native move on the same worker,
         // without suspension or a return to the main actor in between.
         try verifySnapshot(item, library: library)
         try Task.checkCancellation()
-        try checkAtMove(item, library: library, respectExclusions: respectExclusions)
+        try checkAtRemoval(item, library: library, respectExclusions: false)
         var destination: NSURL?
         try FileManager.default.trashItem(at: item.url, resultingItemURL: &destination)
         return destination as URL?
     }
 
-    static func checkAtMove(_ item: Item, library: URL, respectExclusions: Bool) throws {
+    /// The same final checks as a move. Once deletion starts, it can't be
+    /// cancelled partway through an item.
+    @concurrent
+    static func delete(_ item: Item, library: URL) async throws {
+        try verifySnapshot(item, library: library)
+        try Task.checkCancellation()
+        try checkAtRemoval(item, library: library, respectExclusions: true)
+        guard let file = item.file else { throw CleanerFile.Problem.unsafe }
+        try CleanerDeletion.delete(item.url, matching: file)
+    }
+
+    static func checkAtRemoval(_ item: Item, library: URL, respectExclusions: Bool) throws {
         guard let file = item.file else { throw CleanerFile.Problem.unsafe }
         if respectExclusions && CleanerExclusions.saved.excludes(item) { throw CleanerFile.Problem.changed }
         try item.owner.electronProfile?.validate(item.url, in: library, requireIdle: true)
@@ -527,7 +543,7 @@ private extension CleanupRequest {
             TrashedItem(originalPath: $0.url.path, trashPath: "", identity: $0.file?.identity,
                         parent: $0.file?.parent, owner: $0.source.hasAppOwner ? $0.owner.identifier : nil,
                         cleanupSource: $0.source, fileLocation: $0.fileLocation,
-                        electronProfile: $0.owner.electronProfile, outcome: .pending)
+                        electronProfile: $0.owner.electronProfile, outcome: uninstall == nil ? .deleting : .pending)
         }
         let app = uninstall?.app
         let retained = uninstall?.data.items.reduce(into: [String: FileIdentity]()) { values, item in
@@ -535,7 +551,7 @@ private extension CleanupRequest {
         }
         return UpdateRecord(id: id, date: Date(), name: app?.name ?? "Mac Cleaner",
             fromVersion: app?.installedVersion ?? "", toVersion: "", kind: app == nil ? .cleanup : .app,
-            originalAppPath: nil, backupPath: nil, recoveryNote: "Review individual items and recovery options in History.",
+            originalAppPath: nil, backupPath: nil, recoveryNote: app == nil ? "Deleted by Cleaner. These files can’t be put back." : "Review individual items and recovery options in History.",
             fromBuildVersion: app?.buildVersion, action: app == nil ? nil : .uninstall, trashedItems: entries, retainedData: retained)
     }
 }

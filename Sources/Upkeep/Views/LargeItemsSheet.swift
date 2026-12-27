@@ -9,7 +9,7 @@ struct LargeItemsSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceSummary(title: "Large Items", detail: "\(LargeItem.total(items)) that Upkeep never moves for you.",
+            WorkspaceSummary(title: "Large Items", detail: "\(LargeItem.total(items)) that Upkeep never deletes for you.",
                              systemImage: "externaldrive")
             ScrollView {
                 LazyVStack(spacing: 10) {

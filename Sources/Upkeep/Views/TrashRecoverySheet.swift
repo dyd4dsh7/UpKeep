@@ -14,16 +14,18 @@ struct TrashRecoverySheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceSummary(title: "Trash Recovery", detail: "\(record.name) · \(record.date.formatted())",
-                             systemImage: "arrow.uturn.backward.circle") {
+            WorkspaceSummary(title: record.isPermanent ? "Cleanup Details" : "Trash Recovery",
+                             detail: "\(record.name) · \(record.date.formatted())",
+                             systemImage: record.isPermanent ? "sparkles" : "arrow.uturn.backward.circle") {
                 Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
                     .disabled(working)
             }
             if let entries {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        Label("Choose what to put back. Upkeep won’t replace existing files or recreate missing folders.",
-                              systemImage: "lock.shield").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Label(record.isPermanent ? "Cleaner deletes files permanently. They can’t be put back."
+                              : "Choose what to put back. Upkeep won’t replace existing files or recreate missing folders.",
+                              systemImage: record.isPermanent ? "info.circle" : "lock.shield").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let summary { Text(summary).font(.headline) }
                         if let error = failures[""] { Text(error).foregroundStyle(.orange) }
                         ForEach(entries) { entry in row(entry) }
@@ -31,27 +33,32 @@ struct TrashRecoverySheet: View {
                 }
                 .disabled(working)
             } else {
-                WorkspaceScanningState(title: "Checking Trash…", detail: "Verifying each item and its original location.")
+                WorkspaceScanningState(title: record.isPermanent ? "Checking items…" : "Checking Trash…",
+                                       detail: "Verifying each item and its original location.")
             }
             WorkspaceDialogFooter {
-                Button("Open Trash", systemImage: "trash") { NSWorkspace.shared.open(TrashRecovery.trash) }
+                if !record.isPermanent {
+                    Button("Open Trash", systemImage: "trash") { NSWorkspace.shared.open(TrashRecovery.trash) }
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(working ? "Putting Back…" : "Put Back (\(selection.count))") {
-                    let chosen = entries?.filter { selection.contains($0.id) && $0.canRestore } ?? []
-                    guard !working, !chosen.isEmpty else { return }
-                    working = true
-                    Task {
-                        failures = await store.putBack(record, selected: chosen)
-                        entries = await TrashRecovery.review(record)
-                        let restored = failures[""] == nil ? chosen.count - failures.count : 0
-                        summary = "\(restored) of \(chosen.count) put back"
-                        selection = []
-                        working = false
+                if !record.isPermanent {
+                    Button(working ? "Putting Back…" : "Put Back (\(selection.count))") {
+                        let chosen = entries?.filter { selection.contains($0.id) && $0.canRestore } ?? []
+                        guard !working, !chosen.isEmpty else { return }
+                        working = true
+                        Task {
+                            failures = await store.putBack(record, selected: chosen)
+                            entries = await TrashRecovery.review(record)
+                            let restored = failures[""] == nil ? chosen.count - failures.count : 0
+                            summary = "\(restored) of \(chosen.count) put back"
+                            selection = []
+                            working = false
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selection.isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(selection.isEmpty)
             }
             .disabled(working)
         }
@@ -77,7 +84,7 @@ struct TrashRecoverySheet: View {
                     set: { if $0 { selection.insert(entry.id) } else { selection.remove(entry.id) } }
                 )).toggleStyle(.checkbox).labelsHidden()
             } else {
-                Image(systemName: entry.status == .restored ? "checkmark.circle" : "lock").foregroundStyle(.secondary)
+                Image(systemName: entry.status == .restored || entry.status == .deleted ? "checkmark.circle" : "lock").foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(original.lastPathComponent).font(.headline)

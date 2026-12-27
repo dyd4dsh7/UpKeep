@@ -34,7 +34,7 @@ struct AppRemovalReviewView: View {
                 resultView(outcome)
             } else if working {
                 let total = request?.uninstall == nil ? request?.items.count ?? 0 : 0
-                WorkspaceScanningState(title: total > 1 ? "Checking item \(checked + 1) of \(total)…" : "Checking your selection…",
+                WorkspaceScanningState(title: total > 1 ? "Deleting item \(checked + 1) of \(total)…" : "Checking your selection…",
                     detail: "Saving progress to History and keeping any items that changed.")
             } else if let request {
                 confirmation(request)
@@ -206,6 +206,7 @@ struct AppRemovalReviewView: View {
         let items = request.items
         let count = WorkspaceSummary.count(items.count, "data item", "data items")
         let sensitive = items.contains { $0.kind.sensitive }
+        let permanent = request.uninstall == nil
         let manual = items.contains(where: \.needsApproval)
         let manualTypes = [
             items.contains(where: \.unlocked) ? "unlocked folders" : nil,
@@ -227,14 +228,20 @@ struct AppRemovalReviewView: View {
                              systemImage: "checklist")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if let review = request.uninstall { appDetails(review) }
+                    if let review = request.uninstall {
+                        appDetails(review)
+                    } else {
+                        Label("Upkeep deletes these files right away. They don’t go to Trash and you can’t put them back.",
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                    }
                     if !items.isEmpty {
-                        WorkspaceSectionLabel(title: "Move to Trash", count: items.count)
+                        WorkspaceSectionLabel(title: permanent ? "Delete permanently" : "Move to Trash", count: items.count)
                         ForEach(items) { item in
                             CleanupItemRow(item: item, selection: .constant([]), confirming: true)
                         }
                     }
-                    if !usesHomebrew || !items.isEmpty {
+                    if !permanent, !usesHomebrew || !items.isEmpty {
                         Label("Items in Trash keep using space until you empty it. Upkeep never empties Trash. Check History for recovery options.",
                               systemImage: "arrow.uturn.backward.circle")
                             .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -248,13 +255,13 @@ struct AppRemovalReviewView: View {
                     .padding(.horizontal, UpkeepLayout.pageInset).padding(.vertical, 12)
             }
             if sensitive {
-                Toggle("I understand that moving this data can reset settings, sign me out or remove local work.",
+                Toggle("I understand that removing this data can reset settings, sign me out or remove local work.",
                        isOn: $acknowledged)
                     .toggleStyle(.checkbox).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, UpkeepLayout.pageInset).padding(.vertical, 12)
             }
             if manual {
-                Toggle("I checked the selected \(manualTypes.formatted()) and want to move them to Trash.",
+                Toggle("I checked the selected \(manualTypes.formatted()) and want to \(permanent ? "delete them permanently" : "move them to Trash").",
                        isOn: $acknowledgedReview)
                     .toggleStyle(.checkbox).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, UpkeepLayout.pageInset).padding(.vertical, 12)
@@ -265,7 +272,7 @@ struct AppRemovalReviewView: View {
                 }
                 Spacer()
                 cancel
-                Button(usesHomebrew ? "Uninstall with Homebrew" : "Move to Trash",
+                Button(usesHomebrew ? "Uninstall with Homebrew" : permanent ? "Delete Permanently" : "Move to Trash",
                        role: .destructive) {
                     guard !working else { return }
                     working = true
@@ -289,15 +296,17 @@ struct AppRemovalReviewView: View {
     private func resultView(_ result: CleanupOutcome) -> some View {
         let entries = result.record?.trashedItems ?? []
         let title = result.message != nil ? "Review Results" : result.removedApp ? "App Removed" : "Cleanup Complete"
-        let moved = Set(result.moved.map(\.originalPath))
-        let bytes = CleanupScan.total(request?.items.filter { moved.contains($0.url.path) } ?? [])
+        let removed = Set(result.removed.map(\.originalPath))
+        let permanent = request?.uninstall == nil
+        let bytes = CleanupScan.total(request?.items.filter { removed.contains($0.url.path) } ?? [])
+        let size = bytes > 0 ? " · About \(CleanupScan.size(bytes))" + (permanent ? " freed" : "") : ""
         return VStack(spacing: 0) {
-            WorkspaceSummary(title: title, detail: "\(result.moved.count) moved to Trash" + (bytes > 0 ? " · About \(CleanupScan.size(bytes))" : ""),
+            WorkspaceSummary(title: title, detail: "\(removed.count) \(permanent ? "deleted" : "moved to Trash")" + size,
                              systemImage: result.message == nil ? "checkmark.circle" : "exclamationmark.triangle")
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let message = result.message { Text(message).textSelection(.enabled) }
-                    if bytes > 0 {
+                    if bytes > 0, !permanent {
                         Label("Your Mac gets this space back when you empty Trash. Until then you can put items back from History.",
                               systemImage: "trash")
                             .fixedSize(horizontal: false, vertical: true)
@@ -328,7 +337,7 @@ struct AppRemovalReviewView: View {
                     }
                 }
                 Spacer()
-                if !moved.isEmpty {
+                if !removed.isEmpty, !permanent {
                     Button("Open Trash") { NSWorkspace.shared.open(TrashRecovery.trash) }
                 }
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -342,6 +351,8 @@ extension TrashedItem {
         switch outcome {
         case .homebrew: "Removed by Homebrew · Reinstall with Homebrew"
         case .pending: "Removal unconfirmed · Check Finder"
+        case .deleting: "Deletion unconfirmed · Check Finder"
+        case .deleted: "Deleted"
         case .kept: "Kept"
         case .unavailable: "Unavailable"
         case .finder: "Moved to Trash · Use Finder to put it back"

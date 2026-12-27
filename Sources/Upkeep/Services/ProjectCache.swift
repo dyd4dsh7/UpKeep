@@ -88,7 +88,7 @@ struct ProjectCache: Equatable, Sendable {
         var warning: String {
             switch self {
             case .devServer, .devStatic:
-                "Next.js will need to rebuild these development chunks. Stop the development server before moving them."
+                "Next.js will need to rebuild these development chunks. Stop the development server before removing them."
             case .packages:
                 "The project won’t run until you install its packages again. Any edits made inside node_modules will be lost."
             case .swift: "The next Swift build starts from scratch and may download packages again."

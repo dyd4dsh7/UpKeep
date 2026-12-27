@@ -216,7 +216,7 @@ struct CleanerResultsView: View {
                                 .fixedSize(horizontal: false, vertical: true).padding(.bottom, 3)
                         }
                         if scope == .individual, !visible.isEmpty {
-                            Label(cacheGuidance(visible) ?? "Check each item and choose what to move. Upkeep never selects these for you.",
+                            Label(cacheGuidance(visible) ?? "Check each item and choose what to delete. Upkeep never selects these for you.",
                                   systemImage: "eye")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
@@ -243,7 +243,7 @@ struct CleanerResultsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(chosen.count) selected · \(CleanupScan.size(results.totals[.selected]?.bytes ?? 0))")
                         .font(.headline.monospacedDigit())
-                    Text(hidden > 0 ? "\(hidden) outside this view" : "Review before moving to Trash")
+                    Text(hidden > 0 ? "\(hidden) outside this view" : "Review before deleting")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -554,7 +554,7 @@ private struct CleanerGroupRow: View {
     var body: some View {
         if let first = items.first {
             // One checkbox per project or simulator is still a deliberate choice.
-            // Its warnings and paths come up again before anything moves.
+            // Its warnings and paths come up again before anything is deleted.
             let selectable = items.allSatisfy { $0.bulkEligible || ($0.selectable && ($0.project != nil || $0.developer != nil)) }
             let title = first.developer?.isArchive == true ? "Homebrew downloads" : first.report?.title ?? first.owner.name
             let selected = items.filter { selection.contains($0.id) }.count

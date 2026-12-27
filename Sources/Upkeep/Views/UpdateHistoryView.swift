@@ -223,7 +223,7 @@ struct UpdateHistoryView: View {
         switch filter {
         case .all: "Updates, cleanups and uninstalls appear here, with recovery options where available."
         case .recoverable: "No available app backups or items that can be put back from the Trash."
-        case .removals: "Items moved by Cleaner and uninstall actions will appear here."
+        case .removals: "Files deleted by Cleaner and uninstalled apps will appear here."
         case .kind: "Choose another type to see its history."
         }
     }
@@ -353,7 +353,7 @@ struct UpdateHistoryView: View {
             }
             .listRowPrimaryAction()
             .disabled(store.isWorking(.historyRestore(record.id)))
-            .help("Check each item and choose what to put back from Trash")
+            .help(record.isPermanent ? "See what Cleaner deleted" : "Check each item and choose what to put back from Trash")
         } else {
             ItemStatusView(title: "Uninstalled", systemImage: "trash")
         }
@@ -372,8 +372,8 @@ struct HistoryVersion: View {
 
     var body: some View {
         if record.isCleanup {
-            let count = record.trashedItems?.filter { $0.outcome == .moved || $0.outcome == .finder }.count ?? 0
-            Text("\(count) moved").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            let count = record.trashedItems?.filter { [.moved, .finder, .deleted].contains($0.outcome) }.count ?? 0
+            Text("\(count) \(record.isPermanent ? "deleted" : "moved")").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
         } else if record.isUninstall {
             Text(record.fromVersionLabel)
                 .font(.callout.monospaced())
