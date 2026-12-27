@@ -54,7 +54,9 @@ struct UpdatesView: View {
                 // Eager measurement keeps selection from correcting estimated
                 // heights above the current scroll position.
                 VStack(alignment: .leading, spacing: 17) {
-                    UpdateDecisionHeader(review: { store.isShowingBatchReview = true })
+                    if !store.isWorking(.unifiedBatch) {
+                        UpdateDecisionHeader(review: { store.isShowingBatchReview = true })
+                    }
                     if !snapshot.isEmpty || viewState.filter != .all {
                         queueToolbar
                         if snapshot.isEmpty {
@@ -97,7 +99,7 @@ struct UpdatesView: View {
         // finish in batches and shouldn't animate the entire queue on each one.
         .upkeepAnimated(for: options)
         .sheet(isPresented: $store.navigation.isShowingBatchReview) {
-            BatchUpdateSheet(items: store.availableBatchUpdateItems)
+            BatchUpdateSheet(store: store, items: store.availableBatchUpdateItems)
                 .environment(\.upkeepStoreReference, store)
         }
         .toolbar { listToolbar }

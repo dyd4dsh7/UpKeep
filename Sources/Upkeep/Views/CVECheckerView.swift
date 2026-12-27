@@ -117,7 +117,7 @@ struct CVECheckerView: View {
             Button("Coverage & Privacy", systemImage: "info.circle") { showingCoverage = true }
         }
         .sheet(item: $batchReview) { review in
-            BatchUpdateSheet(items: review.items, isCVEReview: true)
+            BatchUpdateSheet(store: store, items: review.items, source: .cve)
                 .environment(\.upkeepStoreReference, store)
         }
         .sheet(isPresented: $showingCoverage) { coverageSheet }

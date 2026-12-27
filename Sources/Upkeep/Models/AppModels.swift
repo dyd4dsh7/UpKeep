@@ -692,7 +692,10 @@ struct BatchUpdateSummary: Hashable, Sendable {
 struct BatchUpdateProgress: Equatable, Sendable {
     let completed: Int
     let total: Int
-    let itemName: String
+    let current: BatchUpdateItem?
+    var isFinishing: Bool = false
+
+    var canStop: Bool { !isFinishing && (current == nil || completed + 1 < total) }
 }
 
 struct ScanReport: Sendable {

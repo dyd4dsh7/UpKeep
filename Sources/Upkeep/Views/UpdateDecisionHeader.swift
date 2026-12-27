@@ -10,7 +10,7 @@ struct UpdateDecisionHeader: View {
     var body: some View {
         let batch = store.availableBatchUpdateItems
         let systemCount = store.macOSUpdates.count { !$0.isFullInstaller }
-        let summary = detail(batchCount: batch.count, recommendedCount: batch.count(where: \.isRecommendedByDefault),
+        let summary = detail(batchCount: batch.count, recommendedCount: batch.count { store.reviewGroup(for: $0) == .automatic },
                              systemCount: systemCount)
         let action = primaryAction(batchCount: batch.count, systemCount: systemCount)
             .buttonStyle(.borderedProminent)

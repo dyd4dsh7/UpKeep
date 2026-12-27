@@ -519,6 +519,13 @@ Skip one release without hiding later ones, or ignore an update until you restor
 it in Settings. Skipped and ignored updates are left out of every count and
 notification. Batch review separates recommended updates from manual actions,
 major releases, prereleases, dependencies, and developer-environment changes.
+Updates that would close an app, may ask for a password, or roll a Homebrew
+package back to an older version start unchecked.
+
+Once you start a batch, you can keep using Upkeep. The progress bar stays
+visible as you switch pages. **Details** shows running and waiting items.
+**Stop After Current** lets the current update finish and skips the rest.
+Choose **View Results** to see what changed or needs attention.
 
 <details>
 <summary>More about update sources</summary>

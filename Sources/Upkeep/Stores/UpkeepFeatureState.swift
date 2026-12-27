@@ -332,6 +332,18 @@ final class UpkeepUpdateExecutionState: ObservableObject {
     static let recentLimit = 100
     private(set) var completedOperations: [CompletedOperation] = [] { willSet { objectWillChange.send() } }
     var batchUpdateProgress: BatchUpdateProgress? { willSet { objectWillChange.send() } }
+    var lastBatchSummary: BatchUpdateSummary?
+    // Targets remain reserved until the whole batch has finished.
+    var batchOutcomes: [OperationID: BatchUpdateResult.Outcome] = [:]
+
+    var activitySummary: String {
+        let waiting = activities.values.count { $0.phase == .queued }
+        let running = activities.count - waiting
+        return [(running, "running"), (waiting, "waiting")]
+            .compactMap { count, label in count > 0 ? "\(count.formatted()) \(label)" : nil }
+            .joined(separator: " · ")
+    }
+
     /// Checked between batch items; never interrupts an install in progress.
     var isBatchStopRequested = false { willSet { objectWillChange.send() } }
     var appManagementPermissionCheck: AppManagementPermissionCheck? { willSet { objectWillChange.send() } }

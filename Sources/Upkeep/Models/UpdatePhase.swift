@@ -3,6 +3,7 @@ import Foundation
 enum UpdatePhase: Equatable, Sendable {
     case confirmation, quitting, backingUp, downloading, preparing, installing
     case updating, adopting, refreshing, queued, opening
+    case finished(BatchUpdateResult.Outcome)
 
     var title: String {
         switch self {
@@ -17,10 +18,16 @@ enum UpdatePhase: Equatable, Sendable {
         case .refreshing: "Refreshing…"
         case .queued: "Waiting…"
         case .opening: "Opening…"
+        case let .finished(outcome): outcome.rawValue
         }
     }
 
-    var showsProgress: Bool { self != .confirmation && self != .queued }
+    var showsProgress: Bool {
+        switch self {
+        case .confirmation, .queued, .finished: false
+        default: true
+        }
+    }
 }
 
 struct UpdateActivity {

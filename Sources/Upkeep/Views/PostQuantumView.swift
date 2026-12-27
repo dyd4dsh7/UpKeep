@@ -77,8 +77,8 @@ struct PostQuantumView: View {
         .sheet(isPresented: $showingServerTest) {
             PostQuantumServerTestSheet(state: state) { showingServerTest = false }
         }
-        .sheet(item: $review, onDismiss: { store.checkPostQuantum() }) { review in
-            BatchUpdateSheet(items: review.items, isPostQuantumReview: true)
+        .sheet(item: $review) { review in
+            BatchUpdateSheet(store: store, items: review.items, source: .postQuantum)
                 .environment(\.upkeepStoreReference, store)
         }
         .alert("Add the post-quantum SSH setting?", isPresented: $confirmingSSHFix) {

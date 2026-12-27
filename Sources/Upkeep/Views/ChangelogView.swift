@@ -145,6 +145,11 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.30.4", date: "27 December 2026", changes: [
+            "Keep using Upkeep while updates run. The progress bar follows you between pages. Open Details to see what’s running and what’s waiting, or choose Stop After Current to skip the rest.",
+            "Review Updates now preselects only recommended updates, including when you start from CVE Checker or Post-Quantum. Updates that may close an app, ask for a password or roll back a Homebrew package start unchecked.",
+            "Switch between All and Selected to review your choices. After the batch finishes, open View Results to see what updated, failed, opened elsewhere or never started."
+        ]),
         UpkeepRelease(version: "0.30.3", date: "27 December 2026", changes: [
             "⌘Q and Quit in the Dock now close Upkeep’s windows and keep the menu bar readings live when Close to menu bar or Menu bar only is on. This also works with Settings open or the main window minimized.",
             "To exit completely, press ⌥⌘Q or choose Quit Upkeep Completely from the menu bar. To restore the usual ⌘Q and Dock behaviour, turn off both options in Settings › General."

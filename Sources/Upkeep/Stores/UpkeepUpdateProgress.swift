@@ -32,6 +32,7 @@ extension UpkeepStore {
 
     func updatePhase(for operation: OperationID) -> UpdatePhase? {
         if let activity = updateExecutionState.activities[operation] { return activity.phase }
+        if let outcome = updateExecutionState.batchOutcomes[operation] { return .finished(outcome) }
         let targets = mutationTargets(for: operation)
         // Application and cask rows can represent the same install. A different
         // developer package sharing a manager is only waiting for that manager.

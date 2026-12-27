@@ -371,6 +371,14 @@ final class UpkeepStore: ObservableObject {
     var recommendedBatchUpdateItems: [BatchUpdateItem] { updatePlan.recommendedBatchItems }
     var updatePlan: UpdatePlan { visibleInventory.plan }
 
+    func reviewGroup(for item: BatchUpdateItem) -> UpdateRiskGroup {
+        let group = item.riskGroup
+        guard group == .automatic else { return group }
+        if isWorking(item.updateOperationID) { return .manual }
+        if let app = batchApp(for: item), isRunningForDisplay(app) { return .manual }
+        return group
+    }
+
     var filteredHomebrewPackages: [HomebrewPackage] {
         let key = ListProjectionKey(generation: library.homebrewGeneration,
             // Casks inherit their app's skip rule, which depends on app updates.
@@ -2712,6 +2720,17 @@ final class UpkeepStore: ObservableObject {
         return summary
     }
 
+    /// Keep the submitted selection and its result alive independently of the review window.
+    func startReviewedUpdates(_ items: [BatchUpdateItem], source: BatchReviewSource) {
+        Task {
+            guard !items.isEmpty, !isWorking(.unifiedBatch) else { return }
+            updateExecutionState.lastBatchSummary = nil
+            let summary = source == .cve ? await performCVEBatchUpdates(items) : await performBatchUpdates(items)
+            updateExecutionState.lastBatchSummary = summary
+            if source == .postQuantum { checkPostQuantum() }
+        }
+    }
+
     func performBatchUpdates(_ items: [BatchUpdateItem]) async -> BatchUpdateSummary {
         // Resolve paths once so progress tracks exactly the targets we locked.
         let targets = items.map { mutationTargets(for: $0) }
@@ -2735,9 +2754,11 @@ final class UpkeepStore: ObservableObject {
             updateExecutionState.activeOperations.remove(batchID)
             updateExecutionState.isBatchStopRequested = false
             batchUpdateProgress = nil
+            updateExecutionState.batchOutcomes.removeAll()
             for item in items { endUpdateActivity(item.updateOperationID) }
         }
 
+        batchUpdateProgress = BatchUpdateProgress(completed: 0, total: items.count, current: nil)
         for (item, itemTargets) in zip(items, targets) {
             beginUpdateActivity(item.updateOperationID, targets: itemTargets, phase: .queued)
         }
@@ -2761,11 +2782,12 @@ final class UpkeepStore: ObservableObject {
                 for remaining in items[index...] {
                     results.append(BatchUpdateResult(item: remaining, outcome: .notStarted,
                         detail: "Not started because the batch was stopped."))
+                    updateExecutionState.batchOutcomes[remaining.updateOperationID] = .notStarted
                     endUpdateActivity(remaining.updateOperationID)
                 }
                 break
             }
-            batchUpdateProgress = BatchUpdateProgress(completed: index, total: items.count, itemName: item.name)
+            batchUpdateProgress = BatchUpdateProgress(completed: index, total: items.count, current: item)
             let result: BatchUpdateResult
             if let app = batchApp(for: item), isRunning(app) {
                 result = BatchUpdateResult(
@@ -2780,12 +2802,9 @@ final class UpkeepStore: ObservableObject {
                 }
             }
             results.append(result)
-            if result.outcome == .updated {
-                if let appID = quitting[index] { updatedAppIDs.insert(appID) }
-                setUpdatePhase(.queued, for: item.updateOperationID)
-            } else {
-                endUpdateActivity(item.updateOperationID)
-            }
+            updateExecutionState.batchOutcomes[item.updateOperationID] = result.outcome
+            if result.outcome == .updated, let appID = quitting[index] { updatedAppIDs.insert(appID) }
+            endUpdateActivity(item.updateOperationID)
             DiagnosticsStore.shared.record(
                 result.outcome == .failed ? .error : .info,
                 category: .update,
@@ -2798,7 +2817,8 @@ final class UpkeepStore: ObservableObject {
                 ]
             )
         }
-        batchUpdateProgress = BatchUpdateProgress(completed: items.count, total: items.count, itemName: "Finishing updates")
+        batchUpdateProgress = BatchUpdateProgress(completed: results.count { $0.outcome != .notStarted },
+                                                  total: items.count, current: nil, isFinishing: true)
 
         // Reopen every app the batch quit. Updated apps reopen as before; apps
         // whose update failed or did not start reopen only if still intact.

@@ -1,5 +1,17 @@
 import Foundation
 
+enum BatchReviewSource {
+    case updates, cve, postQuantum
+
+    var title: String {
+        switch self {
+        case .updates: "Review Updates"
+        case .cve: "Update Affected Software"
+        case .postQuantum: "Update for Post-Quantum"
+        }
+    }
+}
+
 enum UpdateRiskGroup: Int, CaseIterable, Hashable, Identifiable, Sendable {
     case automatic
     case manual
@@ -23,8 +35,8 @@ enum UpdateRiskGroup: Int, CaseIterable, Hashable, Identifiable, Sendable {
 
     var detail: String {
         switch self {
-        case .automatic: "Stable updates Upkeep can complete directly."
-        case .manual: "Opens another app or changes how an item is managed."
+        case .automatic: "Stable updates that can install without closing apps or requesting a password."
+        case .manual: "Check the install method and version before you select these updates."
         case .major: "May contain breaking or incompatible changes."
         case .prerelease: "Alpha, beta, preview, or other non-stable software."
         case .dependency: "Usually updated automatically with the packages that require them."
@@ -53,14 +65,17 @@ extension BatchUpdateItem {
             // Steam publishes a build timestamp, not a major version.
             return .manual
         }
-        if case let .model(model) = self, model.prereleaseChannel != nil { return .prerelease }
+        // Model revisions are opaque identifiers, not version numbers.
+        if case let .model(model) = self { return model.prereleaseChannel == nil ? .manual : .prerelease }
         if VersionComparator.isPrerelease(availableVersion) { return .prerelease }
         if case .developer = self { return .developer }
         if case let .homebrew(package) = self {
             if package.isDependency { return .dependency }
             if package.isCommandLineCask { return .developer }
+            if package.isVersionRollback { return .manual }
         }
         if UpdatePlan.isMajorVersionChange(from: currentVersion, to: availableVersion) { return .major }
+        if mayRequireAdministratorPassword { return .manual }
 
         switch self {
         case let .application(update):

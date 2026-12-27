@@ -124,7 +124,7 @@ struct ContentView: View {
         .navigationTitle(navigationTitle)
         .toolbar {
             Button { showingOperations = true } label: {
-                OperationsToolbarLabel(runningCount: store.updateExecutionState.activities.count)
+                OperationsToolbarLabel(activitySummary: store.updateExecutionState.activitySummary)
             }
             .help(operationsHelp)
         }
@@ -164,10 +164,8 @@ struct ContentView: View {
     }
 
     private var operationsHelp: String {
-        let running = store.updateExecutionState.activities.count
-        return running == 0
-            ? "Show update operations"
-            : "Show update operations (\(WorkspaceSummary.count(running, "operation", "operations")) running)"
+        let summary = store.updateExecutionState.activitySummary
+        return summary.isEmpty ? "Show update operations" : "Show update operations (\(summary))"
     }
 
     private var basicSidebarDestinations: Set<SidebarDestination> {
@@ -178,6 +176,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if store.navigation.workspace == .open {
                 SelfUpdateBanner()
+                BatchStatusBar(execution: store.updateExecutionState) { showingOperations = true }
                 if ![.dashboard, .monitor, .storage, .cleaner, .uninstaller, .history, .cveChecker, .postQuantum].contains(store.selection) {
                     ScanStatusNotice(isMacOS: store.selection == .macOSUpdates)
                 }
@@ -333,7 +332,7 @@ struct ContentView: View {
 }
 
 private struct OperationsToolbarLabel: View {
-    let runningCount: Int
+    let activitySummary: String
 
     var body: some View {
         Label {
@@ -341,7 +340,7 @@ private struct OperationsToolbarLabel: View {
         } icon: {
             Image(systemName: "list.bullet.rectangle")
                 .overlay(alignment: .topTrailing) {
-                    if runningCount > 0 {
+                    if !activitySummary.isEmpty {
                         Circle()
                             .fill(Color.accentColor)
                             .frame(width: 7, height: 7)
@@ -350,7 +349,7 @@ private struct OperationsToolbarLabel: View {
                     }
                 }
         }
-        .accessibilityValue(runningCount > 0 ? "\(runningCount) running" : "")
+        .accessibilityValue(activitySummary)
     }
 }
 

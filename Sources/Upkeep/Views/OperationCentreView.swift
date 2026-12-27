@@ -30,10 +30,13 @@ struct OperationCentreView: View {
     }
 
     private var operations: some View {
-        let active = execution.activities.sorted { $0.value.startedAt < $1.value.startedAt }
+        let active = execution.activities.sorted {
+            if ($0.value.phase == .queued) != ($1.value.phase == .queued) { return $1.value.phase == .queued }
+            return $0.value.startedAt < $1.value.startedAt
+        }
         let recent = execution.completedOperations
         return VStack(spacing: 0) {
-            WorkspaceSummary(title: "Operations", detail: summary(running: active.count, recent: recent.count),
+            WorkspaceSummary(title: "Operations", detail: summary(recent: recent.count),
                              systemImage: "list.bullet.rectangle")
             if active.isEmpty && recent.isEmpty {
                 WorkspaceEmptyState("No update activity", systemImage: "checkmark.circle",
@@ -66,13 +69,14 @@ struct OperationCentreView: View {
         }
     }
 
-    private func summary(running: Int, recent: Int) -> String {
-        if running == 0, recent == 0 { return "" }
+    private func summary(recent: Int) -> String {
+        let active = execution.activitySummary
+        if recent == 0 { return active }
         if recent >= UpkeepUpdateExecutionState.recentLimit {
-            return running == 0 ? "Showing the latest \(recent.formatted())" : "\(running.formatted()) running"
+            return active.isEmpty ? "Showing the latest \(recent.formatted())" : active
         }
-        if running == 0 { return "\(WorkspaceSummary.count(recent, "operation", "operations")) this session" }
-        return "\(running.formatted()) running · \(recent.formatted()) finished"
+        if active.isEmpty { return "\(WorkspaceSummary.count(recent, "operation", "operations")) this session" }
+        return "\(active) · \(recent.formatted()) finished"
     }
 
     private func activeOperation(_ activity: UpdateActivity) -> some View {
