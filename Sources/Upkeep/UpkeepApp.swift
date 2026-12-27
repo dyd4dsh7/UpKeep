@@ -77,6 +77,17 @@ struct UpkeepApp: App {
         .windowToolbarStyle(.unified(showsTitle: true))
         .defaultSize(width: initialWindowSize.width, height: initialWindowSize.height)
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                if settings.closesToMenuBar {
+                    Button("Close to Menu Bar") { MenuBarController.shared.closeToMenuBar() }
+                        .keyboardShortcut("q", modifiers: .command)
+                    Button("Quit Upkeep Completely") { NSApp.terminate(nil) }
+                        .keyboardShortcut("q", modifiers: [.command, .option])
+                } else {
+                    Button("Quit Upkeep") { NSApp.terminate(nil) }
+                        .keyboardShortcut("q", modifiers: .command)
+                }
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Upkeep Updates…") {
                     Task { await SelfUpdateController.shared.check(userInitiated: true) }

@@ -288,7 +288,7 @@ struct SettingsView: View {
                 }
                 SettingsOptionRow(
                     title: "Close to menu bar",
-                    detail: "Hide the Dock icon when the last window closes. Reopen Upkeep from the menu bar.",
+                    detail: "Closing the last window, pressing ⌘Q or choosing Quit in the Dock keeps Upkeep in the menu bar. Press ⌥⌘Q to quit completely.",
                     systemImage: "macwindow"
                 ) {
                     Toggle("Close to menu bar", isOn: $settings.hideDockIconOnClose)

@@ -145,6 +145,10 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.30.3", date: "27 December 2026", changes: [
+            "⌘Q and Quit in the Dock now close Upkeep’s windows and keep the menu bar readings live when Close to menu bar or Menu bar only is on. This also works with Settings open or the main window minimized.",
+            "To exit completely, press ⌥⌘Q or choose Quit Upkeep Completely from the menu bar. To restore the usual ⌘Q and Dock behaviour, turn off both options in Settings › General."
+        ]),
         UpkeepRelease(version: "0.30.2", date: "27 December 2026", changes: [
             "Close the last window with the red button or ⌘W to hide the Dock icon and keep Upkeep running in the menu bar. Right-click the menu bar item and choose Open Upkeep to return. ⌘Q still quits Upkeep.",
             "Close to menu bar is on by default. Turn it off in Settings › General to keep the Dock icon visible. If the menu bar item is off, the Dock icon stays visible.",

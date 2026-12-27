@@ -4,6 +4,11 @@ All notable changes to Upkeep are documented here.
 
 ## Unreleased
 
+## 0.30.3 — 2026-12-27
+
+- **⌘Q** and **Quit** in the Dock now close Upkeep’s windows and keep the menu bar readings live when **Close to menu bar** or **Menu bar only** is on. This also works with Settings open or the main window minimized.
+- To exit completely, press **⌥⌘Q** or choose **Quit Upkeep Completely** from the menu bar. To restore the usual **⌘Q** and Dock behaviour, turn off both options in **Settings › General**.
+
 ## 0.30.2 — 2026-12-27
 
 - Close the last window with the red button or **⌘W** to hide the Dock icon and keep Upkeep running in the menu bar. Right-click the menu bar item and choose **Open Upkeep** to return. **⌘Q** still quits Upkeep.

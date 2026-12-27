@@ -258,6 +258,9 @@ final class AppSettings: ObservableObject {
     }
     @Published var previousMonitorLayout: MonitorLayout?
     var startsInMenuBar: Bool { showMenuBarItem && monitorPreferences.menuOnly && hasCompletedSetup }
+    var closesToMenuBar: Bool {
+        hasCompletedSetup && showMenuBarItem && (hideDockIconOnClose || monitorPreferences.menuOnly)
+    }
     @Published var monitorPreferences: MonitorPreferences {
         didSet {
             if let data = try? JSONEncoder().encode(monitorPreferences) { save(data, "monitorPreferences.v1") }

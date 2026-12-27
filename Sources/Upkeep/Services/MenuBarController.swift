@@ -83,13 +83,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)
             .filter { ($0.object as? NSWindow)?.canBecomeMain == true }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, !NSApp.windows.contains(where: {
-                    $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized)
-                }) else { return }
-                windowsClosed = true
-                updateDockVisibility()
-            }
+            .sink { [weak self] _ in self?.hideDockIfWindowsClosed() }
             .store(in: &observers)
         NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)
             .sink { [weak self] _ in self?.restoreDockForWindow() }
@@ -137,6 +131,38 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
     func restoreDockForWindow() {
         windowsClosed = false
         updateDockVisibility()
+    }
+
+    private var hasMenuBarItem: Bool {
+        statusItem?.button != nil && statusItem?.isVisible == true
+    }
+
+    private var openWindows: [NSWindow] {
+        NSApp.windows.filter { $0.isMiniaturized || ($0.canBecomeMain && $0.isVisible) }
+    }
+
+    private func hideDockIfWindowsClosed() {
+        guard openWindows.isEmpty else { return }
+        windowsClosed = true
+        updateDockVisibility()
+    }
+
+    func closeToMenuBar() {
+        guard store?.settings.closesToMenuBar == true else { return }
+        if statusItem?.isVisible == false { statusItem?.isVisible = true }
+        refresh()
+        guard hasMenuBarItem else { return }
+        dashboard.close()
+        for window in openWindows where window.attachedSheet == nil {
+            // A minimized window has no active close button for performClose.
+            if window.isMiniaturized {
+                if window.delegate?.windowShouldClose?(window) != false { window.close() }
+            } else {
+                window.performClose(nil)
+            }
+        }
+        // Show Dock Icon can leave the app running without any windows to close.
+        hideDockIfWindowsClosed()
     }
 
     private func scheduleRefresh() {
@@ -209,9 +235,7 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
     // Never remove the Dock entry unless the menu bar offers a way back.
     private func updateDockVisibility() {
         guard let settings = store?.settings else { return }
-        let menuOnly = settings.monitorPreferences.menuOnly || (windowsClosed && settings.hideDockIconOnClose)
-        let canHideDock = menuOnly && settings.hasCompletedSetup && settings.showMenuBarItem
-            && statusItem?.button != nil && statusItem?.isVisible == true
+        let canHideDock = hasMenuBarItem && (settings.startsInMenuBar || (windowsClosed && settings.closesToMenuBar))
         let policy: NSApplication.ActivationPolicy = canHideDock ? .accessory : .regular
         guard NSApp.activationPolicy() != policy, NSApp.setActivationPolicy(policy) else { return }
         if !canHideDock { refreshDock(force: true) }
@@ -463,7 +487,11 @@ final class MenuBarController: NSObject, ObservableObject, NSPopoverDelegate, NS
         if NSApp.activationPolicy() == .accessory { add("Show Dock Icon", .showDock) }
         add("Settings…", .settings, key: ",")
         menu.addItem(.separator())
-        add("Quit Upkeep", .quit, key: "q")
+        if store.settings.closesToMenuBar {
+            add("Quit Upkeep Completely", .quit, key: "q").keyEquivalentModifierMask = [.command, .option]
+        } else {
+            add("Quit Upkeep", .quit, key: "q")
+        }
     }
 
     @objc private func runCommand(_ sender: NSMenuItem) {

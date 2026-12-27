@@ -124,6 +124,20 @@ final class UpkeepAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     /// Upkeep keeps running for the menu bar item and background checks.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Dock Quit bypasses the app's keyboard commands. Leave system shutdown,
+        // updates, uninstall and explicit full quits to AppKit.
+        guard Self.store?.settings.closesToMenuBar == true,
+              let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventID == kAEQuitApplication,
+              event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason)) == nil,
+              let pid = event.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value,
+              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock"
+        else { return .terminateNow }
+        MenuBarController.shared.closeToMenuBar()
+        return .terminateCancel
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !MainWindow.isVisible { MainWindow.open() }
         return false
