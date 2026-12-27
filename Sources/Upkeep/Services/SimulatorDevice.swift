@@ -13,8 +13,10 @@ struct SimulatorDevice: Decodable, Sendable {
     var isBooted: Bool { state == 3 }
 
     /// `com.apple.CoreSimulator.SimRuntime.iOS-27-2` reads as `iOS 27.2`.
-    var runtimeName: String? {
-        runtime?.split(separator: ".").last.map { value in
+    var runtimeName: String? { runtime.flatMap(Self.runtimeName) }
+
+    static func runtimeName(_ identifier: String) -> String? {
+        identifier.split(separator: ".").last.map { value in
             let parts = value.split(separator: "-")
             let version = parts.dropFirst().prefix { $0.allSatisfy(\.isNumber) }.joined(separator: ".")
             return [parts.first.map(String.init), version.isEmpty ? nil : version].compactMap { $0 }.joined(separator: " ")

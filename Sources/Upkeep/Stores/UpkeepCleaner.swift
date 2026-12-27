@@ -7,7 +7,7 @@ extension UpkeepStore {
         let needsHistory = includeHistory && groups?.contains(.leftovers) != false
         let checkTools = groups?.isDisjoint(with: [.developer, .xcode, .simulators]) == false
         let checkProjects = groups?.contains(.projects) == true
-        let checkScratch = groups?.contains(.scratch) == true
+        let checkScratch = groups?.isDisjoint(with: [.scratch, .temporary]) == false
         // Personal file scans skip app discovery and process enumeration.
         if !needsApps && !checkTools && !checkProjects && !checkScratch {
             return CleanerScan(library: dependencies.appDataLibrary, apps: [],
@@ -231,7 +231,14 @@ extension UpkeepStore {
         } else if result.message == nil, let skipped = record.trashedItems?.filter({
             $0.outcome == .kept || $0.outcome == .unavailable || $0.outcome == .pending
         }), !skipped.isEmpty {
-            result.message = "Upkeep couldn’t confirm \(skipped.count) \(skipped.count == 1 ? "move" : "moves"). Review the details below."
+            // Leaving a changed file alone is a decision, not a failed move.
+            let unclear = skipped.count { $0.outcome == .pending }
+            let left = skipped.count - unclear
+            result.message = [
+                left == 0 ? nil : "Upkeep didn’t move \(WorkspaceSummary.count(left, "item", "items")).",
+                unclear == 0 ? nil : "Upkeep couldn’t confirm \(WorkspaceSummary.count(unclear, "move", "moves")).",
+                "The details below say why."
+            ].compactMap { $0 }.joined(separator: " ")
         }
         return result
     }

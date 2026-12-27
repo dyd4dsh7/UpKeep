@@ -248,12 +248,21 @@ checks executable paths for background helpers. For developer caches it also
 checks whether known runtimes have a file open inside the cache. For Claude
 scratch files it reads the IDs of open Claude Code chats, the dates of
 transcripts and which scratch files your processes have open. It does not
-read transcripts. The optional project scan checks the chosen folder and its
+read transcripts. For temporary folders it checks which files in `/tmp` your
+processes have open. The optional project scan checks the chosen folder and its
 direct children. It checks for a package.json file and compares build tools’
 working directories and open cache paths with the projects. It does not read
 command arguments, source code, log contents or package manifests.
 Uninstaller lists local apps and measures bundle sizes when requested.
 Scanning and cancelling move nothing.
+
+After a scan, Cleaner looks for large iMovie and Final Cut Pro libraries,
+virtual machines, Docker’s disk image, simulator systems, the Android SDK and
+emulators, the pnpm store, Xcode archives and device backups. It reads names
+and sizes only. For simulator systems it also reads Xcode’s list of them and the
+name of each simulator, to show which are in use. Video library sizes come from Spotlight when
+Upkeep has access. Otherwise Upkeep opens a video library only after you
+choose **Measure**, and macOS may ask for your permission first.
 
 Finder’s uninstall service reads the selected app URL from the service
 pasteboard. A drag into Uninstaller likewise supplies the selected app URL.

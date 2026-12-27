@@ -19,6 +19,8 @@ struct CleanerView: View {
     @UpkeepState private var error: String?
     @UpkeepState private var compactHeader = false
     @UpkeepState private var backupBytes: Int64 = 0
+    @UpkeepState private var largeItems: [LargeItem] = []
+    @UpkeepState private var showingLargeItems = false
     @UpkeepState private var showingBackups = false
 
     private var subtitle: String {
@@ -78,6 +80,8 @@ struct CleanerView: View {
                                    manageExclusions: { showingExclusions = true },
                                    backupBytes: backupBytes,
                                    reviewBackups: { showingBackups = true },
+                                   largeItems: largeItems,
+                                   reviewLargeItems: { showingLargeItems = true },
                                    review: { review = CleanupRequest(uninstall: nil, items: $0) })
                     .id(result.finished)
             } else {
@@ -119,12 +123,16 @@ struct CleanerView: View {
                 self.error = error.localizedDescription
             }
         }
-        // Upkeep's own backups have separate recovery rules. Point to them
-        // here because they can be larger than everything else in a scan.
+        // Upkeep's own backups have separate recovery rules, and personal
+        // libraries belong to other apps. Point to both here because either
+        // can be larger than everything else in a scan.
         .task(id: result?.finished) {
             guard result != nil else { return }
             backupBytes = await store.recoveryStorage()?.measuredBytes ?? 0
+            let found = await LargeItem.find(in: FileManager.default.homeDirectoryForCurrentUser)
+            if !Task.isCancelled { largeItems = found }
         }
+        .sheet(isPresented: $showingLargeItems) { LargeItemsSheet(items: $largeItems) }
         .sheet(isPresented: $showingBackups) { RecoveryStorageSheet() }
         .sheet(isPresented: $showingExclusions) {
             CleanerExclusionsView(exclusions: $exclusions)

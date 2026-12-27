@@ -274,6 +274,14 @@ struct StorageInventory {
     }
 }
 
+extension StorageInventory {
+    /// One folder on its own, with no drill-down or saved total.
+    static func size(of url: URL, title: String) throws -> StorageEntry {
+        var walk = SizeWalk()
+        return try walk.measure(url, area: nil, title: title)
+    }
+}
+
 /// Read allocated blocks, never file contents. Symlinks and mount points
 /// cannot expand a walk. Memoize only multiply-linked files within one walk.
 private struct SizeWalk {

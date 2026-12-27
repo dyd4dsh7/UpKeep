@@ -33,8 +33,8 @@ extension CleanerScan {
               CleanerFile.scanExists(url, warnings: &result.warnings) else { return }
         let owner = Owner(name: cache.name, identifier: "", appPath: nil)
         do {
-            let file = try CleanerFile.preview(url, regularFileOnly: cache.isArchive, entries: cache.entries,
-                                               buildOutput: !cache.isArchive, scratch: cache.isScratch)
+            let file = try CleanerFile.preview(url, regularFileOnly: cache.isFile, entries: cache.entries,
+                                               buildOutput: !cache.isFile, scratch: cache.isScratch)
             guard cache.permits(file) else {
                 if cache.isArchive || cache.isScratch { return }
                 throw CleanerFile.Problem.unsafe

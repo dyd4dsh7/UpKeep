@@ -214,7 +214,8 @@ struct AppRemovalReviewView: View {
             items.contains { $0.report == .actions } ? "workflow logs" : nil,
             items.contains(where: \.additionalAppLocation) ? "additional app caches or logs" : nil,
             items.contains { $0.developer?.isArchive == true } ? "Homebrew downloads" : nil,
-            items.contains { $0.developer?.isScratch == true } ? "Claude scratch files" : nil,
+            items.contains { $0.group == .scratch } ? "Claude scratch files" : nil,
+            items.contains { $0.group == .temporary } ? "temporary folders" : nil,
             items.contains { $0.group == .games } ? "game caches" : nil
         ].compactMap { $0 }
         let usesHomebrew = request.uninstall?.cask != nil

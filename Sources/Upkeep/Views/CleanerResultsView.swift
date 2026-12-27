@@ -58,6 +58,8 @@ struct CleanerResultsView: View {
     let manageExclusions: () -> Void
     let backupBytes: Int64
     let reviewBackups: () -> Void
+    let largeItems: [LargeItem]
+    let reviewLargeItems: () -> Void
     let review: ([Item]) -> Void
     @UpkeepState private var category: CleanupGroup?
     @UpkeepState private var search = ""
@@ -170,6 +172,14 @@ struct CleanerResultsView: View {
                             Button("Review Upkeep Backups…", systemImage: "clock.arrow.circlepath", action: reviewBackups)
                                 .buttonStyle(.link)
                             Text("\(CleanupScan.size(backupBytes)) kept to undo app updates")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !largeItems.isEmpty, scope != .selected {
+                        HStack(spacing: 8) {
+                            Button("See Large Items…", systemImage: "externaldrive", action: reviewLargeItems)
+                                .buttonStyle(.link)
+                            Text("\(LargeItem.total(largeItems)) that Cleaner leaves alone")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                     }
@@ -624,7 +634,9 @@ private struct CleanerGroupRow: View {
             return "\(items.count) files · At least \(DeveloperCache.archiveDays) days old · " + (selected > 0 ? "\(selected) selected" : "Select individually")
         }
         if items.first?.developer?.isScratch == true, items.contains(where: \.selectable) {
-            return "\(WorkspaceSummary.count(items.count, "closed chat", "closed chats")) · "
+            // A chat can have both a scratch folder and saved command output.
+            let chats = Set(items.compactMap { $0.developer?.scratchChat }).count
+            return "\(WorkspaceSummary.count(chats, "closed chat", "closed chats")) · "
                 + (selected > 0 ? "\(selected) selected" : "Unchanged for \(ClaudeScratch.hours)+ hours")
         }
         let logs = items.filter { $0.kind == .log }.count

@@ -165,7 +165,10 @@ struct CleanerFile: Equatable, Sendable {
     private static func snapshot(_ name: String, in parent: Int32, parent info: stat,
                                  regularFileOnly: Bool, entries: EntryRule?, batchFiles: Bool,
                                  buildOutput: Bool = false, scratch: Bool = false) throws -> Self {
-        guard info.st_uid == geteuid() else { throw Problem.unsafe }
+        // `/private/tmp` belongs to the system. Its sticky bit still stops
+        // anyone else moving what's inside.
+        let shared = scratch && info.st_uid == 0 && info.st_mode & S_ISVTX != 0
+        guard info.st_uid == geteuid() || shared else { throw Problem.unsafe }
         var tree = Tree(device: info.st_dev, regularFileOnly: regularFileOnly, permits: entries, batchFiles: batchFiles,
                         buildOutput: buildOutput, scratch: scratch)
         let root = try tree.visit(name, in: parent, depth: 0)

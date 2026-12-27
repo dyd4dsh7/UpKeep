@@ -145,6 +145,12 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.33.0", date: "27 December 2026", changes: [
+            "Cleaner points out the large items it leaves alone. See Large Items lists video libraries, virtual machines, Docker’s disk image, simulator systems, the Android SDK and emulators, the pnpm store, Xcode archives and iPhone backups of 1 GB or more. Each one says how to free the space. Simulator systems also show which simulators use them and when they were last used.",
+            "Claude scratch files now covers the saved output of commands from closed chats when it reaches 10 MB. A stuck command can leave gigabytes behind.",
+            "Temporary folders is a new Cleaner category for folders that scripts and tools leave in /tmp. It lists folders of 10 MB or more once nothing has changed for 24 hours and nothing is using them. Folders with a Git repository are labelled so you can check for unpushed work.",
+            "When files change after a scan, the cleanup summary now says Upkeep didn’t move them instead of saying it couldn’t confirm the move."
+        ]),
         UpkeepRelease(version: "0.32.0", date: "27 December 2026", changes: [
             "Cleaner adds Claude scratch files, the temporary folders Claude Code leaves behind after each chat. It lists folders of 10 MB or more once the chat is closed and nothing has changed for 24 hours. Chat transcripts stay in place. Folders with a Git repository get their own row so you can check for unpushed work."
         ]),

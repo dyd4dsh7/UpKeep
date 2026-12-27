@@ -8,6 +8,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case xcode = "Xcode caches"
     case simulators = "Simulators"
     case scratch = "Claude scratch files"
+    case temporary = "Temporary folders"
     case leftovers = "Leftovers"
     case projects = "Project caches"
     case installers = "Installers"
@@ -17,7 +18,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case partials = "Partial downloads"
     case captures = "Screen captures"
 
-    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .simulators, .scratch, .logs, .leftovers]
+    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .simulators, .scratch, .temporary, .logs, .leftovers]
     static let personalFiles: Set<Self> = [.installers, .downloads, .duplicates, .archives, .partials, .captures]
 
     static func caches(for id: String) -> Self {
@@ -322,8 +323,11 @@ enum AppDataLocator {
                 return project?.kind.evidence ?? ""
             case .developer:
                 if developer?.isArchive == true { return "Homebrew download at least \(DeveloperCache.archiveDays) days old. Homebrew may download it again." }
+                if developer?.isTemporary == true {
+                    return "A folder in the Mac’s shared temporary storage, unchanged for at least \(ClaudeScratch.hours) hours."
+                }
                 if developer?.isScratch == true {
-                    return "Temporary files from a closed chat, unchanged for at least \(ClaudeScratch.hours) hours. The chat itself stays."
+                    return "\(developer?.isOutput == true ? "Saved output" : "Temporary files") from a closed chat, unchanged for at least \(ClaudeScratch.hours) hours. The chat itself stays."
                 }
                 if developer?.device != nil { return "System files inside a shut-down simulator. Its apps, accounts and photos stay in place." }
                 return "Known cache location. Finish any builds and package installs first."

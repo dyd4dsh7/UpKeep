@@ -21,17 +21,24 @@ struct DeveloperCache: Equatable, Sendable {
         case "xcode": .xcode
         case "simulator", "android-emulator": .simulators
         case ClaudeScratch.manager: .scratch
+        case TemporaryFolder.manager: .temporary
         default: .developer
         }
     }
     var isArchive: Bool { path.hasPrefix(Self.brewDownloads + "/") }
     static let archiveDays = 30
     /// The chat’s project folder, for a Claude scratch folder.
-    var scratchProject: String? { isScratch ? (path as NSString).pathComponents.dropLast(2).last : nil }
-    var isScratch: Bool { manager == ClaudeScratch.manager }
+    var scratchProject: String? { isScratch ? ClaudeScratch.parts(path)?.project : nil }
+    var scratchChat: String? { isScratch ? ClaudeScratch.parts(path)?.chat : nil }
+    /// Made for one job and left behind. Never a cache a tool will rebuild.
+    var isScratch: Bool { manager == ClaudeScratch.manager || isTemporary }
+    var isTemporary: Bool { manager == TemporaryFolder.manager }
+    /// Everything a command printed, which can run to gigabytes.
+    var isOutput: Bool { isScratch && ClaudeScratch.isOutput(path) }
+    var isFile: Bool { isArchive || isOutput }
 
     func permits(_ file: CleanerFile) -> Bool {
-        if isScratch { return ClaudeScratch.permits(file) }
+        if isScratch { return ClaudeScratch.permits(file, path: path) }
         return isArchive ? !file.isDirectory && file.lastChange.timeIntervalSinceNow <= -Double(Self.archiveDays) * 86_400
                          : file.isDirectory
     }
@@ -202,14 +209,22 @@ struct DeveloperCache: Equatable, Sendable {
     }
 
     private static func scratch(_ path: String, library: URL) -> Self? {
+        if TemporaryFolder.matches(path) {
+            return Self(path, (path as NSString).lastPathComponent, "Temporary folder", TemporaryFolder.manager, individual: true,
+                        note: "Can hold work a script or tool never copied out. Check it in Finder first.")
+        }
         guard let (project, chat) = ClaudeScratch.parts(path) else { return nil }
         let title = ClaudeScratch.title(project, home: library.deletingLastPathComponent())
+        if ClaudeScratch.isOutput(path) {
+            return Self(path, "\(title) · Claude", "Command output · Chat \(chat.prefix(8))", ClaudeScratch.manager, individual: true,
+                        note: "Holds everything a command printed. If you reopen this chat, Claude can’t read it again.")
+        }
         return Self(path, "\(title) · Claude", "Chat \(chat.prefix(8))", ClaudeScratch.manager, individual: true,
                     note: "Can hold work Claude never copied out. If you reopen this chat, it won’t find these files.")
     }
 
     func url(in library: URL) -> URL {
-        if isScratch { return URL(fileURLWithPath: path, isDirectory: true) }
+        if isScratch { return URL(fileURLWithPath: path, isDirectory: !isOutput) }
         return library.deletingLastPathComponent().appendingPathComponent(path, isDirectory: !isArchive)
     }
 
@@ -233,6 +248,9 @@ struct DeveloperCache: Equatable, Sendable {
         if groups.contains(.scratch) {
             result += try ClaudeScratch.paths(home: library.deletingLastPathComponent(), warnings: &warnings)
                 .compactMap { scratch($0, library: library) }
+        }
+        if groups.contains(.temporary) {
+            result += try TemporaryFolder.paths(warnings: &warnings).compactMap { scratch($0, library: library) }
         }
         for root in roots where groups.contains(group(of: root)) {
             try Task.checkCancellation()
@@ -261,7 +279,9 @@ struct DeveloperCache: Equatable, Sendable {
                 return "This simulator is running. Shut it down and scan again."
             }
         }
-        if isScratch {
+        if isTemporary {
+            if running.usesScratch(path) { return "Something is still using this folder. Close it and scan again." }
+        } else if isScratch {
             let used = running.usesScratch(path) || ClaudeScratch.parts(path).map {
                 ClaudeScratch.Activity(home: library.deletingLastPathComponent()).isActive(project: $0.project, chat: $0.chat)
             } ?? true
