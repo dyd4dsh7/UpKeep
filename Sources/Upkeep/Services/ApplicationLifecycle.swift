@@ -7,6 +7,7 @@ struct RunningApplications: Equatable {
     var uncheckedTools: Set<String> = []
     var buildPaths: Set<String> = []
     var buildPathsIncomplete = false
+    var scratchPaths: Set<String> = []
 
     func contains(_ app: InstalledApp) -> Bool {
         matches(app, path: app.url.resolvingSymlinksInPath().standardizedFileURL.path)

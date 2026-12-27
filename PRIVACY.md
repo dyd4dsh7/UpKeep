@@ -238,19 +238,22 @@ that you own. Upkeep skips other users’ files and never adds temporary paths
 to storage history. Only the shortcuts you choose open Finder, Photos, Xcode
 or Settings.
 
-Cleaner runs on request. It compares local application identifiers, signatures,
-installation paths, Homebrew receipts and file metadata. App Coverage shows
-the inventory for this scan in memory. For supported Electron apps, Cleaner
-checks signed product information, the presence of profile markers and the
-names and metadata of generated cache entries. It does not read the contents
-of preferences, cookies, logs or cached web pages. It checks executable
-paths for background helpers. For developer caches it also checks whether
-known runtimes have a file open inside the cache. The optional project scan
-checks the chosen folder and its direct children. It checks for a package.json
-file and compares build tools’ working directories and open cache paths with
-the projects. It does not read command arguments, source code, log contents
-or package manifests. Uninstaller lists local apps and measures
-bundle sizes when requested. Scanning and cancelling move nothing.
+Cleaner runs on request. It compares local application identifiers,
+signatures, installation paths, Homebrew receipts and file metadata. App
+Coverage shows the inventory for this scan in memory. For supported Electron
+apps, Cleaner checks signed product information, the presence of profile
+markers and the names and metadata of generated cache entries. It does not
+read the contents of preferences, cookies, logs or cached web pages. It
+checks executable paths for background helpers. For developer caches it also
+checks whether known runtimes have a file open inside the cache. For Claude
+scratch files it reads the IDs of open Claude Code chats, the dates of
+transcripts and which scratch files your processes have open. It does not
+read transcripts. The optional project scan checks the chosen folder and its
+direct children. It checks for a package.json file and compares build tools’
+working directories and open cache paths with the projects. It does not read
+command arguments, source code, log contents or package manifests.
+Uninstaller lists local apps and measures bundle sizes when requested.
+Scanning and cancelling move nothing.
 
 Finder’s uninstall service reads the selected app URL from the service
 pasteboard. A drag into Uninstaller likewise supplies the selected app URL.

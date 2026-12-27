@@ -7,8 +7,9 @@ extension UpkeepStore {
         let needsHistory = includeHistory && groups?.contains(.leftovers) != false
         let checkTools = groups?.isDisjoint(with: [.developer, .xcode, .simulators]) == false
         let checkProjects = groups?.contains(.projects) == true
+        let checkScratch = groups?.contains(.scratch) == true
         // Personal file scans skip app discovery and process enumeration.
-        if !needsApps && !checkTools && !checkProjects {
+        if !needsApps && !checkTools && !checkProjects && !checkScratch {
             return CleanerScan(library: dependencies.appDataLibrary, apps: [],
                                running: RunningApplications(identifiers: [], paths: []), history: [])
         }
@@ -17,7 +18,7 @@ extension UpkeepStore {
             : discovery.discoverForCleanup(ownersOnly: groups != nil)
         async let records = needsHistory ? dependencies.history.records() : []
         async let active = dependencies.applicationLifecycle.runningApplications()
-            .includingHelpers(checkTools: checkTools, checkProjects: checkProjects)
+            .includingHelpers(checkTools: checkTools, checkProjects: checkProjects, checkScratch: checkScratch)
         return try await CleanerScan.snapshot(library: dependencies.appDataLibrary, inventory: inventory,
                                               running: active, history: records)
     }
@@ -349,7 +350,8 @@ extension UpkeepStore {
                       CleanerScan.unverifiedLocation(item.url, id: id, kind: item.kind, library: inventory.library)
                 else { throw CleanerError.shared }
             case .developer:
-                let active = try await dependencies.applicationLifecycle.runningApplications().includingHelpers(checkTools: true)
+                let active = try await dependencies.applicationLifecycle.runningApplications()
+                    .includingHelpers(checkTools: true, checkScratch: item.developer?.isScratch == true)
                 guard let cache = item.developer, cache == DeveloperCache.match(item.url, library: inventory.library),
                       let file = item.file, cache.permits(file) else { throw CleanerFile.Problem.changed }
                 guard !active.uncheckedTools.contains(cache.manager) else { throw CleanerError.processes }
@@ -449,7 +451,8 @@ private extension CleanerScan {
         // allowlist applied during the scan decides which items those are.
         let buildOutput = file.isDirectory && (item.source == .developer || item.project?.kind.buildOutput == true)
         if item.source == .developer { rule = item.developer?.entries }
-        guard try CleanerFile.read(item.url, regularFileOnly: !file.isDirectory, entries: rule, buildOutput: buildOutput) == file
+        guard try CleanerFile.read(item.url, regularFileOnly: !file.isDirectory, entries: rule, buildOutput: buildOutput,
+                                   scratch: item.developer?.isScratch == true) == file
         else { throw CleanerFile.Problem.changed }
         if item.source.isPersonalFile {
             guard let rules = item.downloadRules else { throw CleanerFile.Problem.unsafe }

@@ -9,6 +9,7 @@ extension CleanupGroup {
         case .developer: "chevron.left.forwardslash.chevron.right"
         case .xcode: "hammer"
         case .simulators: "iphone"
+        case .scratch: "bubble.left.and.text.bubble.right"
         case .projects: "folder.badge.gearshape"
         case .logs: "doc.text"
         case .leftovers: "archivebox"
@@ -28,6 +29,7 @@ extension CleanupGroup {
         case .developer: .purple
         case .xcode: .blue
         case .simulators: .teal
+        case .scratch: .orange
         case .projects: .purple
         case .logs: .teal
         case .leftovers: .orange
@@ -47,6 +49,7 @@ extension CleanupGroup {
         case .developer: "npm, Bun, Gradle, Homebrew and more"
         case .xcode: "Build files and device support"
         case .simulators: "iOS logs, caches and Android boot files"
+        case .scratch: "Temporary files from closed chats"
         case .logs: "App, developer and crash logs"
         case .leftovers: "Files from removed apps"
         case .projects: "Next.js, Vite, Swift, Android, Rust and more"
@@ -215,7 +218,7 @@ struct CleanerStartView: View {
                 preset(CleanupGroup.standard.union([.projects]), deep: true)
             }
             Button("App caches and logs", systemImage: "macwindow") { preset([.caches, .logs]) }
-            Button("Developer files", systemImage: "hammer") { preset([.developer, .xcode, .simulators, .projects]) }
+            Button("Developer files", systemImage: "hammer") { preset([.developer, .xcode, .simulators, .scratch, .projects]) }
             Divider()
             Section("Downloads") {
                 Button("Installers, archives and partials · 30+ days", systemImage: "shippingbox") {

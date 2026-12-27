@@ -503,6 +503,7 @@ private struct CleanerResultsGroup: Identifiable {
                 if let project = item.project { return "project|" + project.root.path }
                 if let report = item.report { return "report|" + report.title }
                 if item.developer?.isArchive == true { return "brew-downloads" }
+                if let project = item.developer?.scratchProject, !item.scratchRepository { return "scratch|" + project }
                 if let device = item.developer?.device { return "simulator|" + device }
             }
             return "item|" + item.id
@@ -621,6 +622,10 @@ private struct CleanerGroupRow: View {
         }
         if items.first?.developer?.isArchive == true {
             return "\(items.count) files · At least \(DeveloperCache.archiveDays) days old · " + (selected > 0 ? "\(selected) selected" : "Select individually")
+        }
+        if items.first?.developer?.isScratch == true, items.contains(where: \.selectable) {
+            return "\(WorkspaceSummary.count(items.count, "closed chat", "closed chats")) · "
+                + (selected > 0 ? "\(selected) selected" : "Unchanged for \(ClaudeScratch.hours)+ hours")
         }
         let logs = items.filter { $0.kind == .log }.count
         let caches = items.count - logs

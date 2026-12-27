@@ -145,6 +145,9 @@ private struct UpkeepRelease: Identifiable {
     static let fullChangelogURL = URL(string: "https://github.com/\(SelfUpdate.repository)/blob/main/CHANGELOG.md")!
 
     static let all = [
+        UpkeepRelease(version: "0.32.0", date: "27 December 2026", changes: [
+            "Cleaner adds Claude scratch files, the temporary folders Claude Code leaves behind after each chat. It lists folders of 10 MB or more once the chat is closed and nothing has changed for 24 hours. Chat transcripts stay in place. Folders with a Git repository get their own row so you can check for unpushed work."
+        ]),
         UpkeepRelease(version: "0.31.0", date: "27 December 2026", changes: [
             "Cleaner finds far more space. Simulators is a new category for system logs, caches, downloaded system assets and wallpaper snapshots in shut-down simulators. It also lists the Quick Boot state of closed Android emulators. Installed apps, accounts, photos and snapshots you named stay in place.",
             "Project caches is on by default when Upkeep finds your projects folder. It looks up to five folders down and now covers Swift, Android, Rust and Turborepo builds. Turn on Include installed packages to review node_modules in projects with a lockfile.",

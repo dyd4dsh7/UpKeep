@@ -34,9 +34,9 @@ extension CleanerScan {
         let owner = Owner(name: cache.name, identifier: "", appPath: nil)
         do {
             let file = try CleanerFile.preview(url, regularFileOnly: cache.isArchive, entries: cache.entries,
-                                               buildOutput: !cache.isArchive)
+                                               buildOutput: !cache.isArchive, scratch: cache.isScratch)
             guard cache.permits(file) else {
-                if cache.isArchive { return }
+                if cache.isArchive || cache.isScratch { return }
                 throw CleanerFile.Problem.unsafe
             }
             guard file.identity.device == (try CleanerFile.identity(at: library))?.device
@@ -48,6 +48,7 @@ extension CleanerScan {
                 protection: reason, source: .developer, resolution: recentOnly ? .review : nil, developer: cache,
                 lock: recentOnly ? .recent : running.uncheckedTools.contains(cache.manager) ? .unknownActivity : .active))
         } catch is CancellationError { throw CancellationError() }
+        catch CleanerFile.Problem.changed where cache.isScratch { return }
         catch {
             result.items.append(Item(url: url, kind: .cache, owner: owner, file: nil,
                 protection: error.localizedDescription, source: .developer, developer: cache, lock: .inspectionFailure(error)))
@@ -142,7 +143,7 @@ extension CleanupSource {
     /// The identical allowlist gates scanning, the final move and recovery.
     func allows(_ url: URL, owner: String?, library: URL, location: FileScanLocation? = nil,
                 electron: ElectronCacheProfile? = nil) -> Bool {
-        guard url.isFileURL, url.path == url.standardizedFileURL.path, !url.path.utf8.contains(0) else { return false }
+        guard url.isStandardizedFile, !url.path.utf8.contains(0) else { return false }
         switch self {
         case .application:
             guard let owner else { return false }

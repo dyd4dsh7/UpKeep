@@ -65,7 +65,7 @@ struct TrashRecovery: Identifiable, Sendable {
 
     private static func validOriginal(_ item: TrashedItem) -> URL? {
         let url = URL(fileURLWithPath: item.originalPath)
-        guard item.originalPath.hasPrefix("/"), item.originalPath == url.standardizedFileURL.path,
+        guard item.originalPath.hasPrefix("/"), item.originalPath == url.path, url.isStandardizedFile,
               !item.originalPath.utf8.contains(0),
               !url.lastPathComponent.hasPrefix(".") || item.cleanupSource == .project else { return nil }
         if let source = item.cleanupSource {
@@ -190,7 +190,9 @@ extension UpkeepStore {
                         }
                         if tools {
                             guard let cache = DeveloperCache.match(url, library: dependencies.appDataLibrary),
-                                  cache.protection(running: running, library: dependencies.appDataLibrary) == nil
+                                  // Reopening the chat is a reason to want these back.
+                                  // The move itself never replaces a newer folder.
+                                  cache.isScratch || cache.protection(running: running, library: dependencies.appDataLibrary) == nil
                             else { throw CleanerError.inUse }
                         }
                         // A reinstalled copy may have a different path. Its

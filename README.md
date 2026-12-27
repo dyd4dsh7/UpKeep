@@ -413,9 +413,9 @@ space. For developer and project caches, Cleaner counts only the space that
 belongs to one item. The row also says how much it shares with other copies.
 Other sizes are estimates from allocated disk blocks.
 
-The seven standard categories cover app and web caches, game caches, logs and
-reports, package caches, Xcode caches, simulators and leftovers. You can turn
-each off. **Project caches** is also on when Upkeep finds a folder such as
+The eight standard categories cover app and web caches, game caches, logs and
+reports, package caches, Xcode caches, simulators, Claude scratch files and
+leftovers. You can turn each off. **Project caches** is also on when Upkeep finds a folder such as
 `~/Github` or `~/Developer`.
 Cleaner checks up to four independent locations at a time, or one in Low Power
 Mode. For large folders it can read metadata in batches.
@@ -459,6 +459,12 @@ contents have changed or cannot be verified.
   It also lists the Quick Boot state of closed Android emulators. The emulator
   does a full start next time and keeps its apps and files. Snapshots you named
   stay in place.
+- **Claude scratch files** covers the temporary folder Claude Code makes for
+  each chat. Upkeep lists folders of 10 MB or more when the chat is closed,
+  no process is using them and nothing has changed for 24 hours. Each one needs
+  your review because it can hold work Claude never copied out. Folders with a
+  Git repository appear separately so you can check for unpushed commits. Chat
+  transcripts, task logs and settings stay in place.
 
 **Scan Presets** can find the most space or focus on app caches and logs,
 developer files, old downloads, large videos in Downloads or screen captures on

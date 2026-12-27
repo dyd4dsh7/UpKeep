@@ -7,6 +7,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case developer = "Package caches"
     case xcode = "Xcode caches"
     case simulators = "Simulators"
+    case scratch = "Claude scratch files"
     case leftovers = "Leftovers"
     case projects = "Project caches"
     case installers = "Installers"
@@ -16,7 +17,7 @@ enum CleanupGroup: String, CaseIterable, Sendable {
     case partials = "Partial downloads"
     case captures = "Screen captures"
 
-    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .simulators, .logs, .leftovers]
+    static let standard: Set<Self> = [.caches, .games, .developer, .xcode, .simulators, .scratch, .logs, .leftovers]
     static let personalFiles: Set<Self> = [.installers, .downloads, .duplicates, .archives, .partials, .captures]
 
     static func caches(for id: String) -> Self {
@@ -224,6 +225,8 @@ enum AppDataLocator {
             return protection == nil && source != .unverified
         }
         var isLeftover: Bool { source == .unverified || (source == .application && owner.appPath == nil) }
+        /// Always its own row, so a group checkbox never includes it.
+        var scratchRepository: Bool { developer?.isScratch == true && file?.hasRepository == true }
         var needsApproval: Bool {
             unlocked || source.isPersonalFile || source == .project || group == .games || report == .actions
                 || developer?.isArchive == true || developer?.individual == true || additionalAppLocation
@@ -254,7 +257,7 @@ enum AppDataLocator {
         var label: String {
             switch source {
             case .project: return project?.kind.label ?? "Build cache"
-            case .developer: return developer?.label ?? "Developer cache"
+            case .developer: return (developer?.label ?? "Developer cache") + (scratchRepository ? " · Git repository" : "")
             case .report: return report?.title ?? "Diagnostic report"
             case .installer: return "Installer"
             case .largeFile: return "Large file"
@@ -299,6 +302,7 @@ enum AppDataLocator {
             return switch source {
             case .project: project?.kind.warning ?? ""
             case .developer: unlocked ? "Recently changed cache. Finish any builds or installs before moving it."
+                                      : scratchRepository ? "Contains a Git repository. Check for commits you haven’t pushed."
                                       : developer?.note ?? "The tool may download or rebuild these files next time."
             case .unverified: "Upkeep couldn’t verify the owner. Only move this if you recognize it."
             case .report: report == .actions ? "Workflow logs can expire online. Keep this copy if you need it."
@@ -318,6 +322,9 @@ enum AppDataLocator {
                 return project?.kind.evidence ?? ""
             case .developer:
                 if developer?.isArchive == true { return "Homebrew download at least \(DeveloperCache.archiveDays) days old. Homebrew may download it again." }
+                if developer?.isScratch == true {
+                    return "Temporary files from a closed chat, unchanged for at least \(ClaudeScratch.hours) hours. The chat itself stays."
+                }
                 if developer?.device != nil { return "System files inside a shut-down simulator. Its apps, accounts and photos stay in place." }
                 return "Known cache location. Finish any builds and package installs first."
             case .report: return "Local log or report at least \(report?.days ?? 7) days old."

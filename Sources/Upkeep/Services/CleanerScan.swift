@@ -475,7 +475,8 @@ extension RunningApplications {
     /// NSWorkspace omits command-line helpers and some background processes.
     /// Keep enclosing .app paths and known build tools, never arguments or window titles.
     @concurrent
-    func includingHelpers(checkTools: Bool = false, checkProjects: Bool = false) async throws -> Self {
+    func includingHelpers(checkTools: Bool = false, checkProjects: Bool = false,
+                          checkScratch: Bool = false) async throws -> Self {
         let size = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard size > 0, size < 4_000_000 else { throw CleanerError.processes }
         var pids = [pid_t](repeating: 0, count: Int(size) / MemoryLayout<pid_t>.stride + 128)
@@ -491,6 +492,7 @@ extension RunningApplications {
             try Task.checkCancellation()
             let length = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
             guard length > 0, length < buffer.count else {
+                if checkScratch { result.recordScratch(pid: pid, executable: nil) }
                 // A short process name can still identify a build runtime
                 // even when macOS withholds its executable path.
                 if checkTools || checkProjects {
@@ -509,6 +511,7 @@ extension RunningApplications {
                 result.activeTools.insert("steam")
             }
             if checkTools || checkProjects { result.recordTool(pid: pid, path: path, checkProjects: checkProjects) }
+            if checkScratch { result.recordScratch(pid: pid, executable: path) }
             if let end = path.range(of: ".app/", options: [.caseInsensitive])?.upperBound {
                 result.paths.insert(String(path[..<end].dropLast()))
             }

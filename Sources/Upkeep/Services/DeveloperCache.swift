@@ -20,15 +20,20 @@ struct DeveloperCache: Equatable, Sendable {
         switch manager {
         case "xcode": .xcode
         case "simulator", "android-emulator": .simulators
+        case ClaudeScratch.manager: .scratch
         default: .developer
         }
     }
     var isArchive: Bool { path.hasPrefix(Self.brewDownloads + "/") }
     static let archiveDays = 30
+    /// The chat’s project folder, for a Claude scratch folder.
+    var scratchProject: String? { isScratch ? (path as NSString).pathComponents.dropLast(2).last : nil }
+    var isScratch: Bool { manager == ClaudeScratch.manager }
 
     func permits(_ file: CleanerFile) -> Bool {
-        isArchive ? !file.isDirectory && file.lastChange.timeIntervalSinceNow <= -Double(Self.archiveDays) * 86_400
-                  : file.isDirectory
+        if isScratch { return ClaudeScratch.permits(file) }
+        return isArchive ? !file.isDirectory && file.lastChange.timeIntervalSinceNow <= -Double(Self.archiveDays) * 86_400
+                         : file.isDirectory
     }
 
     /// Folders identified by their name alone must also hold only what the
@@ -196,12 +201,21 @@ struct DeveloperCache: Equatable, Sendable {
         ]
     }
 
+    private static func scratch(_ path: String, library: URL) -> Self? {
+        guard let (project, chat) = ClaudeScratch.parts(path) else { return nil }
+        let title = ClaudeScratch.title(project, home: library.deletingLastPathComponent())
+        return Self(path, "\(title) · Claude", "Chat \(chat.prefix(8))", ClaudeScratch.manager, individual: true,
+                    note: "Can hold work Claude never copied out. If you reopen this chat, it won’t find these files.")
+    }
+
     func url(in library: URL) -> URL {
-        library.deletingLastPathComponent().appendingPathComponent(path, isDirectory: !isArchive)
+        if isScratch { return URL(fileURLWithPath: path, isDirectory: true) }
+        return library.deletingLastPathComponent().appendingPathComponent(path, isDirectory: !isArchive)
     }
 
     /// Matching doesn't require the original item to exist during Put Back.
     static func match(_ url: URL, library: URL) -> Self? {
+        if let cache = scratch(url.path, library: library) { return cache }
         if let cache = fixed.first(where: { $0.url(in: library).path == url.path }) { return cache }
         for root in roots {
             let prefix = library.deletingLastPathComponent().appendingPathComponent(root).path + "/"
@@ -216,6 +230,10 @@ struct DeveloperCache: Equatable, Sendable {
 
     static func locations(in library: URL, groups: Set<CleanupGroup>, warnings: inout [String]) throws -> [Self] {
         var result = fixed.filter { groups.contains($0.group) }
+        if groups.contains(.scratch) {
+            result += try ClaudeScratch.paths(home: library.deletingLastPathComponent(), warnings: &warnings)
+                .compactMap { scratch($0, library: library) }
+        }
         for root in roots where groups.contains(group(of: root)) {
             try Task.checkCancellation()
             let directory = library.deletingLastPathComponent().appendingPathComponent(root, isDirectory: true)
@@ -242,6 +260,12 @@ struct DeveloperCache: Equatable, Sendable {
             guard SimulatorDevice.read(folder)?.isShutDown == true else {
                 return "This simulator is running. Shut it down and scan again."
             }
+        }
+        if isScratch {
+            let used = running.usesScratch(path) || ClaudeScratch.parts(path).map {
+                ClaudeScratch.Activity(home: library.deletingLastPathComponent()).isActive(project: $0.project, chat: $0.chat)
+            } ?? true
+            if used { return "This chat or something it started is still active. Close it and scan again." }
         }
         if running.activeTools.contains(manager)
             || (["xcode", "swiftpm"].contains(manager) && running.identifiers.contains("com.apple.dt.Xcode")) {

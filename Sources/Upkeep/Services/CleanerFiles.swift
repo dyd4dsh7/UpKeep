@@ -35,6 +35,8 @@ struct CleanerFile: Equatable, Sendable {
     let modified: Date
     let lastChange: Date
     let isDirectory: Bool
+    /// A Git repository sits somewhere inside, with or without unpushed work.
+    let hasRepository: Bool
     private let changedAt: Int
     private let changedNS: Int
     private let revision: Int
@@ -135,20 +137,21 @@ struct CleanerFile: Equatable, Sendable {
     ///
     /// `buildOutput` is for recognized tool output only. Compilers and package
     /// managers fill those folders with links and app bundles, and a move
-    /// carries them along without following them.
+    /// carries them along without following them. `scratch` also allows
+    /// the sockets, pipes and long file lists that a finished chat leaves.
     static func preview(_ url: URL, regularFileOnly: Bool = false, entries: EntryRule? = nil,
-                        buildOutput: Bool = false) throws -> Self {
+                        buildOutput: Bool = false, scratch: Bool = false) throws -> Self {
         try withDirectory(url.deletingLastPathComponent()) { parent, info in
             try snapshot(url.lastPathComponent, in: parent, parent: info, regularFileOnly: regularFileOnly,
-                         entries: entries, batchFiles: true, buildOutput: buildOutput)
+                         entries: entries, batchFiles: true, buildOutput: buildOutput, scratch: scratch)
         }
     }
 
     static func read(_ url: URL, regularFileOnly: Bool = false, entries: EntryRule? = nil,
-                     buildOutput: Bool = false) throws -> Self {
+                     buildOutput: Bool = false, scratch: Bool = false) throws -> Self {
         try withDirectory(url.deletingLastPathComponent()) { parent, info in
             try snapshot(url.lastPathComponent, in: parent, parent: info, regularFileOnly: regularFileOnly,
-                         entries: entries, batchFiles: false, buildOutput: buildOutput)
+                         entries: entries, batchFiles: false, buildOutput: buildOutput, scratch: scratch)
         }
     }
 
@@ -161,16 +164,16 @@ struct CleanerFile: Equatable, Sendable {
 
     private static func snapshot(_ name: String, in parent: Int32, parent info: stat,
                                  regularFileOnly: Bool, entries: EntryRule?, batchFiles: Bool,
-                                 buildOutput: Bool = false) throws -> Self {
+                                 buildOutput: Bool = false, scratch: Bool = false) throws -> Self {
         guard info.st_uid == geteuid() else { throw Problem.unsafe }
         var tree = Tree(device: info.st_dev, regularFileOnly: regularFileOnly, permits: entries, batchFiles: batchFiles,
-                        buildOutput: buildOutput)
+                        buildOutput: buildOutput, scratch: scratch)
         let root = try tree.visit(name, in: parent, depth: 0)
         return Self(identity: FileIdentity(root), parent: FileIdentity(info),
                     bytes: tree.bytes, sharedBytes: tree.shared, logicalSize: root.st_size, count: tree.files,
                     modified: Date(timeIntervalSince1970: Double(root.st_mtimespec.tv_sec)),
                     lastChange: Date(timeIntervalSince1970: Double(tree.lastChange)),
-                    isDirectory: root.st_mode & S_IFMT == S_IFDIR,
+                    isDirectory: root.st_mode & S_IFMT == S_IFDIR, hasRepository: tree.repository,
                     changedAt: root.st_ctimespec.tv_sec, changedNS: root.st_ctimespec.tv_nsec,
                     revision: tree.metadata.finalize())
     }
@@ -237,14 +240,17 @@ struct CleanerFile: Equatable, Sendable {
         let permits: EntryRule?
         let batchFiles: Bool
         let buildOutput: Bool
+        let scratch: Bool
         let owner = geteuid()
+        lazy var quietSince = scratch ? ClaudeScratch.quietSince : nil
         // Reserve siblings before descending so nested listings cannot each
         // allocate the whole entry budget. The root counts as one entry.
-        lazy var remaining = buildOutput ? 999_999 : 149_999
+        lazy var remaining = scratch ? 1_999_999 : buildOutput ? 999_999 : 149_999
         // Moving some of a file's hard links frees nothing. Count its blocks
         // once every link has turned up inside this folder.
         var links = [ino_t: nlink_t]()
         var files = 0
+        var repository = false
         var bytes: Int64 = 0
         var shared: Int64 = 0
         var lastChange = 0
@@ -268,6 +274,9 @@ struct CleanerFile: Equatable, Sendable {
                 guard info.st_mode & S_IFMT == S_IFREG, info.st_flags & UInt32(UF_HIDDEN) == 0 else { throw Problem.unsafe }
             }
             lastChange = max(lastChange, info.st_ctimespec.tv_sec, info.st_mtimespec.tv_sec, info.st_birthtimespec.tv_sec)
+            if depth > 0, name == ".git" { repository = true }
+            // One recent file rules out the whole folder. Don't count the rest.
+            if batchFiles, let quietSince, lastChange > quietSince { throw Problem.changed }
             metadata.combine(name)
             metadata.combine(FileIdentity(info))
             metadata.combine(info.st_mode)
@@ -320,6 +329,8 @@ struct CleanerFile: Equatable, Sendable {
                       check.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec else { throw Problem.changed }
             // Never the root. The link itself moves, not whatever it points to.
             case S_IFLNK where buildOutput && depth > 0: break
+            // Sockets and pipes outlive the process that made them.
+            case S_IFSOCK where scratch && depth > 0, S_IFIFO where scratch && depth > 0: break
             default: throw Problem.unsafe
             }
             return info
